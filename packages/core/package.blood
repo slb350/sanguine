@@ -1,0 +1,6 @@
+Package {
+    name: "sanguine.core"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+}

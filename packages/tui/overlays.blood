@@ -1,0 +1,60 @@
+namespace sanguine.tui
+
+pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
+    match s.overlay {
+        .None => {}
+        .ContextHud => {
+            tui.kit.panel(mut v, "ctx_hud", "Context Budget (Esc to close)") { mut v =>
+                let pct = s.budget.percent_used()
+                v.text("Model:   ${s.pinned_model}")
+                v.text("Mode:    ${s.mode.label()}")
+                v.text("Total:   ${s.budget.total_tokens} / ${s.budget.n_ctx} tokens (${pct}%)")
+                v.text("System:  ${s.budget.system_tokens} tokens")
+                v.text("Tools:   ${s.budget.tools_tokens} tokens")
+                v.text("History: ${s.budget.history_tokens} tokens")
+                v.text("Images:  ${s.budget.image_tokens} tokens")
+            }
+        }
+        .Tree => {
+            tui.kit.panel(mut v, "tree_nav", "Session Tree (/tree — Up/Down, Enter, Esc)") { mut v =>
+                if s.tree_rows.is_empty() {
+                    v.text("(empty session)")
+                } else {
+                    let limit = std.num.min<u64>(s.tree_rows.len(), 12)
+                    let start = if s.tree_picker_idx >= limit { s.tree_picker_idx - limit + 1 } else { 0 }
+                    let end = std.num.min<u64>(start + limit, s.tree_rows.len())
+                    for i in start..end {
+                        let r = s.tree_rows[i]
+                        let mark = if r.active { "* " } else { "  " }
+                        let sel = if i == s.tree_picker_idx { "> " } else { "  " }
+                        v.text_untrusted("${sel}${mark}[${r.id}] ${r.label}")
+                    }
+                }
+            }
+        }
+        .ModelPicker => {
+            tui.kit.panel(mut v, "model_pick", "Models (/model — Up/Down, Enter, Esc)") { mut v =>
+                if s.filtered_models.is_empty() {
+                    v.text("(no matching models)")
+                } else {
+                    let limit = std.num.min<u64>(s.filtered_models.len(), 12)
+                    let start = if s.model_picker_idx >= limit { s.model_picker_idx - limit + 1 } else { 0 }
+                    let end = std.num.min<u64>(start + limit, s.filtered_models.len())
+                    for i in start..end {
+                        let m = s.filtered_models[i]
+                        let sel = if i == s.model_picker_idx { "> " } else { "  " }
+                        v.text_untrusted("${sel}${m}")
+                    }
+                }
+            }
+        }
+    }
+    if s.pending_approval_tool is .Some(tname) {
+        tui.kit.panel(mut v, "manual_gate", "Manual Mode Approval Required") { mut v =>
+            v.text_untrusted("Allow mutating tool `${tname}`? [y] once / [a] session / [n/Esc] deny")
+            if !s.pending_approval_args.is_empty() {
+                v.text_untrusted("args: ${s.pending_approval_args}")
+            }
+        }
+    }
+}

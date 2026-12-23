@@ -1,0 +1,290 @@
+namespace sanguine.llm.tests
+
+priv fn sample_chat_req() -> sanguine.llm.ChatRequest {
+    sanguine.llm.ChatRequest {
+        system: "You are Sanguine.",
+        messages: [sanguine.core.Message.user_text("hi")],
+        tools: [],
+    }
+}
+
+test "selector handles embedded slashes and colons and fails closed on invalid thinking" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    reg.register(sanguine.llm.ModelSpec {
+        provider: "homelab-1",
+        id: "qwen:32b",
+        kind: .LocalOpenAi,
+        base_url: "http://homelab-1.local:8080/v1",
+        n_ctx: 163840,
+        max_output_tokens: 32768,
+        supports_images: false,
+        thinking_levels: [.Off, .High],
+        extra_body_json: "{\"chat_template_kwargs\":{\"enable_thinking\":true}}",
+    })
+    let (s1, l1) = reg.resolve("openrouter/anthropic/claude-opus-5-6:xhigh")?
+    assert s1.provider == "openrouter" && s1.id == "anthropic/claude-opus-5-6" && l1 == .XHigh
+    let (s2, l2) = reg.resolve("homelab-1/qwen:32b:high")?
+    assert s2.id == "qwen:32b" && l2 == .High
+    assert (try reg.resolve("anthropic/claude-opus-5-6:ultra")) is .Err
+    assert (try reg.resolve("unknown/model-99")) is .Err
+}
+
+test "openai chat and local requests never emit artificial max_tokens cap and merge extra_body" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    reg.register(sanguine.llm.ModelSpec {
+        provider: "homelab-1",
+        id: "homelab-1",
+        kind: .LocalOpenAi,
+        base_url: "http://homelab-1.local:8080/v1",
+        n_ctx: 163840,
+        max_output_tokens: 32768,
+        supports_images: false,
+        thinking_levels: [.Off, .High],
+        extra_body_json: "{\"chat_template_kwargs\":{\"enable_thinking\":true}}",
+    })
+    let (spec, lvl) = reg.resolve("homelab-1/homelab-1:high")?
+    let body = sanguine.llm.openai_chat_encode_request(spec, lvl, sample_chat_req())
+    assert !body.contains("\"max_tokens\"") && !body.contains("\"max_completion_tokens\"")
+    assert body.contains("\"chat_template_kwargs\":{\"enable_thinking\":true}")
+}
+
+test "anthropic request fits required max_tokens to remaining context room" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let body = sanguine.llm.anthropic_encode_request(spec, lvl, sample_chat_req(), 4000)
+    assert body.contains("\"max_tokens\":4000")
+    assert body.contains("\"stream\":true")
+}
+
+test "sse parser handles split utf8, crlf, keepalive comments, and multiline data" {
+    let p = sanguine.llm.SseParser.new()
+    let c2 = std.bytes.Bytes.new()
+    c2.push_str("sage\r\ndata: {\"t\":\"")
+    c2.push_byte(0xe2)
+    c2.push_byte(0x9c)
+    let c3 = std.bytes.Bytes.new()
+    c3.push_byte(0x93)
+    c3.push_str("\"}\r\n\r\n")
+    let e1 = p.feed(b": keepalive\r\nevent: mes")
+    let e2 = p.feed(c2.view_of())
+    let e3 = p.feed(c3.view_of())
+    assert e1.is_empty() && e2.is_empty() && e3.len() == 1
+    assert e3[0].event_type == "message" && e3[0].data == "{\"t\":\"✓\"}"
+}
+
+test "anthropic stream decoder stitches tool calls and surfaces mid-stream errors" {
+    let dec = sanguine.llm.AnthropicStreamDecoder.new()
+    let evs1 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "content_block_start",
+        data: "{\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\"}}",
+    })
+    let evs2 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "content_block_delta",
+        data: "{\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}",
+    })
+    let evs3 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "content_block_stop",
+        data: "{\"index\":0}",
+    })
+    let evs4 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "error",
+        data: "{\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"busy\"}}",
+    })
+    assert evs1.len() == 1 && evs2.len() == 1 && evs3.len() == 1
+    assert evs4.len() == 1 && evs4[0] is .Error { .. }
+}
+
+test "openai stream decoder stitches reasoning, tool calls, and done" {
+    let dec = sanguine.llm.OpenAiStreamDecoder.new()
+    let evs1 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message",
+        data: "{\"choices\":[{\"delta\":{\"reasoning_content\":\"checking\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"b\"}}]}}]}",
+    })
+    let evs2 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message",
+        data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\".txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+    })
+    let evs3 = dec.feed(sanguine.llm.SseEvent { event_type: "message", data: "[DONE]" })
+    assert evs1.len() >= 2 && evs2.len() >= 1 && evs3.len() >= 1
+}
+
+test "toml config parser loads default model, decision model, and custom provider" {
+    let src = "default_model = \"anthropic/claude-opus-5-6:high\"\ndecision_model = \"homelab-1/homelab-1:off\"\nmode = \"auto\"\n\n[providers.homelab-1]\nkind = \"local_openai\"\nbase_url = \"http://homelab-1.local:8080/v1\"\n\n[models.\"homelab-1/homelab-1\"]\nn_ctx = 163840\nmax_output_tokens = 32768\n"
+    let cfg = sanguine.llm.SanguineConfig.parse_toml(src)?
+    assert cfg.default_model == "anthropic/claude-opus-5-6:high"
+    assert cfg.decision_model == "homelab-1/homelab-1:off"
+    assert cfg.providers.len() == 1 && cfg.models.len() == 1
+}
+
+test "anthropic opus 5.6 uses adaptive thinking with output_config effort and disabled on off" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, high_lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let body_high = sanguine.llm.anthropic_encode_request(spec, high_lvl, sample_chat_req(), 4000)
+    assert body_high.contains("\"thinking\":{\"type\":\"adaptive\"}")
+    assert body_high.contains("\"output_config\":{\"effort\":\"high\"}")
+    assert !body_high.contains("budget_tokens")
+
+    let (_, xhigh_lvl) = reg.resolve("anthropic/claude-opus-5-6:xhigh")?
+    let body_xhigh = sanguine.llm.anthropic_encode_request(spec, xhigh_lvl, sample_chat_req(), 4000)
+    assert body_xhigh.contains("\"output_config\":{\"effort\":\"xhigh\"}")
+
+    let (_, off_lvl) = reg.resolve("anthropic/claude-opus-5-6:off")?
+    let body_off = sanguine.llm.anthropic_encode_request(spec, off_lvl, sample_chat_req(), 4000)
+    assert body_off.contains("\"thinking\":{\"type\":\"disabled\"}")
+    assert !body_off.contains("\"output_config\"")
+}
+
+test "anthropic decoder captures signature_delta, redacted_thinking, refusal stop_reason, and default-event errors" {
+    let dec = sanguine.llm.AnthropicStreamDecoder.new()
+    let ev_sig = dec.feed(sanguine.llm.SseEvent {
+        event_type: "content_block_delta",
+        data: "{\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}",
+    })
+    assert ev_sig.len() == 1 && ev_sig[0] is .ThinkingSignatureDelta { delta: "sig_abc" }
+
+    let ev_red = dec.feed(sanguine.llm.SseEvent {
+        event_type: "content_block_start",
+        data: "{\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\"opaque_blob\"}}",
+    })
+    assert ev_red.len() == 1 && ev_red[0] is .RedactedThinking { data: "opaque_blob" }
+
+    let _ = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message_delta",
+        data: "{\"delta\":{\"stop_reason\":\"refusal\"},\"usage\":{\"output_tokens\":10}}",
+    })
+    let ev_stop = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message_stop",
+        data: "{}",
+    })
+    assert ev_stop.len() == 1 && ev_stop[0] is .Done { reason: .Refusal }
+
+    let ev_err = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message",
+        data: "{\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+    })
+    assert ev_err.len() == 1 && ev_err[0] is .Error { .. }
+}
+
+test "anthropic request coalesces user messages, validates tool json, skips unsigned thinking, caches history, and hydrates base64 images" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let req = sanguine.llm.ChatRequest {
+        system: "You are Sanguine.",
+        messages: [
+            sanguine.core.Message {
+                role: .Assistant,
+                blocks: [
+                    .Thinking { text: "unsigned thought", signature: .None },
+                    .Thinking { text: "signed thought", signature: .Some("sig_123") },
+                    .RedactedThinking { data: "redacted_xyz" },
+                    .ToolUse { id: "tu_bad", name: "read", args_json: "{\"path\":\"trunc" },
+                ],
+            },
+            sanguine.core.Message {
+                role: .Tool,
+                blocks: [
+                    .ToolResult {
+                        tool_use_id: "tu_bad",
+                        content: [
+                            .Image { media_type: .Png, artifact_id: "img1.png", width: 2u32, height: 2u32 },
+                        ],
+                        is_error: false,
+                    },
+                ],
+            },
+            sanguine.core.Message.user_text("mid-turn steer"),
+        ],
+        tools: [],
+    }
+    let imgs: Map<str, Vec<u8>> = Map.new()
+    imgs.insert("img1.png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])
+    let body = sanguine.llm.anthropic_encode_request_with_images(spec, lvl, req, 4000, imgs)
+    // Valid JSON document overall
+    let parsed = std.json.Value.parse(body)?
+    assert parsed.is_object()
+    // Unsigned thinking omitted, signed & redacted preserved
+    assert !body.contains("unsigned thought")
+    assert body.contains("signed thought") && body.contains("\"signature\":\"sig_123\"")
+    assert body.contains("\"type\":\"redacted_thinking\"")
+    // Truncated ToolUse args_json sanitized to {}
+    assert body.contains("\"input\":{}")
+    // Tool + User coalesced into single "role":"user" message (so only 1 "role":"user" occurrence)
+    assert body.count("\"role\":\"user\"") == 1
+    // Base64 hydrated image present (iVBORw== for 89 50 4E 47)
+    assert body.contains("\"type\":\"image\"") && body.contains("iVBORw==")
+    // History cache breakpoint in addition to system cache breakpoint
+    assert body.count("\"cache_control\":{\"type\":\"ephemeral\"}") >= 2
+}
+
+test "openai decoder deduplicates repeated tool_call ids and encoder preserves xhigh and hydrates images" {
+    let dec = sanguine.llm.OpenAiStreamDecoder.new()
+    let e1 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message",
+        data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}",
+    })
+    let e2 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "message",
+        data: "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"arguments\":\"\\\"a.txt\\\"}\"}}]}}]}",
+    })
+    let start_count: u64 = 0
+    for ev in e1 { if ev is .ToolCallStart { .. } { start_count += 1 } }
+    for ev in e2 { if ev is .ToolCallStart { .. } { start_count += 1 } }
+    assert start_count == 1
+
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:xhigh")?
+    let req = sanguine.llm.ChatRequest {
+        system: "sys",
+        messages: [
+            sanguine.core.Message {
+                role: .User,
+                blocks: [
+                    .Text { text: "see this" },
+                    .Image { media_type: .Png, artifact_id: "shot.png", width: 4u32, height: 4u32 },
+                ],
+            },
+        ],
+        tools: [],
+    }
+    let imgs: Map<str, Vec<u8>> = Map.new()
+    imgs.insert("shot.png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])
+    let body = sanguine.llm.openai_chat_encode_request_with_images(spec, lvl, req, imgs)
+    assert body.contains("\"reasoning_effort\":\"xhigh\"")
+    assert body.contains("data:image/png;base64,iVBORw==")
+}
+
+test "model registry merge_config applies provider overrides to builtins and openrouter refresh preserves max_output_tokens" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let src = "[providers.anthropic]\nbase_url = \"https://proxy.example.com\"\n\n[models.\"anthropic/claude-opus-5-6\"]\nn_ctx = 500000\n"
+    let cfg = sanguine.llm.SanguineConfig.parse_toml(src)?
+    reg.merge_config(cfg)
+    let (opus, _) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let (sonnet, _) = reg.resolve("anthropic/claude-sonnet-5-6:high")?
+    assert opus.kind == .Anthropic && opus.base_url == "https://proxy.example.com" && opus.n_ctx == 500000
+    assert sonnet.kind == .Anthropic && sonnet.base_url == "https://proxy.example.com"
+
+    let or_json = "{\"data\":[{\"id\":\"anthropic/claude-opus-5-6\",\"context_length\":1000000}]}"
+    let _ = reg.merge_openrouter_catalog(or_json)?
+    let (or_opus, _) = reg.resolve("openrouter/anthropic/claude-opus-5-6:high")?
+    assert or_opus.max_output_tokens == 128_000
+}
+
+test "HttpHeader and StreamRequest Show redact credentials" {
+    let h1 = sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer sk-secret-999" }
+    let h2 = sanguine.llm.HttpHeader { name: "x-api-key", value: "sk-ant-secret-888" }
+    let h3 = sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" }
+    let req = sanguine.llm.StreamRequest {
+        url: "https://api.anthropic.com/v1/messages",
+        headers: [h1.clone(), h2.clone(), h3.clone()],
+        body: "{}",
+    }
+    let s1 = std.text.show(h1)
+    let s2 = std.text.show(h2)
+    let s3 = std.text.show(h3)
+    let sr = std.text.show(req)
+    assert !s1.contains("sk-secret-999") && s1.contains("[REDACTED]")
+    assert !s2.contains("sk-ant-secret-888") && s2.contains("[REDACTED]")
+    assert s3.contains("application/json")
+    assert !sr.contains("sk-secret-999") && !sr.contains("sk-ant-secret-888")
+    assert req.timeout_ms == 0 && req.idle_timeout_ms == 120_000
+}

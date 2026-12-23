@@ -1,0 +1,324 @@
+namespace sanguine.llm
+
+priv fn reasoning_effort_str(lvl: ThinkingLevel) -> Option<str> {
+    match lvl {
+        .Off => .None
+        .Minimal => .Some("minimal")
+        .Low => .Some("low")
+        .Medium => .Some("medium")
+        .High => .Some("high")
+        .XHigh => .Some("xhigh")
+        .Max => .Some("max")
+    }
+}
+
+priv fn push_openai_message(
+    mut out: std.bytes.Bytes,
+    m: sanguine.core.Message,
+    supports_images: bool,
+    images: Map<str, Vec<u8>>,
+    mut emitted: u64,
+) {
+    let has_tool_results = for b in m.blocks {
+        if b is .ToolResult { .. } {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_tool_results {
+        let pending_images: Vec<(str, str)> = []
+        for b in m.blocks {
+            if b is .ToolResult { tool_use_id, content, .. } {
+                if emitted > 0 { out.push_byte(',') }
+                out.push_str("{\"role\":\"tool\",\"tool_call_id\":")
+                out.push_str(std.json.encode(tool_use_id))
+                out.push_str(",\"content\":")
+                let text_acc = std.bytes.Bytes.new()
+                for cb in content {
+                    match cb {
+                        .Text { text } => text_acc.push_str(text)
+                        .ArtifactRef { artifact_id, preview, byte_len } => {
+                            text_acc.push_str("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}")
+                        }
+                        .Image { media_type, artifact_id, width, height } => {
+                            if supports_images {
+                                if images.get_cloned(artifact_id) is .Some(raw_bytes) {
+                                    let b64 = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
+                                    pending_images.push((media_type.mime(), b64))
+                                    text_acc.push_str("[attached image ${media_type.mime()} ${width}x${height}]")
+                                    continue
+                                }
+                            }
+                            text_acc.push_str("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]")
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str(std.json.encode(text_acc.to_str() ?? ""))
+                out.push_byte('}')
+                emitted += 1
+            }
+        }
+        // OpenAI Chat Completions tool messages carry string content; attach hydrated tool images
+        // in an immediate follow-up user message so OpenAI/OpenRouter/VLM gateways accept them.
+        if !pending_images.is_empty() {
+            if emitted > 0 { out.push_byte(',') }
+            out.push_str("{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"[tool image attachment]\"}")
+            for pi in pending_images {
+                out.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                out.push_str(std.json.encode("data:${pi.0};base64,${pi.1}"))
+                out.push_str("}}")
+            }
+            out.push_str("]}")
+            emitted += 1
+        }
+        return
+    }
+    if emitted > 0 { out.push_byte(',') }
+    let role_str = match m.role {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+    out.push_str("{\"role\":")
+    out.push_str(std.json.encode(role_str))
+
+    // Check if this user message has hydrated images that require array-form content
+    let has_hydrated_img = supports_images && m.role == .User && (for b in m.blocks {
+        if b is .Image { artifact_id, .. } && images.contains(artifact_id) {
+            break true
+        }
+    } else {
+        false
+    })
+
+    let tool_calls: Vec<(str, str, str)> = []
+    if has_hydrated_img {
+        out.push_str(",\"content\":[")
+        let parts: u64 = 0
+        for b in m.blocks {
+            match b {
+                .Text { text } => {
+                    if parts > 0 { out.push_byte(',') }
+                    out.push_str("{\"type\":\"text\",\"text\":")
+                    out.push_str(std.json.encode(text))
+                    out.push_byte('}')
+                    parts += 1
+                }
+                .Image { media_type, artifact_id, width, height } => {
+                    if parts > 0 { out.push_byte(',') }
+                    if images.get_cloned(artifact_id) is .Some(raw_bytes) {
+                        let b64 = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
+                        out.push_str("{\"type\":\"image_url\",\"image_url\":{\"url\":")
+                        out.push_str(std.json.encode("data:${media_type.mime()};base64,${b64}"))
+                        out.push_str("}}")
+                    } else {
+                        out.push_str("{\"type\":\"text\",\"text\":")
+                        out.push_str(std.json.encode("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]"))
+                        out.push_byte('}')
+                    }
+                    parts += 1
+                }
+                .ArtifactRef { artifact_id, preview, byte_len } => {
+                    if parts > 0 { out.push_byte(',') }
+                    out.push_str("{\"type\":\"text\",\"text\":")
+                    out.push_str(std.json.encode("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}"))
+                    out.push_byte('}')
+                    parts += 1
+                }
+                _ => {}
+            }
+        }
+        out.push_byte(']')
+    } else {
+        let text_acc = std.bytes.Bytes.new()
+        for b in m.blocks {
+            match b {
+                .Text { text } => text_acc.push_str(text)
+                .ToolUse { id, name, args_json } => tool_calls.push((id.clone(), name.clone(), args_json.clone()))
+                .Image { media_type, artifact_id, width, height } => {
+                    text_acc.push_str("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]")
+                }
+                .ArtifactRef { artifact_id, preview, byte_len } => {
+                    text_acc.push_str("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}")
+                }
+                _ => {}
+            }
+        }
+        out.push_str(",\"content\":")
+        out.push_str(std.json.encode(text_acc.to_str() ?? ""))
+    }
+
+    if !tool_calls.is_empty() {
+        out.push_str(",\"tool_calls\":[")
+        for i in 0..tool_calls.len() {
+            if i > 0 { out.push_byte(',') }
+            let tc = tool_calls[i]
+            out.push_str("{\"id\":")
+            out.push_str(std.json.encode(tc.0))
+            out.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+            out.push_str(std.json.encode(tc.1))
+            out.push_str(",\"arguments\":")
+            out.push_str(std.json.encode(tc.2))
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    emitted += 1
+}
+
+/// Encodes an OpenAI Chat Completions / OpenRouter / Local server streaming request with hydrated images.
+/// NEVER emits artificial `max_tokens` or `max_completion_tokens` caps.
+/// Validates and merges `spec.extra_body_json` object members cleanly when configured.
+pub fn openai_chat_encode_request_with_images(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+    images: Map<str, Vec<u8>>,
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"model\":")
+    out.push_str(std.json.encode(spec.id))
+    out.push_str(",\"stream\":true,\"stream_options\":{\"include_usage\":true}")
+    let extra = sanitize_json_object(spec.extra_body_json)
+    let has_custom_effort = extra.contains("\"reasoning_effort\"")
+    if !has_custom_effort {
+        if reasoning_effort_str(thinking) is .Some(eff) {
+            out.push_str(",\"reasoning_effort\":")
+            out.push_str(std.json.encode(eff))
+        }
+    }
+    if extra.len() > 2 {
+        let inner = extra[1..extra.len() - 1].trim()
+        if !inner.is_empty() {
+            out.push_byte(',')
+            out.push_str(inner)
+        }
+    }
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = req.tools[i]
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            out.push_str(std.json.encode(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(std.json.encode(t.description))
+            out.push_str(",\"parameters\":")
+            out.push_str(sanitize_json_object(if t.schema_json.trim().is_empty() { "{\"type\":\"object\"}" } else { t.schema_json.clone() }))
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"messages\":[")
+    let emitted: u64 = 0
+    if !req.system.is_empty() {
+        out.push_str("{\"role\":\"system\",\"content\":")
+        out.push_str(std.json.encode(req.system))
+        out.push_byte('}')
+        emitted = 1
+    }
+    for m in req.messages {
+        push_openai_message(mut out, m, spec.supports_images, images, mut emitted)
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn openai_chat_encode_request(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+) -> str {
+    let empty: Map<str, Vec<u8>> = Map.new()
+    openai_chat_encode_request_with_images(spec, thinking, req, empty)
+}
+
+pub struct OpenAiStreamDecoder {
+    priv tool_ids: Map<u64, str>
+    priv stop_reason: sanguine.core.StopReason
+}
+
+pub fn OpenAiStreamDecoder.new() -> OpenAiStreamDecoder {
+    OpenAiStreamDecoder {
+        tool_ids: Map.new(),
+        stop_reason: .EndTurn,
+    }
+}
+
+pub fn OpenAiStreamDecoder.feed(mut d: OpenAiStreamDecoder, ev: SseEvent) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    let trimmed = ev.data.trim()
+    if trimmed.is_empty() {
+        return out
+    }
+    if trimmed == "[DONE]" {
+        for k in d.tool_ids.keys_view() {
+            if d.tool_ids.get_cloned(k) is .Some(id) {
+                out.push(.ToolCallEnd { id })
+            }
+        }
+        out.push(.Done { reason: d.stop_reason })
+        return out
+    }
+    let cur = std.json.Cursor.new(trimmed)
+    if (try { cur.field("error")? }) is .Ok(err_cur) {
+        let kind = (try { err_cur.field("type")?.as_str()? }).ok() ?? "api_error"
+        let msg = (try { err_cur.field("message")?.as_str()? }).ok() ?? trimmed
+        out.push(.Error { kind, message: msg })
+        return out
+    }
+    if (try { cur.field("usage")? }) is .Ok(u_cur) {
+        let usage = sanguine.core.TokenUsage {
+            input_tokens: (try { u_cur.field("prompt_tokens")?.as_u64()? }).ok() ?? 0,
+            output_tokens: (try { u_cur.field("completion_tokens")?.as_u64()? }).ok() ?? 0,
+            cache_read_tokens: (try { u_cur.field("prompt_tokens_details")?.field("cached_tokens")?.as_u64()? }).ok() ?? 0,
+            cache_write_tokens: 0,
+        }
+        out.push(.Usage { usage })
+    }
+    let choices_res = try { cur.field("choices")? }
+    if choices_res is .Ok(choices) {
+        while (try { choices.next_elem()? }) is .Ok(.Some(ch)) {
+            if (try { ch.field("finish_reason")?.as_str()? }) is .Ok(fr) {
+                d.stop_reason = match fr {
+                    "tool_calls" => .ToolUse
+                    "length" => .MaxTokens
+                    "content_filter" => .Refusal
+                    _ => .EndTurn
+                }
+            }
+            if (try { ch.field("delta")? }) is .Ok(delta) {
+                if (try { delta.field("reasoning_content")?.as_str()? }) is .Ok(r) {
+                    if !r.is_empty() { out.push(.ThinkingDelta { text: r }) }
+                } else if (try { delta.field("reasoning")?.as_str()? }) is .Ok(r2) {
+                    if !r2.is_empty() { out.push(.ThinkingDelta { text: r2 }) }
+                }
+                if (try { delta.field("content")?.as_str()? }) is .Ok(c) {
+                    if !c.is_empty() { out.push(.TextDelta { text: c }) }
+                }
+                if (try { delta.field("tool_calls")? }) is .Ok(tcs) {
+                    while (try { tcs.next_elem()? }) is .Ok(.Some(tc)) {
+                        let idx = (try { tc.field("index")?.as_u64()? }).ok() ?? 0
+                        let maybe_id = (try { tc.field("id")?.as_str()? }).ok() ?? ""
+                        let maybe_name = (try { tc.field("function")?.field("name")?.as_str()? }).ok() ?? ""
+                        if !maybe_id.is_empty() && !d.tool_ids.contains(idx) {
+                            d.tool_ids.insert(idx, maybe_id.clone())
+                            out.push(.ToolCallStart { id: maybe_id, name: maybe_name })
+                        }
+                        if (try { tc.field("function")?.field("arguments")?.as_str()? }) is .Ok(args_part) {
+                            if !args_part.is_empty() {
+                                let tid = d.tool_ids.get_cloned(idx) ?? ""
+                                out.push(.ToolCallArgsDelta { id: tid, delta: args_part })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}

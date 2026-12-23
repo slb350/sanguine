@@ -1,0 +1,249 @@
+namespace sanguine.tools
+
+priv const MAX_VISIBLE_BASH_BYTES: u64 = 32_768
+priv const MAX_CAPTURE_BASH_BYTES: u64 = 4_194_304
+priv const DEFAULT_WALL_TIMEOUT_MS: u64 = 120_000
+priv const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
+priv const MAX_TIMEOUT_MS: u64 = 3_600_000
+priv const DEFAULT_TERM_GRACE_MS: u64 = 5_000
+
+priv fn is_redacted_env_key(k: str) -> bool {
+    k == "ANTHROPIC_API_KEY"
+        || k == "ANTHROPIC_AUTH_TOKEN"
+        || k == "OPENAI_API_KEY"
+        || k == "OPENAI_ADMIN_KEY"
+        || k == "OPENROUTER_API_KEY"
+        || k == "KIMI_API_KEY"
+        || k == "MOONSHOT_API_KEY"
+        || k == "ZAI_API_KEY"
+        || k == "MINIMAX_API_KEY"
+        || k == "GEMINI_API_KEY"
+        || k == "GOOGLE_API_KEY"
+        || k == "SANGUINE_API_KEY"
+        || k == "PAGER"
+        || k == "GIT_PAGER"
+        || k == "MANPAGER"
+        || k == "NO_COLOR"
+}
+
+pub fn capture_sanitized_env() -> Vec<(str, str)> needs { std.sys.Env } {
+    let raw = std.sys.Env.vars_bytes()
+    let entries: Vec<(str, str)> = Vec.with_capacity(raw.len() + 4)
+    for item in raw {
+        let k_res = try std.text.from_utf8_slice(item.key.view_of())
+        let k = match k_res {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        if is_redacted_env_key(k) {
+            continue
+        }
+        let v_res = try std.text.from_utf8_slice(item.value.view_of())
+        let v = match v_res {
+            .Ok(s) => s
+            .Err(_) => continue
+        }
+        entries.push((k, v))
+    }
+    entries.push(("PAGER", "cat"))
+    entries.push(("GIT_PAGER", "cat"))
+    entries.push(("MANPAGER", "cat"))
+    entries.push(("NO_COLOR", "1"))
+    entries
+}
+
+priv fn clamp_timeout_ms(raw: u64) -> u64 {
+    if raw > MAX_TIMEOUT_MS { MAX_TIMEOUT_MS } else { raw }
+}
+
+priv fn format_exit_status(st: pty.ExitStatus) -> (bool, str) {
+    match st {
+        .Exited(0) => (false, "exit 0")
+        .Exited(code) => (true, "exit $code")
+        .Signaled(sig) => (true, "killed by signal $sig")
+        .Unknown => (true, "unknown exit status")
+    }
+}
+
+priv fn append_bounded(mut buf: std.bytes.Bytes, chunk: [u8], mut dropped: u64) {
+    if buf.len() < MAX_CAPTURE_BASH_BYTES {
+        let room = MAX_CAPTURE_BASH_BYTES - buf.len()
+        let take = std.num.min<u64>(chunk.len, room)
+        buf.push_bytes(chunk[0..take])
+        if chunk.len > take {
+            dropped += chunk.len - take
+        }
+    } else {
+        dropped += chunk.len
+    }
+}
+
+pub fn run_bash_with_env(
+    cwd: str,
+    session_id: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+    sanitized_env: Vec<(str, str)>,
+    grace_ms: u64,
+) -> sanguine.core.ToolOutput needs {
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.core.ArtifactStore,
+} {
+    let cur = std.json.Cursor.new(args_json)
+    let command = (try { cur.field("command")?.as_str()? }).ok() ?? ""
+    if command.trim().is_empty() {
+        return sanguine.core.ToolOutput.error("bash: missing required field `command`")
+    }
+    let wall_ms = clamp_timeout_ms((try { cur.field("timeout_ms")?.as_u64()? }).ok() ?? DEFAULT_WALL_TIMEOUT_MS)
+    let idle_ms = clamp_timeout_ms((try { cur.field("idle_timeout_ms")?.as_u64()? }).ok() ?? DEFAULT_IDLE_TIMEOUT_MS)
+
+    let opts = pty.SpawnOptions {
+        cwd: cwd.clone(),
+        env: .Clear(sanitized_env.clone()),
+        size: pty.WinSize.new(40u16, 120u16),
+    }
+    let spawn_res = try pty.Pty.spawn("/bin/sh", ["-c", command], opts)
+    let .Ok(child) = move spawn_res else {
+        return sanguine.core.ToolOutput.error("bash: failed to spawn PTY for command")
+    }
+
+    let start_ns = std.sys.Clock.now()
+    let last_io_ns = start_ns
+    let wall_ns = wall_ms * 1_000_000
+    let idle_ns = idle_ms * 1_000_000
+    let buf = std.bytes.Bytes.new()
+    let scratch = std.bytes.Bytes.new()
+    let dropped_bytes: u64 = 0
+    let terminated_reason: Option<str> = .None
+
+    loop {
+        if cancel.is_cancelled() {
+            terminated_reason = .Some("cancelled by user")
+            break
+        }
+        let now_ns = std.sys.Clock.now()
+        if wall_ms > 0 && now_ns >= start_ns && (now_ns - start_ns) >= wall_ns {
+            terminated_reason = .Some("wall-clock timeout after ${wall_ms}ms")
+            break
+        }
+        if idle_ms > 0 && now_ns >= last_io_ns && (now_ns - last_io_ns) >= idle_ns {
+            terminated_reason = .Some("idle-stall timeout after ${idle_ms}ms with no output")
+            break
+        }
+        scratch.clear()
+        let read_res = try pty.Pty.read_within(mut child, mut scratch, std.time.millis(50))
+        match read_res {
+            .Ok(0) => break
+            .Ok(_) => {
+                append_bounded(mut buf, scratch.view_of(), mut dropped_bytes)
+                last_io_ns = std.sys.Clock.now()
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut {
+                    if pty.Pty.try_wait(mut child) is .Some(_) {
+                        // Drain all remaining buffered bytes after child exit
+                        for _ in 0..64u64 {
+                            scratch.clear()
+                            let dr = try pty.Pty.read_within(mut child, mut scratch, std.time.millis(10))
+                            match dr {
+                                .Ok(0) => break
+                                .Ok(_) => append_bounded(mut buf, scratch.view_of(), mut dropped_bytes)
+                                .Err(_) => break
+                            }
+                        }
+                        break
+                    }
+                    continue
+                }
+                break
+            }
+        }
+    }
+
+    let status = match terminated_reason {
+        .Some(_) => {
+            // Send SIGTERM to process group first, allow bounded grace period before SIGKILL
+            if (try pty.Pty.signal(mut child, .Terminate)) is .Err(_) {
+                // Child may already have exited; proceed to reap check below
+            }
+            let term_start = std.sys.Clock.now()
+            let grace_ns = clamp_timeout_ms(grace_ms) * 1_000_000
+            let exited_gracefully = false
+            while std.sys.Clock.now() >= term_start && (std.sys.Clock.now() - term_start) < grace_ns {
+                if pty.Pty.try_wait(mut child) is .Some(_) {
+                    exited_gracefully = true
+                    break
+                }
+                scratch.clear()
+                if (try pty.Pty.read_within(mut child, mut scratch, std.time.millis(25))) is .Ok(_) {
+                    if scratch.len() > 0 {
+                        append_bounded(mut buf, scratch.view_of(), mut dropped_bytes)
+                    }
+                }
+            }
+            if exited_gracefully {
+                pty.Pty.close(move child)
+            } else {
+                pty.Pty.kill_and_close(move child)
+            }
+        }
+        .None => pty.Pty.close(move child)
+    }
+
+    let total_len = buf.len()
+    let (status_err, status_label) = format_exit_status(status)
+    let is_error = status_err || (terminated_reason is .Some(_))
+
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    if total_len > MAX_VISIBLE_BASH_BYTES {
+        let art_id = (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", buf.view_of())).ok() ?? "unavailable"
+        let raw_start = total_len - MAX_VISIBLE_BASH_BYTES
+        let safe_start = utf8_ceil_boundary_bytes(buf.view_of(), raw_start)
+        let tail_slice = buf.view_of()[safe_start..total_len]
+        let tail_text = std.text.from_utf8_lossy(tail_slice)
+        blocks.push(.ArtifactRef {
+            artifact_id: art_id,
+            preview: tail_text,
+            byte_len: total_len + dropped_bytes,
+        })
+    } else {
+        let full_text = std.text.from_utf8_lossy(buf.view_of())
+        blocks.push(.Text { text: full_text })
+    }
+
+    if dropped_bytes > 0 {
+        blocks.push(.Text { text: "\n[bash output exceeded 4 MiB capture cap; ${dropped_bytes} extra bytes discarded]" })
+    }
+
+    if terminated_reason is .Some(reason) {
+        blocks.push(.Text { text: "\n[bash terminated: $reason ($status_label)]" })
+    } else if status_err {
+        blocks.push(.Text { text: "\n[bash failed: $status_label]" })
+    }
+
+    sanguine.core.ToolOutput {
+        blocks: move blocks,
+        is_error,
+        diff_preview: .None,
+    }
+}
+
+pub fn run_bash(
+    cwd: str,
+    session_id: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+) -> sanguine.core.ToolOutput needs {
+    std.sys.Env,
+    pty.PtySys,
+    std.os.Libc,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.core.ArtifactStore,
+} {
+    let clean_env = capture_sanitized_env()
+    run_bash_with_env(cwd, session_id, args_json, cancel, clean_env, DEFAULT_TERM_GRACE_MS)
+}

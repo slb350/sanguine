@@ -1,0 +1,84 @@
+namespace sanguine.tools
+
+pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
+    [
+        sanguine.core.ToolSpec {
+            name: "read",
+            description: "Read text file line ranges or attach PNG/JPEG/WebP images.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
+            mutating: false,
+        },
+        sanguine.core.ToolSpec {
+            name: "write",
+            description: "Atomically create or overwrite a file, creating parent directories as needed.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}",
+            mutating: true,
+        },
+        sanguine.core.ToolSpec {
+            name: "edit",
+            description: "Replace exact text in a file while preserving line endings and returning a unified diff.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"old_text\":{\"type\":\"string\"},\"new_text\":{\"type\":\"string\"},\"replace_all\":{\"type\":\"boolean\"}},\"required\":[\"path\",\"old_text\",\"new_text\"]}",
+            mutating: true,
+        },
+        sanguine.core.ToolSpec {
+            name: "bash",
+            description: "Run a shell command in a PTY with streaming output and timeout/cancellation support.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"},\"timeout_ms\":{\"type\":\"integer\"},\"idle_timeout_ms\":{\"type\":\"integer\"}},\"required\":[\"command\"]}",
+            mutating: true,
+        },
+        sanguine.core.ToolSpec {
+            name: "grep",
+            description: "Search files with regular expressions while respecting .gitignore.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
+            mutating: false,
+        },
+        sanguine.core.ToolSpec {
+            name: "find",
+            description: "Find files matching a glob pattern while respecting .gitignore.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}",
+            mutating: false,
+        },
+    ]
+}
+
+pub fn is_mutating_tool(name: str) -> bool {
+    match name {
+        "write" | "edit" | "bash" => true
+        _ => false
+    }
+}
+
+pub layer LiveTools(sanitized_env: Vec<(str, str)>): sanguine.core.ToolRunner needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+    pty.PtySys,
+    std.tasks.Tasks,
+    sanguine.core.ArtifactStore,
+} {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        default_specs()
+    }
+
+    fn is_mutating(name: str) -> bool {
+        is_mutating_tool(name)
+    }
+
+    fn execute(
+        name: str,
+        args_json: str,
+        cwd: str,
+        session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        match name {
+            "read" => run_read(cwd, session_id, args_json)
+            "write" => run_write(cwd, args_json)
+            "edit" => run_edit(cwd, args_json)
+            "bash" => run_bash_with_env(cwd, session_id, args_json, cancel, sanitized_env, 5_000u64)
+            "grep" => run_grep(cwd, args_json, cancel)
+            "find" => run_find(cwd, args_json, cancel)
+            _ => sanguine.core.ToolOutput.error("unknown tool: `$name`")
+        }
+    }
+}

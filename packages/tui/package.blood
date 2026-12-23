@@ -1,0 +1,17 @@
+Package {
+    name: "sanguine.tui"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "sanguine.auth", caps: [.Env, .Process] }
+        Dep { name: "sanguine.llm" }
+        Dep { name: "sanguine.agent", caps: [.Clock, .Fs, .Scheduler] }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "fuzzy", source: .Blood }
+    ]
+    caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Tty, .Scheduler]
+    test_caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Tty, .Scheduler]
+    ffi: Ffi {}
+}

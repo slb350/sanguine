@@ -1,0 +1,19 @@
+namespace sanguine.auth.tests
+
+test "resolved secret redacts in Show and resolves env var cleanly" {
+    let s = sanguine.auth.ResolvedSecret.from_raw("sk-live-super-secret")
+    assert std.text.show(s) == "<redacted>"
+    assert s.expose() == "sk-live-super-secret"
+    provide { std.sys.Env.Test, std.sys.Process.Test, sanguine.auth.AuthResolver.Live } {
+        std.sys.Env.TestControl.set("SANGUINE_TEST_KEY", "tok-123\n")
+        let got = sanguine.auth.AuthResolver.resolve(.EnvVar { name: "SANGUINE_TEST_KEY" })?
+        assert got.expose() == "tok-123"
+    }
+}
+
+test "missing env var fails cleanly without leaking key value" {
+    provide { std.sys.Env.Test, std.sys.Process.Test, sanguine.auth.AuthResolver.Live } {
+        let res = try sanguine.auth.AuthResolver.resolve(.EnvVar { name: "SANGUINE_MISSING_KEY" })
+        assert res is .Err
+    }
+}

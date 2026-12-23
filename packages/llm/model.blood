@@ -1,0 +1,480 @@
+namespace sanguine.llm
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ThinkingLevel {
+    Off
+    Minimal
+    Low
+    Medium
+    High
+    XHigh
+    Max
+}
+
+pub fn ThinkingLevel.parse(raw: str) -> Option<ThinkingLevel> {
+    match raw {
+        "off" => .Some(.Off)
+        "minimal" => .Some(.Minimal)
+        "low" => .Some(.Low)
+        "medium" => .Some(.Medium)
+        "high" => .Some(.High)
+        "xhigh" => .Some(.XHigh)
+        "max" => .Some(.Max)
+        _ => .None
+    }
+}
+
+pub fn ThinkingLevel.label(t: ThinkingLevel) -> str {
+    match t {
+        .Off => "off"
+        .Minimal => "minimal"
+        .Low => "low"
+        .Medium => "medium"
+        .High => "high"
+        .XHigh => "xhigh"
+        .Max => "max"
+    }
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ProviderKind {
+    Anthropic
+    OpenAiChat
+    OpenRouter
+    LocalOpenAi
+}
+
+pub fn ProviderKind.parse(raw: str) -> Option<ProviderKind> {
+    match raw {
+        "anthropic" => .Some(.Anthropic)
+        "openai_chat" | "openai" => .Some(.OpenAiChat)
+        "openrouter" => .Some(.OpenRouter)
+        "local_openai" | "local" => .Some(.LocalOpenAi)
+        _ => .None
+    }
+}
+
+@derive(Eq, Show)
+pub struct ModelSpec {
+    pub provider: str
+    pub id: str
+    pub kind: ProviderKind
+    pub base_url: str
+    pub n_ctx: u64
+    pub max_output_tokens: u64
+    pub supports_images: bool = true
+    pub thinking_levels: Vec<ThinkingLevel> = [.Off]
+    pub extra_body_json: str = ""
+    pub api_key_env: str = ""
+}
+
+pub fn ModelSpec.qualified(s: ModelSpec) -> str {
+    "${s.provider}/${s.id}"
+}
+
+pub fn ModelSpec.supports_thinking(s: ModelSpec, lvl: ThinkingLevel) -> bool {
+    for t in s.thinking_levels {
+        if t == lvl {
+            return true
+        }
+    }
+    false
+}
+
+@derive(Eq, Show)
+pub enum ModelError {
+    EmptySelector
+    MalformedSelector { raw: str }
+    UnknownModel { selector: str }
+    UnsupportedThinking { selector: str, level: str }
+}
+
+pub struct ModelRegistry {
+    priv models: Map<str, ModelSpec>
+}
+
+priv fn all_thinking() -> Vec<ThinkingLevel> {
+    [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
+}
+
+pub fn ModelRegistry.new() -> ModelRegistry {
+    ModelRegistry { models: Map.new() }
+}
+
+pub fn ModelRegistry.register(mut r: ModelRegistry, move spec: ModelSpec) {
+    let key = spec.qualified()
+    r.models.insert(key, move spec)
+}
+
+pub fn ModelRegistry.len(r: ModelRegistry) -> u64 {
+    r.models.len()
+}
+
+pub fn ModelRegistry.list_keys(r: ModelRegistry) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in r.models.keys_view() {
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn ModelRegistry.with_builtins() -> ModelRegistry {
+    let r = ModelRegistry.new()
+    // Anthropic frontier models
+    r.register(ModelSpec {
+        provider: "anthropic",
+        id: "claude-opus-5-6",
+        kind: .Anthropic,
+        base_url: "https://api.anthropic.com",
+        n_ctx: 1_000_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "ANTHROPIC_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "anthropic",
+        id: "claude-sonnet-5-6",
+        kind: .Anthropic,
+        base_url: "https://api.anthropic.com",
+        n_ctx: 1_000_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "ANTHROPIC_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "anthropic",
+        id: "claude-haiku-5-5",
+        kind: .Anthropic,
+        base_url: "https://api.anthropic.com",
+        n_ctx: 1_000_000,
+        max_output_tokens: 64_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "ANTHROPIC_API_KEY",
+    })
+    // OpenAI frontier models
+    r.register(ModelSpec {
+        provider: "openai",
+        id: "gpt-5.6-luna",
+        kind: .OpenAiChat,
+        base_url: "https://api.openai.com/v1",
+        n_ctx: 272_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "OPENAI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "openai",
+        id: "gpt-5.6-sol",
+        kind: .OpenAiChat,
+        base_url: "https://api.openai.com/v1",
+        n_ctx: 272_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "OPENAI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "openai",
+        id: "gpt-6-astra",
+        kind: .OpenAiChat,
+        base_url: "https://api.openai.com/v1",
+        n_ctx: 272_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "OPENAI_API_KEY",
+    })
+    // OpenRouter flagship aliases
+    r.register(ModelSpec {
+        provider: "openrouter",
+        id: "anthropic/claude-opus-5-6",
+        kind: .OpenRouter,
+        base_url: "https://openrouter.ai/api/v1",
+        n_ctx: 1_000_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "OPENROUTER_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "openrouter",
+        id: "google/gemini-4-carbon",
+        kind: .OpenRouter,
+        base_url: "https://openrouter.ai/api/v1",
+        n_ctx: 1_000_000,
+        max_output_tokens: 32_768,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "OPENROUTER_API_KEY",
+    })
+    // Coding-plan providers (Kimi/Moonshot & Z.ai)
+    r.register(ModelSpec {
+        provider: "kimi-coding",
+        id: "k3.1-pro",
+        kind: .OpenAiChat,
+        base_url: "https://api.moonshot.ai/v1",
+        n_ctx: 1_000_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "KIMI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "kimi-coding",
+        id: "k3.2-flash",
+        kind: .OpenAiChat,
+        base_url: "https://api.moonshot.ai/v1",
+        n_ctx: 1_000_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "KIMI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "zai",
+        id: "glm-5.4",
+        kind: .OpenAiChat,
+        base_url: "https://api.z.ai/api/paas/v4",
+        n_ctx: 200_000,
+        max_output_tokens: 64_000,
+        supports_images: true,
+        thinking_levels: [.Low, .Medium, .High, .XHigh, .Max],
+        api_key_env: "ZAI_API_KEY",
+    })
+    r
+}
+
+priv fn find_last_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Fail-closed selector resolution: checks exact `provider/model` match first
+/// (so model IDs containing colons like `homelab-1/qwen:32b` work cleanly),
+/// then splits only the final `:thinking` suffix when not an exact match.
+pub fn ModelRegistry.resolve(r: ModelRegistry, raw: str) -> (ModelSpec, ThinkingLevel) fails { ModelError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail ModelError.EmptySelector {}
+    }
+    if !trimmed.contains("/") {
+        fail ModelError.MalformedSelector { raw: trimmed }
+    }
+    // 1. Exact match (no thinking suffix; defaults to .Off if supported, else first supported level)
+    if r.models.get_cloned(trimmed) is .Some(spec) {
+        let def_lvl = if spec.supports_thinking(.Off) {
+            ThinkingLevel.Off
+        } else if !spec.thinking_levels.is_empty() {
+            spec.thinking_levels[0]
+        } else {
+            ThinkingLevel.Off
+        }
+        return (move spec, def_lvl)
+    }
+    // 2. Peel trailing `:thinking`
+    let .Some(colon_idx) = find_last_byte(trimmed, ':') else {
+        fail ModelError.UnknownModel { selector: trimmed }
+    }
+    let base: str = trimmed[0..colon_idx].clone()
+    let suffix: str = trimmed[colon_idx + 1..trimmed.len()].clone()
+    let .Some(spec) = r.models.get_cloned(base) else {
+        fail ModelError.UnknownModel { selector: trimmed }
+    }
+    let .Some(lvl) = ThinkingLevel.parse(suffix) else {
+        fail ModelError.UnsupportedThinking { selector: trimmed, level: suffix }
+    }
+    if !spec.supports_thinking(lvl) {
+        fail ModelError.UnsupportedThinking { selector: trimmed, level: suffix }
+    }
+    (move spec, lvl)
+}
+
+pub fn ModelRegistry.merge_config(mut r: ModelRegistry, cfg: SanguineConfig) {
+    let prov_map: Map<str, ProviderConfig> = Map.new()
+    for p in cfg.providers {
+        prov_map.insert(p.name.clone(), p.clone())
+    }
+    // 1. Apply [providers.<name>] overrides to ALL existing built-in models for that provider
+    let keys = r.list_keys()
+    for k in keys {
+        let .Some(ex) = r.models.get_cloned(k) else { continue }
+        if prov_map.get_cloned(ex.provider) is .Some(pc) {
+            let updated = ex
+            if pc.kind is .Some(pk) {
+                updated.kind = pk
+            }
+            if !pc.base_url.is_empty() {
+                updated.base_url = pc.base_url.clone()
+            }
+            if !pc.api_key_env.is_empty() {
+                updated.api_key_env = pc.api_key_env.clone()
+            }
+            r.register(move updated)
+        }
+    }
+    // 2. Apply [models.<selector>] overrides, inheriting existing built-in defaults where omitted
+    for m in cfg.models {
+        let slash = try m.selector.find("/")
+        let .Ok(slash_idx) = slash else { continue }
+        let prov_name: str = m.selector[0..slash_idx].clone()
+        let model_id: str = m.selector[slash_idx + 1..m.selector.len()].clone()
+        let existing = r.models.get_cloned(m.selector)
+        let prov_cfg = prov_map.get_cloned(prov_name)
+        let kind = match prov_cfg {
+            .Some(pc) => match pc.kind {
+                .Some(pk) => pk
+                .None => match existing {
+                    .Some(ex) => ex.kind
+                    .None => ProviderKind.LocalOpenAi
+                }
+            }
+            .None => match existing {
+                .Some(ex) => ex.kind
+                .None => ProviderKind.LocalOpenAi
+            }
+        }
+        let base_url = match prov_cfg {
+            .Some(pc) => if !pc.base_url.is_empty() {
+                pc.base_url.clone()
+            } else {
+                match existing {
+                    .Some(ex) => ex.base_url.clone()
+                    .None => "http://127.0.0.1:8080/v1"
+                }
+            }
+            .None => match existing {
+                .Some(ex) => ex.base_url.clone()
+                .None => "http://127.0.0.1:8080/v1"
+            }
+        }
+        let api_key_env = match prov_cfg {
+            .Some(pc) => if !pc.api_key_env.is_empty() {
+                pc.api_key_env.clone()
+            } else {
+                match existing {
+                    .Some(ex) => ex.api_key_env.clone()
+                    .None => ""
+                }
+            }
+            .None => match existing {
+                .Some(ex) => ex.api_key_env.clone()
+                .None => ""
+            }
+        }
+        let n_ctx = if m.n_ctx > 0 { m.n_ctx } else {
+            match existing { .Some(ex) => ex.n_ctx, .None => 128_000 }
+        }
+        let max_out = if m.max_output_tokens > 0 { m.max_output_tokens } else {
+            match existing { .Some(ex) => ex.max_output_tokens, .None => 32_768 }
+        }
+        let supports_images = match m.supports_images {
+            .Some(b) => b
+            .None => match existing { .Some(ex) => ex.supports_images, .None => true }
+        }
+        let extra = if !m.extra_body_json.is_empty() { m.extra_body_json.clone() } else {
+            match existing { .Some(ex) => ex.extra_body_json.clone(), .None => "" }
+        }
+        r.register(ModelSpec {
+            provider: prov_name,
+            id: model_id,
+            kind,
+            base_url,
+            n_ctx,
+            max_output_tokens: max_out,
+            supports_images,
+            thinking_levels: all_thinking(),
+            extra_body_json: extra,
+            api_key_env,
+        })
+    }
+}
+
+/// Merges OpenRouter `/api/v1/models` JSON catalog (`{"data":[{"id":"...","context_length":...},...]}`).
+pub fn ModelRegistry.merge_openrouter_catalog(mut r: ModelRegistry, raw_json: str) -> u64 fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    let data = cur.field("data")?
+    let added: u64 = 0
+    while data.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let key = "openrouter/${id}"
+        let existing = r.models.get_cloned(key)
+        let n_ctx = (try { item.field("context_length")?.as_u64()? }).ok() ?? (match existing {
+            .Some(ex) => ex.n_ctx
+            .None => 128_000
+        })
+        let top_max = (try { item.field("top_provider")?.field("max_completion_tokens")?.as_u64()? }).ok() ?? 0
+        let max_output = if top_max > 0 {
+            top_max
+        } else {
+            match existing {
+                .Some(ex) => ex.max_output_tokens
+                .None => 32_768
+            }
+        }
+        let supports_images = match existing {
+            .Some(ex) => ex.supports_images
+            .None => true
+        }
+        r.register(ModelSpec {
+            provider: "openrouter",
+            id,
+            kind: .OpenRouter,
+            base_url: match existing { .Some(ex) => ex.base_url.clone(), .None => "https://openrouter.ai/api/v1" },
+            n_ctx,
+            max_output_tokens: max_output,
+            supports_images,
+            thinking_levels: all_thinking(),
+            api_key_env: match existing { .Some(ex) => ex.api_key_env.clone(), .None => "OPENROUTER_API_KEY" },
+        })
+        added += 1
+    }
+    added
+}
+
+/// Merges local OpenAI-compatible `/v1/models` JSON (`{"data":[{"id":"...","meta":{"n_ctx":...}}]}`).
+pub fn ModelRegistry.merge_local_models(
+    mut r: ModelRegistry,
+    provider: str,
+    base_url: str,
+    raw_json: str,
+) -> u64 fails { std.json.Bad } {
+    let cur = std.json.Cursor.new(raw_json)
+    let data = cur.field("data")?
+    let added: u64 = 0
+    while data.next_elem()? is .Some(item) {
+        let id = item.field("id")?.as_str()?
+        let n_ctx: u64 = 128_000
+        let meta_res = try { item.field("meta")?.field("n_ctx")?.as_u64()? }
+        if meta_res is .Ok(v) && v > 0 {
+            n_ctx = v
+        } else {
+            let direct = try { item.field("context_length")?.as_u64()? }
+            if direct is .Ok(v2) && v2 > 0 {
+                n_ctx = v2
+            }
+        }
+        r.register(ModelSpec {
+            provider: provider.clone(),
+            id,
+            kind: .LocalOpenAi,
+            base_url: base_url.clone(),
+            n_ctx,
+            max_output_tokens: n_ctx,
+            supports_images: false,
+            thinking_levels: all_thinking(),
+            api_key_env: "",
+        })
+        added += 1
+    }
+    added
+}

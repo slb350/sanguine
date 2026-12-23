@@ -1,0 +1,284 @@
+namespace sanguine.tools
+
+priv const MAX_IMAGE_BYTES: u64 = 10_485_760
+priv const MAX_TEXT_READ_BYTES: u64 = 262_144
+priv const MAX_READ_FILE_BYTES: u64 = 16_777_216
+
+priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
+    if max_bytes >= s.len() {
+        return s.len()
+    }
+    let idx = max_bytes
+    while idx > 0 && (s.byte(idx) & 0xc0u8) == 0x80u8 {
+        idx -= 1
+    }
+    idx
+}
+
+priv fn utf8_ceil_boundary_bytes(b: [u8], start: u64) -> u64 {
+    let idx = start
+    while idx < b.len && (b[idx] & 0xc0u8) == 0x80u8 {
+        idx += 1
+    }
+    idx
+}
+
+priv fn resolve_path(cwd: str, raw: str) -> str {
+    if raw.starts_with("/") {
+        std.path.normalize(raw)
+    } else {
+        std.path.normalize(std.path.join(cwd, raw))
+    }
+}
+
+priv fn resolve_write_target(path: str) -> str needs { std.sys.Fs } {
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if exists {
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Symlink) {
+            return (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
+        }
+    }
+    path.clone()
+}
+
+/// Writes `bytes` atomically while keeping existing symlinks intact and preserving existing POSIX
+/// permissions (e.g. `0o755` executable bit on scripts).
+priv fn write_preserving_mode_and_symlink(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = resolve_write_target(path)
+    let exists = (try std.sys.Fs.exists(target)).ok() ?? false
+    if exists {
+        // `Fs.write` delegates to `save_atomic` (`replace_file`) on SystemFs, which preserves
+        // the existing file's `0o777` mode via `fchmod` before atomic rename.
+        std.sys.Fs.write(target, bytes.to_vec())?
+    } else {
+        std.sys.Fs.write_atomic(target, bytes)?
+    }
+}
+
+priv fn u32_be(b: [u8], off: u64) -> u32 {
+    ((b[off].to_u32()) << 24) | ((b[off + 1].to_u32()) << 16) | ((b[off + 2].to_u32()) << 8) | b[off + 3].to_u32()
+}
+
+priv fn u16_be(b: [u8], off: u64) -> u32 {
+    ((b[off].to_u32()) << 8) | b[off + 1].to_u32()
+}
+
+priv fn u24_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | ((b[off + 1].to_u32()) << 8) | ((b[off + 2].to_u32()) << 16)
+}
+
+priv fn detect_image(data: [u8]) -> Option<(sanguine.core.ImageMediaType, u32, u32)> {
+    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR at byte 16..24
+    if data.len() >= 24 && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8 {
+        let w = u32_be(data, 16)
+        let h = u32_be(data, 20)
+        return .Some((.Png, w, h))
+    }
+    // JPEG: FF D8 FF ... scan for SOF0 (0xC0) or SOF2 (0xC2)
+    if data.len() >= 4 && data[0] == 0xffu8 && data[1] == 0xd8u8 && data[2] == 0xffu8 {
+        let i: u64 = 2
+        while i + 9 <= data.len() {
+            if data[i] != 0xffu8 { break }
+            let marker = data[i + 1]
+            if marker == 0xc0u8 || marker == 0xc2u8 {
+                let h = u16_be(data, i + 5)
+                let w = u16_be(data, i + 7)
+                return .Some((.Jpeg, w, h))
+            }
+            if marker == 0xd9u8 || marker == 0xdau8 { break }
+            let seg_len = u16_be(data, i + 2).to_u64()
+            if seg_len < 2 { break }
+            i += 2 + seg_len
+        }
+        return .Some((.Jpeg, 0u32, 0u32))
+    }
+    // WebP: RIFF....WEBP
+    if data.len() >= 30 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
+        if data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X' {
+            let w = u24_le(data, 24) + 1u32
+            let h = u24_le(data, 27) + 1u32
+            return .Some((.Webp, w, h))
+        }
+        return .Some((.Webp, 0u32, 0u32))
+    }
+    .None
+}
+
+priv fn looks_binary(data: [u8]) -> bool {
+    let probe = std.num.min<u64>(data.len(), 8192)
+    for i in 0..probe {
+        if data[i] == 0 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn run_read(
+    cwd: str,
+    session_id: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs { std.sys.Fs, sanguine.core.ArtifactStore } {
+    let cur = std.json.Cursor.new(args_json)
+    let raw_path = (try { cur.field("path")?.as_str()? }).ok() ?? ""
+    if raw_path.trim().is_empty() {
+        return sanguine.core.ToolOutput.error("read: missing required field `path`")
+    }
+    let offset = (try { cur.field("offset")?.as_u64()? }).ok() ?? 1
+    let limit = (try { cur.field("limit")?.as_u64()? }).ok() ?? 0
+    let full = resolve_path(cwd, raw_path)
+
+    // Pre-check file size before loading into RAM
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(st) {
+        if st.len > MAX_READ_FILE_BYTES {
+            return sanguine.core.ToolOutput.error("read: file `$full` exceeds 16 MiB read limit (${st.len} bytes); use bash or grep to inspect")
+        }
+    }
+
+    let bytes_res = try std.sys.Fs.read(full)
+    let .Ok(data) = move bytes_res else {
+        return sanguine.core.ToolOutput.error("read: failed to read `$full`")
+    }
+
+    if detect_image(data.view_of()) is .Some((media_type, width, height)) {
+        if data.len() > MAX_IMAGE_BYTES {
+            return sanguine.core.ToolOutput.error("read: image `$full` exceeds 10 MiB limit (${data.len()} bytes)")
+        }
+        let art_res = try sanguine.core.ArtifactStore.put_bytes(session_id, media_type.ext(), data.view_of())
+        let .Ok(artifact_id) = move art_res else {
+            return sanguine.core.ToolOutput.error("read: failed to store image artifact for `$full`")
+        }
+        return sanguine.core.ToolOutput {
+            blocks: [.Image { media_type, artifact_id, width, height }],
+            is_error: false,
+            diff_preview: .None,
+        }
+    }
+
+    if looks_binary(data.view_of()) {
+        return sanguine.core.ToolOutput.error("read: refusing non-image binary file `$full` (${data.len()} bytes)")
+    }
+
+    let text_res = try std.text.from_utf8(data)
+    let .Ok(text) = move text_res else {
+        return sanguine.core.ToolOutput.error("read: `$full` is not valid UTF-8 text")
+    }
+    let lines = text.split("\n")
+    let total = if !lines.is_empty() && lines[lines.len() - 1].is_empty() && text.ends_with("\n") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    }
+    let start_idx = if offset > 0 { offset - 1 } else { 0 }
+    if start_idx >= total {
+        return sanguine.core.ToolOutput.text("")
+    }
+    let end_idx = if limit > 0 {
+        let room = total - start_idx
+        if limit >= room { total } else { start_idx + limit }
+    } else {
+        total
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start_idx..end_idx {
+        let line_no = i + 1
+        let line = lines[i]
+        let remaining = if out.len() < MAX_TEXT_READ_BYTES { MAX_TEXT_READ_BYTES - out.len() } else { 0 }
+        if remaining == 0 {
+            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+        out.push_u64(line_no)
+        out.push_str(": ")
+        if line.len() > remaining {
+            let cut = utf8_floor_boundary(line, remaining)
+            out.push_str(line[0..cut])
+            out.push_str(" ... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        if out.len() >= MAX_TEXT_READ_BYTES {
+            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+    }
+    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+}
+
+pub fn run_write(
+    cwd: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(args_json)
+    let raw_path = (try { cur.field("path")?.as_str()? }).ok() ?? ""
+    if raw_path.trim().is_empty() {
+        return sanguine.core.ToolOutput.error("write: missing required field `path`")
+    }
+    let content_res = try { cur.field("content")?.as_str()? }
+    let .Ok(content) = move content_res else {
+        return sanguine.core.ToolOutput.error("write: missing required field `content`")
+    }
+    let full = resolve_path(cwd, raw_path)
+    if (try std.path.parent(full)) is .Ok(dir) {
+        if !dir.is_empty() {
+            let mk = try std.sys.Fs.make_dir_all(dir)
+            if mk is .Err(_) {
+                return sanguine.core.ToolOutput.error("write: failed to create parent directory `$dir`")
+            }
+        }
+    }
+    let wr = try write_preserving_mode_and_symlink(full, content)
+    if wr is .Err(_) {
+        return sanguine.core.ToolOutput.error("write: failed to write `$full`")
+    }
+    sanguine.core.ToolOutput.text("wrote ${content.len()} bytes to $full")
+}
+
+pub fn run_edit(
+    cwd: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs { std.sys.Fs } {
+    let cur = std.json.Cursor.new(args_json)
+    let raw_path = (try { cur.field("path")?.as_str()? }).ok() ?? ""
+    let old_res = try { cur.field("old_text")?.as_str()? }
+    let new_res = try { cur.field("new_text")?.as_str()? }
+    let replace_all = (try { cur.field("replace_all")?.as_bool()? }).ok() ?? false
+    if raw_path.trim().is_empty() {
+        return sanguine.core.ToolOutput.error("edit: missing required field `path`")
+    }
+    let .Ok(old_text) = move old_res else {
+        return sanguine.core.ToolOutput.error("edit: missing required field `old_text`")
+    }
+    let .Ok(new_text) = move new_res else {
+        return sanguine.core.ToolOutput.error("edit: missing required field `new_text`")
+    }
+    if old_text.is_empty() {
+        return sanguine.core.ToolOutput.error("edit: `old_text` must not be empty")
+    }
+    let full = resolve_path(cwd, raw_path)
+    let orig_res = try std.sys.Fs.read(full)
+    let .Ok(orig_bytes) = move orig_res else {
+        return sanguine.core.ToolOutput.error("edit: failed to read `$full`")
+    }
+    let matches = diff.edit_matches(orig_bytes.view_of(), old_text)
+    if matches.spans.is_empty() {
+        return sanguine.core.ToolOutput.error("edit: `old_text` not found in `$full`")
+    }
+    if !replace_all && matches.spans.len() > 1 {
+        return sanguine.core.ToolOutput.error("edit: `old_text` matched ${matches.spans.len()} times in `$full`; provide more context or set replace_all: true")
+    }
+    let updated = diff.edit_apply(orig_bytes.view_of(), old_text, new_text, replace_all)
+    let patch_bytes = diff.format_unified(orig_bytes.view_of(), updated.view_of(), raw_path, raw_path, 3)
+    let patch_str = std.text.from_utf8_slice(patch_bytes.view_of()) ?? ""
+    let wr = try write_preserving_mode_and_symlink(full, updated.view_of())
+    if wr is .Err(_) {
+        return sanguine.core.ToolOutput.error("edit: failed to write updated `$full`")
+    }
+    sanguine.core.ToolOutput {
+        blocks: [.Text { text: "edited $full (${matches.spans.len()} replacement(s))" }],
+        is_error: false,
+        diff_preview: if patch_str.is_empty() { .None } else { .Some(patch_str) },
+    }
+}

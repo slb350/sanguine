@@ -1,0 +1,150 @@
+namespace sanguine.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ExecutionMode {
+    Auto
+    Sdd
+    Manual
+}
+
+@derive(Eq, Show)
+pub struct InvalidMode {
+    pub raw: str
+}
+
+pub fn ExecutionMode.default() -> ExecutionMode {
+    .Auto
+}
+
+pub fn ExecutionMode.parse(raw: str) -> ExecutionMode fails { InvalidMode } {
+    match raw.trim() {
+        "auto" => .Auto
+        "sdd" => .Sdd
+        "manual" => .Manual
+        _ => fail InvalidMode { raw: raw.clone() }
+    }
+}
+
+pub fn ExecutionMode.label(m: ExecutionMode) -> str {
+    match m {
+        .Auto => "auto"
+        .Sdd => "sdd"
+        .Manual => "manual"
+    }
+}
+
+pub fn ExecutionMode.to_u8(m: ExecutionMode) -> u8 {
+    match m {
+        .Auto => 0u8
+        .Sdd => 1u8
+        .Manual => 2u8
+    }
+}
+
+pub fn ExecutionMode.from_u8(v: u8) -> ExecutionMode {
+    match v {
+        1u8 => .Sdd
+        2u8 => .Manual
+        _ => .Auto
+    }
+}
+
+@derive(Eq, Show)
+pub enum ApprovalDecision {
+    AllowOnce
+    AllowSession
+    Deny { reason: str }
+}
+
+pub service ApprovalGate {
+    fn check(mode: ExecutionMode, tool_name: str, args_json: str, mutating: bool) -> ApprovalDecision;
+}
+
+pub layer ApprovalGate.AutoAllow: ApprovalGate {
+    fn check(_mode: ExecutionMode, _tool_name: str, _args_json: str, _mutating: bool) -> ApprovalDecision {
+        .AllowOnce
+    }
+}
+
+pub layer ApprovalGate.DenyManual: ApprovalGate {
+    fn check(mode: ExecutionMode, tool_name: str, _args_json: str, mutating: bool) -> ApprovalDecision {
+        if mode == .Manual && mutating {
+            .Deny { reason: "manual mode denied mutating tool: $tool_name" }
+        } else {
+            .AllowOnce
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub enum InboxEvent {
+    UserSteer { text: str }
+    UserFollowUp { text: str }
+    PeerMessage { from_session: str, text: str, mode: str }
+    ExtensionTrigger { ext: str, payload: str }
+    ChildEvent { child_id: str, payload: str }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ContextBudgetSnapshot {
+    pub n_ctx: u64 = 0
+    pub system_tokens: u64 = 0
+    pub tools_tokens: u64 = 0
+    pub history_tokens: u64 = 0
+    pub image_tokens: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct TreeRowSnapshot {
+    pub id: str
+    pub label: str
+    pub active: bool = false
+}
+
+@derive(Eq, Show)
+pub enum AgentEvent {
+    TurnStart { model: str, mode: ExecutionMode }
+    TextDelta { text: str }
+    ThinkingDelta { text: str }
+    ToolCallStart { id: str, name: str, args_json: str }
+    ToolOutputDelta { id: str, chunk: str }
+    ToolCallEnd { id: str, name: str, is_error: bool, diff_preview: Option<str> }
+    TurnUsage { usage: TokenUsage }
+    BudgetUpdate { budget: ContextBudgetSnapshot }
+    TreeUpdate { rows: Vec<TreeRowSnapshot> }
+    TurnDone { reason: StopReason }
+    StatusNotice { text: str }
+    Error { message: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HookPoint {
+    SessionStart
+    TurnStart
+    ContextBuild
+    PreRequest
+    PostRequest
+    ToolCall
+    ToolResult
+    PreCompact
+    PostCompact
+    TurnEnd
+    SessionEnd
+}
+
+@derive(Eq, Show)
+pub enum HookDecision {
+    Continue
+    Deny { reason: str }
+    RewriteArgs { args_json: str }
+}
+
+pub service HookBus {
+    fn fire(point: HookPoint, payload_json: str) -> HookDecision;
+}
+
+pub layer HookBus.Noop: HookBus {
+    fn fire(_point: HookPoint, _payload_json: str) -> HookDecision {
+        .Continue
+    }
+}

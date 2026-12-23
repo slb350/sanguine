@@ -1,0 +1,214 @@
+namespace sanguine.curl.tests
+
+priv fn loopback_addr() -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn drain_http_request(conn: std.os.Fd) needs { std.sys.Net } {
+    let req_buf = std.bytes.Bytes.new()
+    for _ in 0..32u64 {
+        let n = (try std.sys.Net.recv_upto(conn, mut req_buf, 4096)).ok() ?? 0
+        if n == 0 { break }
+        let s = std.text.from_utf8_slice(req_buf.view_of()) ?? ""
+        if s.contains("\r\n\r\n") { break }
+    }
+}
+
+test "curl Live streams chunked SSE from local loopback server" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ch = std.sync.Channel.new<Vec<u8>>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer close_fd_quiet(move conn)
+                drain_http_request(conn)
+                let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                std.sys.Net.send(conn, resp)?
+                std.sys.Net.send(conn, "d\r\ndata: hello\n\n\r\n")?
+                std.sys.Net.send(conn, "d\r\ndata: world\n\n\r\n")?
+                std.sys.Net.send(conn, "0\r\n\r\n")?
+            }
+            let client = fork {
+                defer std.sync.Sink.close(sink)
+                let req = sanguine.llm.StreamRequest {
+                    url: "http://127.0.0.1:${port}/v1/messages",
+                    headers: [sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" }],
+                    body: "{\"hi\":1}",
+                    timeout_ms: 5000,
+                }
+                sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+            }
+            let acc = std.bytes.Bytes.new()
+            while (try ch.recv()) is .Ok(chunk) {
+                acc.push_bytes(chunk.view_of())
+            }
+            let _ = std.tasks.Task.join(move client)
+            let _ = std.tasks.Task.join(move srv)
+            assert (acc.to_str() ?? "") == "data: hello\n\ndata: world\n\n"
+        }
+    }
+}
+
+test "curl Live surfaces HTTP 429 status and error body cleanly" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ch = std.sync.Channel.new<Vec<u8>>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer close_fd_quiet(move conn)
+                drain_http_request(conn)
+                let body = "{\"error\":\"rate_limited\"}"
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                std.sys.Net.send(conn, resp)?
+            }
+            let req = sanguine.llm.StreamRequest {
+                url: "http://127.0.0.1:${port}/v1/chat/completions",
+                headers: [],
+                body: "{}",
+                timeout_ms: 5000,
+            }
+            let res = try {
+                defer std.sync.Sink.close(sink)
+                sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+            }
+            let _ = std.tasks.Task.join(move srv)
+            assert res is .Err(.HttpStatus { status: 429u16, .. })
+        }
+    }
+}
+
+test "curl Live aborts stalled stream within 250ms on CancelToken cancel" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ch = std.sync.Channel.new<Vec<u8>>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        let done_flag = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move done_flag)
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer close_fd_quiet(move conn)
+                drain_http_request(conn)
+                std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")?
+                std.sys.Net.send(conn, "d\r\ndata: first\n\n\r\n")?
+                let _ = done_flag.wait_timeout(2_000_000_000)
+            }
+            let client = fork {
+                defer std.sync.Sink.close(sink)
+                let req = sanguine.llm.StreamRequest {
+                    url: "http://127.0.0.1:${port}/v1/messages",
+                    headers: [],
+                    body: "{}",
+                    timeout_ms: 5000,
+                }
+                sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+            }
+            // Wait deterministically for the first live chunk, then cancel immediately
+            let first_res = try ch.recv()
+            let cancel_ns = std.sys.Clock.now()
+            cs.cancel()
+            let res = std.tasks.Task.join(move client)
+            let elapsed_ms = (std.sys.Clock.now() - cancel_ns) / 1_000_000
+            done_flag.notify_all()
+            let _ = std.tasks.Task.join(move srv)
+            let first_len = match move first_res { .Ok(v) => v.len(), .Err(_) => 0u64 }
+            assert first_len > 0 && res is .Err(.Cancelled) && elapsed_ms < 250
+        }
+    }
+}
+
+test "curl Live rejects HTTP 302 redirects as HttpStatus and decodes invalid utf8 error bodies lossily" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ch = std.sync.Channel.new<Vec<u8>>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer close_fd_quiet(move conn)
+                drain_http_request(conn)
+                let resp = std.bytes.Bytes.new()
+                resp.push_str("HTTP/1.1 302 Found\r\nLocation: https://example.com/\r\nContent-Length: 9\r\nConnection: close\r\n\r\nerr:")
+                resp.push_byte(0xffu8)
+                resp.push_str("tail")
+                std.sys.Net.send(conn, resp.view_of())?
+            }
+            let req = sanguine.llm.StreamRequest {
+                url: "http://127.0.0.1:${port}/v1/messages",
+                headers: [],
+                body: "{}",
+                timeout_ms: 5000,
+            }
+            let res = try {
+                defer std.sync.Sink.close(sink)
+                sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+            }
+            let _ = std.tasks.Task.join(move srv)
+            match res {
+                .Err(.HttpStatus { status, body }) => {
+                    assert status == 302u16 && body.contains("err:") && body.contains("tail")
+                }
+                _ => assert false
+            }
+        }
+    }
+}
+
+test "curl Live rejects non-http protocols like file://" {
+    provide { std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let ch = std.sync.Channel.new<Vec<u8>>(4)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        let req = sanguine.llm.StreamRequest {
+            url: "file:///etc/hosts",
+            headers: [],
+            body: "",
+            timeout_ms: 2000,
+        }
+        let res = try {
+            defer std.sync.Sink.close(sink)
+            sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+        }
+        assert res is .Err(.Network { .. })
+    }
+}

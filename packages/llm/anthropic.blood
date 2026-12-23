@@ -1,0 +1,393 @@
+namespace sanguine.llm
+
+priv fn is_adaptive_anthropic_model(id: str) -> bool {
+    id.starts_with("claude-opus-5")
+        || id.starts_with("claude-sonnet-5")
+        || id.starts_with("claude-haiku-5")
+        || id.starts_with("claude-opus-4-6")
+        || id.starts_with("claude-sonnet-4-6")
+}
+
+priv fn adaptive_effort_str(lvl: ThinkingLevel) -> Option<str> {
+    match lvl {
+        .Off => .None
+        .Minimal => .Some("low")
+        .Low => .Some("low")
+        .Medium => .Some("medium")
+        .High => .Some("high")
+        .XHigh => .Some("xhigh")
+        .Max => .Some("max")
+    }
+}
+
+priv fn legacy_thinking_budget_for(lvl: ThinkingLevel, max_tokens: u64) -> Option<u64> {
+    if max_tokens <= 1024 {
+        return .None
+    }
+    let target: u64 = match lvl {
+        .Off => return .None
+        .Minimal => 1024
+        .Low => 4096
+        .Medium => 10240
+        .High => 24576
+        .XHigh => 49152
+        .Max => 65536
+    }
+    let cap = max_tokens - 1
+    let budget = std.num.min<u64>(target, cap)
+    if budget < 1024 { .None } else { .Some(budget) }
+}
+
+pub fn sanitize_json_object(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        return "{}"
+    }
+    let parsed = try std.json.Value.parse(trimmed)
+    match parsed {
+        .Ok(v) => if v.is_object() { trimmed } else { "{}" }
+        .Err(_) => "{}"
+    }
+}
+
+priv fn is_emittable_anthropic_block(block: sanguine.core.ContentBlock) -> bool {
+    match block {
+        .Thinking { signature, .. } => match signature {
+            .Some(sig) => !sig.is_empty()
+            .None => false
+        }
+        _ => true
+    }
+}
+
+priv fn push_anthropic_block(
+    mut out: std.bytes.Bytes,
+    block: sanguine.core.ContentBlock,
+    supports_images: bool,
+    images: Map<str, Vec<u8>>,
+    cache_ephemeral: bool,
+) {
+    match block {
+        .Text { text } => {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode(text))
+            if cache_ephemeral {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte('}')
+        }
+        .Thinking { text, signature } => {
+            if signature is .Some(sig) && !sig.is_empty() {
+                out.push_str("{\"type\":\"thinking\",\"thinking\":")
+                out.push_str(std.json.encode(text))
+                out.push_str(",\"signature\":")
+                out.push_str(std.json.encode(sig))
+                out.push_byte('}')
+            }
+        }
+        .RedactedThinking { data } => {
+            out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
+            out.push_str(std.json.encode(data))
+            out.push_byte('}')
+        }
+        .ToolUse { id, name, args_json } => {
+            out.push_str("{\"type\":\"tool_use\",\"id\":")
+            out.push_str(std.json.encode(id))
+            out.push_str(",\"name\":")
+            out.push_str(std.json.encode(name))
+            out.push_str(",\"input\":")
+            out.push_str(sanitize_json_object(args_json))
+            if cache_ephemeral {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte('}')
+        }
+        .ToolResult { tool_use_id, content, is_error } => {
+            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+            out.push_str(std.json.encode(tool_use_id))
+            if is_error {
+                out.push_str(",\"is_error\":true")
+            }
+            out.push_str(",\"content\":[")
+            let written: u64 = 0
+            for i in 0..content.len() {
+                if !is_emittable_anthropic_block(content[i]) { continue }
+                if written > 0 { out.push_byte(',') }
+                push_anthropic_block(mut out, content[i].clone(), supports_images, images, false)
+                written += 1
+            }
+            out.push_byte(']')
+            if cache_ephemeral {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte('}')
+        }
+        .Image { media_type, artifact_id, width, height } => {
+            if supports_images {
+                if images.get_cloned(artifact_id) is .Some(raw_bytes) {
+                    let b64 = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
+                    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                    out.push_str(std.json.encode(media_type.mime()))
+                    out.push_str(",\"data\":")
+                    out.push_str(std.json.encode(b64))
+                    out.push_byte('}')
+                    if cache_ephemeral {
+                        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+                    }
+                    out.push_byte('}')
+                    return
+                }
+            }
+            out.push_str("{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]"))
+            if cache_ephemeral {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte('}')
+        }
+        .ArtifactRef { artifact_id, preview, byte_len } => {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            out.push_str(std.json.encode("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}"))
+            if cache_ephemeral {
+                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+priv struct CoalescedMsg {
+    priv is_assistant: bool
+    priv blocks: Vec<sanguine.core.ContentBlock>
+}
+
+/// Encodes an Anthropic `/v1/messages` streaming request with hydrated image bytes.
+/// Fits required `max_tokens` strictly to `min(spec.max_output_tokens, remaining_context)` — never an artificial cap.
+pub fn anthropic_encode_request_with_images(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+    remaining_context: u64,
+    images: Map<str, Vec<u8>>,
+) -> str {
+    let fitted = std.num.min<u64>(spec.max_output_tokens, remaining_context)
+    let max_tokens = if fitted == 0 { 1024 } else { fitted }
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_str("{\"model\":")
+    out.push_str(std.json.encode(spec.id))
+    out.push_str(",\"stream\":true,\"max_tokens\":")
+    out.push_u64(max_tokens)
+    if is_adaptive_anthropic_model(spec.id) {
+        if adaptive_effort_str(thinking) is .Some(eff) {
+            out.push_str(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":")
+            out.push_str(std.json.encode(eff))
+            out.push_byte('}')
+        } else {
+            out.push_str(",\"thinking\":{\"type\":\"disabled\"}")
+        }
+    } else if legacy_thinking_budget_for(thinking, max_tokens) is .Some(budget) {
+        out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
+        out.push_u64(budget)
+        out.push_byte('}')
+    }
+    if !req.system.is_empty() {
+        out.push_str(",\"system\":[{\"type\":\"text\",\"text\":")
+        out.push_str(std.json.encode(req.system))
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
+    }
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = req.tools[i]
+            out.push_str("{\"name\":")
+            out.push_str(std.json.encode(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(std.json.encode(t.description))
+            out.push_str(",\"input_schema\":")
+            out.push_str(sanitize_json_object(if t.schema_json.trim().is_empty() { "{\"type\":\"object\"}" } else { t.schema_json.clone() }))
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+
+    // Coalesce adjacent same-role messages (e.g., Role.Tool + Role.User -> single "user" message)
+    let merged: Vec<CoalescedMsg> = []
+    for m in req.messages {
+        if m.role == .System {
+            continue
+        }
+        let is_asst = m.role == .Assistant
+        let valid_blocks: Vec<sanguine.core.ContentBlock> = []
+        for b in m.blocks {
+            if is_emittable_anthropic_block(b) {
+                valid_blocks.push(b.clone())
+            }
+        }
+        if valid_blocks.is_empty() {
+            continue
+        }
+        if !merged.is_empty() && merged[merged.len() - 1].is_assistant == is_asst {
+            let last_i = merged.len() - 1
+            for vb in move valid_blocks {
+                merged[last_i].blocks.push(move vb)
+            }
+        } else {
+            merged.push(CoalescedMsg { is_assistant: is_asst, blocks: move valid_blocks })
+        }
+    }
+
+    // Find the latest user message index for prompt cache breakpoint
+    let cache_msg_idx: Option<u64> = .None
+    for i in 0..merged.len() {
+        if !merged[i].is_assistant && !merged[i].blocks.is_empty() {
+            cache_msg_idx = .Some(i)
+        }
+    }
+
+    out.push_str(",\"messages\":[")
+    for i in 0..merged.len() {
+        if i > 0 { out.push_byte(',') }
+        let cm = merged[i]
+        let role_str = if cm.is_assistant { "assistant" } else { "user" }
+        out.push_str("{\"role\":")
+        out.push_str(std.json.encode(role_str))
+        out.push_str(",\"content\":[")
+        let add_cache_here = match cache_msg_idx {
+            .Some(ci) => ci == i
+            .None => false
+        }
+        let last_b = cm.blocks.len() - 1
+        for j in 0..cm.blocks.len() {
+            if j > 0 { out.push_byte(',') }
+            push_anthropic_block(mut out, cm.blocks[j].clone(), spec.supports_images, images, add_cache_here && j == last_b)
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn anthropic_encode_request(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+    remaining_context: u64,
+) -> str {
+    let empty: Map<str, Vec<u8>> = Map.new()
+    anthropic_encode_request_with_images(spec, thinking, req, remaining_context, empty)
+}
+
+pub struct AnthropicStreamDecoder {
+    priv tool_ids: Map<u64, str>
+    priv usage: sanguine.core.TokenUsage
+    priv stop_reason: sanguine.core.StopReason
+}
+
+pub fn AnthropicStreamDecoder.new() -> AnthropicStreamDecoder {
+    AnthropicStreamDecoder {
+        tool_ids: Map.new(),
+        usage: sanguine.core.TokenUsage {},
+        stop_reason: .EndTurn,
+    }
+}
+
+pub fn AnthropicStreamDecoder.feed(mut d: AnthropicStreamDecoder, ev: SseEvent) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    if ev.data.trim().is_empty() {
+        return out
+    }
+    let cur = std.json.Cursor.new(ev.data)
+    let payload_type = (try { cur.field("type")?.as_str()? }).ok() ?? ""
+    if ev.event_type == "error" || payload_type == "error" {
+        let kind = (try { cur.field("error")?.field("type")?.as_str()? }).ok() ?? "api_error"
+        let msg = (try { cur.field("error")?.field("message")?.as_str()? }).ok() ?? ev.data.clone()
+        out.push(.Error { kind, message: msg })
+        return out
+    }
+    if ev.event_type == "message_start" || payload_type == "message_start" {
+        if (try { cur.field("message")?.field("usage")?.field("input_tokens")?.as_u64()? }) is .Ok(v) {
+            d.usage.input_tokens = v
+        }
+        if (try { cur.field("message")?.field("usage")?.field("cache_read_input_tokens")?.as_u64()? }) is .Ok(v) {
+            d.usage.cache_read_tokens = v
+        }
+        if (try { cur.field("message")?.field("usage")?.field("cache_creation_input_tokens")?.as_u64()? }) is .Ok(v) {
+            d.usage.cache_write_tokens = v
+        }
+        return out
+    }
+    if ev.event_type == "content_block_start" || payload_type == "content_block_start" {
+        let idx = (try { cur.field("index")?.as_u64()? }).ok() ?? 0
+        let cb_res = try { cur.field("content_block")? }
+        if cb_res is .Ok(cb) {
+            let kind = (try { cb.field("type")?.as_str()? }).ok() ?? ""
+            if kind == "tool_use" {
+                let id = (try { cb.field("id")?.as_str()? }).ok() ?? ""
+                let name = (try { cb.field("name")?.as_str()? }).ok() ?? ""
+                d.tool_ids.insert(idx, id.clone())
+                out.push(.ToolCallStart { id, name })
+            } else if kind == "redacted_thinking" {
+                let data = (try { cb.field("data")?.as_str()? }).ok() ?? ""
+                if !data.is_empty() {
+                    out.push(.RedactedThinking { data })
+                }
+            }
+        }
+        return out
+    }
+    if ev.event_type == "content_block_delta" || payload_type == "content_block_delta" {
+        let idx = (try { cur.field("index")?.as_u64()? }).ok() ?? 0
+        let delta_res = try { cur.field("delta")? }
+        if delta_res is .Ok(delta) {
+            let dtype = (try { delta.field("type")?.as_str()? }).ok() ?? ""
+            if dtype == "text_delta" {
+                if (try { delta.field("text")?.as_str()? }) is .Ok(txt) {
+                    out.push(.TextDelta { text: txt })
+                }
+            } else if dtype == "thinking_delta" {
+                if (try { delta.field("thinking")?.as_str()? }) is .Ok(txt) {
+                    out.push(.ThinkingDelta { text: txt })
+                }
+            } else if dtype == "signature_delta" {
+                if (try { delta.field("signature")?.as_str()? }) is .Ok(sig) {
+                    if !sig.is_empty() {
+                        out.push(.ThinkingSignatureDelta { delta: sig })
+                    }
+                }
+            } else if dtype == "input_json_delta" {
+                if (try { delta.field("partial_json")?.as_str()? }) is .Ok(pj) {
+                    let id = d.tool_ids.get_cloned(idx) ?? ""
+                    out.push(.ToolCallArgsDelta { id, delta: pj })
+                }
+            }
+        }
+        return out
+    }
+    if ev.event_type == "content_block_stop" || payload_type == "content_block_stop" {
+        let idx = (try { cur.field("index")?.as_u64()? }).ok() ?? 0
+        if d.tool_ids.get_cloned(idx) is .Some(id) {
+            out.push(.ToolCallEnd { id })
+        }
+        return out
+    }
+    if ev.event_type == "message_delta" || payload_type == "message_delta" {
+        if (try { cur.field("usage")?.field("output_tokens")?.as_u64()? }) is .Ok(v) {
+            d.usage.output_tokens = v
+        }
+        if (try { cur.field("delta")?.field("stop_reason")?.as_str()? }) is .Ok(sr) {
+            d.stop_reason = match sr {
+                "tool_use" => .ToolUse
+                "max_tokens" => .MaxTokens
+                "refusal" => .Refusal
+                _ => .EndTurn
+            }
+        }
+        out.push(.Usage { usage: d.usage })
+        return out
+    }
+    if ev.event_type == "message_stop" || payload_type == "message_stop" {
+        out.push(.Done { reason: d.stop_reason })
+    }
+    out
+}

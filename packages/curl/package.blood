@@ -1,0 +1,20 @@
+Package {
+    name: "sanguine.curl"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.llm" }
+    ]
+    caps: [.Net, .Clock, .Scheduler]
+    test_caps: [.Net, .Clock, .Scheduler]
+    ffi: Ffi {
+        symbols: ["sanguine_curl_*"]
+        macos: Link {
+            c_sources: ["c/sanguine_curl.c"]
+            libs: ["curl"]
+        }
+        linux: Link {
+            c_sources: ["c/sanguine_curl.c"]
+            libs: ["curl"]
+        }
+    }
+}

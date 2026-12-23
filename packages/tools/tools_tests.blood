@@ -1,0 +1,208 @@
+namespace sanguine.tools.tests
+
+priv fn minimal_1x1_png() -> Vec<u8> {
+    // Valid PNG signature + IHDR chunk (width=1, height=1)
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8,
+        0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+test "read slices line ranges, attaches PNG image via ArtifactStore, and refuses non-image binary" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/a.txt", "l1\nl2\nl3\nl4\n")?
+        let r1 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":2}")
+        assert !r1.is_error && r1.first_text() == "2: l2\n3: l3\n"
+        std.sys.Fs.write("/w/img.png", minimal_1x1_png())?
+        let r2 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"img.png\"}")
+        assert !r2.is_error && r2.blocks.len() == 1
+        assert r2.blocks[0] is .Image { media_type: .Png, width: 1u32, height: 1u32, .. }
+        std.sys.Fs.write("/w/bin.dat", [0x00u8, 0x01u8, 0x02u8, 0xffu8])?
+        let r3 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"bin.dat\"}")
+        assert r3.is_error
+    }
+}
+
+test "write creates parent directories atomically and edit preserves CRLF with unified diff" {
+    provide { std.sys.MemFs } {
+        let w = sanguine.tools.run_write("/w", "{\"path\":\"sub/f.txt\",\"content\":\"a\\r\\nb\\r\\nc\\r\\n\"}")
+        assert !w.is_error
+        let ok = sanguine.tools.run_edit("/w", "{\"path\":\"sub/f.txt\",\"old_text\":\"b\",\"new_text\":\"B\"}")
+        assert !ok.is_error && ok.diff_preview is .Some(_)
+        assert std.sys.Fs.read_text("/w/sub/f.txt")? == "a\r\nB\r\nc\r\n"
+        std.sys.write_text("/w/dup.txt", "x\nx\n")?
+        let ambig = sanguine.tools.run_edit("/w", "{\"path\":\"dup.txt\",\"old_text\":\"x\",\"new_text\":\"y\"}")
+        assert ambig.is_error
+    }
+}
+
+test "grep and find respect .gitignore, cancel token, missing path, and bound line length" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-tools-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join(".gitignore")?, "ignored.txt\n")?
+        std.sys.write_text(tmp.join("ignored.txt")?, "needle\n")?
+        std.sys.write_text(tmp.join("tracked.txt")?, "needle\nother\n")?
+        let big = std.text.repeat("a", 2000)
+        std.sys.write_text(tmp.join("minified.js")?, "needle_${big}\n")?
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        let g = sanguine.tools.run_grep(tmp.path(), "{\"pattern\":\"needle\"}", tok)
+        assert !g.is_error && g.first_text().contains("tracked.txt") && !g.first_text().contains("ignored.txt")
+        // Minified line must be bounded (not full 2000+ chars)
+        assert g.first_text().len() < 1000
+
+        let f = sanguine.tools.run_find(tmp.path(), "{\"pattern\":\"*.txt\"}", tok)
+        assert !f.is_error && f.first_text().contains("tracked.txt") && !f.first_text().contains("ignored.txt")
+
+        // Missing path must fail with is_error
+        let missing_g = sanguine.tools.run_grep(tmp.path(), "{\"pattern\":\"x\",\"path\":\"does-not-exist\"}", tok)
+        let missing_f = sanguine.tools.run_find(tmp.path(), "{\"pattern\":\"*\",\"path\":\"does-not-exist\"}", tok)
+        assert missing_g.is_error && missing_f.is_error
+
+        // Cancelled token stops search cleanly
+        cs.cancel()
+        let cg = sanguine.tools.run_grep(tmp.path(), "{\"pattern\":\"needle\"}", tok)
+        let cf = sanguine.tools.run_find(tmp.path(), "{\"pattern\":\"*.txt\"}", tok)
+        assert cg.is_error && cf.is_error
+    }
+}
+
+test "read rejects invalid utf8, bounds single huge lines, and handles overflow limits" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        std.sys.Fs.make_dir_all("/w")?
+        // Invalid UTF-8 (Latin-1 byte 0xe9 with no NUL) must error, NOT return ""
+        std.sys.Fs.write("/w/latin1.txt", [0x63u8, 0x61u8, 0x66u8, 0xe9u8, 0x0au8])?
+        let bad = sanguine.tools.run_read("/w", "s1", "{\"path\":\"latin1.txt\"}")
+        assert bad.is_error
+
+        // Single 300 KiB minified line must be truncated <= 270 KiB (never overflow context)
+        let huge_line = std.text.repeat("x", 300_000)
+        std.sys.write_text("/w/huge.min.js", huge_line)?
+        let r_huge = sanguine.tools.run_read("/w", "s1", "{\"path\":\"huge.min.js\"}")
+        assert !r_huge.is_error && r_huge.first_text().len() < 270_000 && r_huge.first_text().contains("truncated")
+
+        // Huge offset+limit must not panic on integer overflow
+        std.sys.write_text("/w/short.txt", "line1\nline2\n")?
+        let r_ov = sanguine.tools.run_read("/w", "s1", "{\"path\":\"short.txt\",\"offset\":2,\"limit\":18446744073709551615}")
+        assert !r_ov.is_error && r_ov.first_text().contains("2: line2")
+    }
+}
+
+test "write and edit preserve executable mode and keep symlinks intact" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mode-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = tmp.join("deploy.sh")?
+        let os_p = std.path.OsPath.from_str(script)
+        let fd = std.sys.Fs.open_mode_os(os_p, .CreateNew, 0o755u32)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, b"#!/bin/sh\necho old\n")?
+
+        let link = tmp.join("deploy-link.sh")?
+        std.sys.Fs.symlink(script, link)?
+
+        let ed = sanguine.tools.run_edit(tmp.path(), "{\"path\":\"deploy-link.sh\",\"old_text\":\"old\",\"new_text\":\"new\"}")
+        assert !ed.is_error
+        // Symlink must still be a symlink, and target must keep owner exec bit (0o100)
+        let l_st = std.sys.Fs.lstat(link)?
+        let t_st = std.sys.Fs.stat(script)?
+        assert l_st.kind is .Symlink
+        assert (t_st.mode & 0o100u16) != 0u16
+        assert std.sys.Fs.read_text(script)?.contains("echo new")
+    }
+}
+
+test "bash strips api keys, sets pager env, spills >32KiB utf8 safely, and kills live grandchild on mid-run cancel" {
+    provide { std.sys.Host, std.os.Libc, pty.PtySys, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-bash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_root = tmp.join("arts")?
+        provide { sanguine.core.ArtifactStore.Fs(art_root) } {
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let tok = cs.token()
+            // 1. PAGER/GIT_PAGER set and known API keys absent from child environment
+            let env_cmd = "printf 'P=%s GP=%s K=%s' \"$$PAGER\" \"$$GIT_PAGER\" \"$${OPENAI_API_KEY:-unset}\""
+            let env_out = sanguine.tools.run_bash(
+                tmp.path(),
+                "s1",
+                "{\"command\":${std.json.encode(env_cmd)}}",
+                tok,
+            )
+            assert !env_out.is_error
+            let etxt = env_out.first_text()
+            assert etxt.contains("P=cat") && etxt.contains("GP=cat") && etxt.contains("K=unset")
+
+            // 2. >32 KiB output containing multi-byte UTF-8 spills to ArtifactRef with non-empty valid tail preview
+            let spill_cmd = "i=0; while [ $$i -lt 1200 ]; do printf '✓ line-%04d 0123456789abcdef0123456789abcdef\\n' $$i; i=$$((i+1)); done"
+            let spill_out = sanguine.tools.run_bash(
+                tmp.path(),
+                "s1",
+                "{\"command\":${std.json.encode(spill_cmd)}}",
+                tok,
+            )
+            assert !spill_out.is_error && spill_out.blocks.len() >= 1
+            match spill_out.blocks[0] {
+                .ArtifactRef { preview, byte_len, .. } => {
+                    assert byte_len > 32_768 && !preview.is_empty() && preview.contains("line-1199")
+                }
+                _ => assert false
+            }
+
+            // 3. Real mid-run cancel: spawn live grandchild writing its PID to pidfile, cancel while running, verify grandchild dead!
+            let pid_file = tmp.join("grandchild.pid")?
+            let cs2 = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs2)
+            let tok2 = cs2.token()
+            let bash_cmd = "sleep 30 & echo $$! > \"${pid_file}\"; wait"
+            let args2 = "{\"command\":${std.json.encode(bash_cmd)},\"timeout_ms\":10000}"
+            let poll_wf = std.sync.WaitFlag.new()
+            defer std.sync.WaitFlag.close(move poll_wf)
+            let clean_env = sanguine.tools.capture_sanitized_env()
+            let cwd_str = tmp.path()
+            scope {
+                let runner = fork {
+                    sanguine.tools.run_bash_with_env(cwd_str, "s1", args2, tok2, clean_env.clone(), 200u64)
+                }
+                // Wait for grandchild PID file to appear with non-empty PID
+                let gpid: i32 = 0i32
+                for _ in 0..200u64 {
+                    let raw_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
+                    if raw_opt is .Some(raw_pid) {
+                        let trimmed = raw_pid.trim()
+                        if !trimmed.is_empty() {
+                            let parsed_opt: Option<i64> = try std.text.parse_i64(trimmed)
+                            if parsed_opt is .Some(v) && v > 1 {
+                                gpid = v.to_i32()
+                                break
+                            }
+                        }
+                    }
+                    let _ = poll_wf.wait_timeout(10_000_000)
+                }
+                assert gpid > 1
+                cs2.cancel()
+                let res2 = std.tasks.Task.join(move runner)
+                assert res2 is .Ok(o) && o.is_error
+                // Verify grandchild is actually terminated (kill -0 returns non-zero)
+                let check_cs = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move check_cs)
+                let alive_check = sanguine.tools.run_bash(
+                    tmp.path(),
+                    "s1",
+                    "{\"command\":\"kill -0 ${gpid} 2>/dev/null && echo ALIVE || echo DEAD\"}",
+                    check_cs.token(),
+                )
+                assert alive_check.first_text().contains("DEAD")
+            }
+        }
+    }
+}

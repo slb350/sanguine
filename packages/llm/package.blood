@@ -1,0 +1,10 @@
+Package {
+    name: "sanguine.llm"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    caps: []
+    test_caps: []
+}

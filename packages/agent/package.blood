@@ -1,0 +1,10 @@
+Package {
+    name: "sanguine.agent"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "sanguine.llm" }
+    ]
+    caps: [.Fs, .Clock, .Scheduler]
+    test_caps: [.Fs, .Clock, .Scheduler]
+}

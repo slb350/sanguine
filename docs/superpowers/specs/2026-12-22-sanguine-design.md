@@ -1,0 +1,253 @@
+# Sanguine — Design Document
+
+- **Date:** 2026-12-22
+- **Status:** Ready for Approval (builder-reviewed)
+- **Target Repository:** Public open-source GitHub repo (`sanguine`, MIT license, created via `gh` after design approval; this spec will be committed to `docs/superpowers/specs/2026-12-22-sanguine-design.md`)
+- **Language / Toolchain:** Blood `0.0.19` (macOS Apple Silicon primary, Linux x86-64/arm64 secondary)
+
+---
+
+## 1. Intent & Why
+
+**Sanguine** is a fast, inspectable, daily-driver terminal coding agent harness written natively in **Blood**, inspired by `pi`'s radical clarity and self-extensibility while solving daily-driver pain points around mixed cloud/OpenRouter/local model fleets, intelligent context compaction, multi-session orchestration, and cross-harness config sprawl.
+
+This is **not** a throwaway language toy. It is designed to be used daily for real software engineering across direct cloud APIs, coding-plan / OAuth subscriptions (where permitted), OpenRouter, and local inference servers, while taking genuine advantage of Blood's strengths: native performance, zero GC, `pkg/tui` retained-frame rendering, `pkg/jsonrpc`, `pkg/pty`, `pkg/diff`, `pkg/md`, and compile-time typed effects (`needs`/`provide`) for deterministic testing and model checking.
+
+---
+
+## 2. Goals, Non-Goals, and Anti-Goals
+
+### Goals
+1. **Daily-driver reliability across cloud, subscription/coding-plan, OpenRouter, and local models** — First-class support for Anthropic, OpenAI (Chat Completions & Responses), Gemini, OpenRouter, coding-plan subscriptions (OpenAI Codex OAuth, Moonshot/Kimi, Z.ai, MiniMax), and local servers (Strata, oMLX, llama.cpp, Ollama) with exact `provider/model:thinking` selectors, strict mid-session pinning, custom per-model request fields (`chat_template_kwargs`, `samplingParams`), and real served `n_ctx` accounting.
+2. **Easy extensibility from day one (including custom interactive TUI widgets)** — Easy to add APIs, CLIs, MCP servers (including open-source CUA over MCP), Markdown skills, lifecycle hooks (`pre_compact`, `pre_request`/`post_request`, tool/turn/session hooks), slash commands, and `pi`-style interactive TUI widgets.
+3. **Self-aware harness (like `pi`)** — Sanguine ships with its own concise docs, extension protocol spec, Blood SDK references, and skill conventions so you can ask Sanguine inside a session to build, test, and `/reload` a new extension or skill for itself.
+4. **Pre-compaction & three-tier smart compaction with native decision model support** — Lossless observation masking / tool-output & image offloading first, then `pre_compact` hooks + a dedicated first-class **decision model** role for boundary judgment and structured state extraction, written reversibly onto a `pi`-style `.jsonl` session tree.
+5. **Native multi-session & subagent orchestration** — Spin up child Sanguine sessions (blocking single/parallel/chain to start, architected for future async wakeups) with lean default context, explicit per-role model pins, idle-stall watchdogs, optional git worktree isolation, and live actionable peer-to-peer messaging with other running Sanguine sessions.
+6. **Cross-harness config visibility** — Strictly read-only discovery and optional mounting/importing of existing **Gemini / Antigravity**, **`pi`**, and **Codex** setups (skills, MCP servers, repo `AGENTS.md`, model/role definitions) without mutating their files.
+7. **Multimodal inputs & CUA-ready MCP pipeline** — Typed content blocks supporting images (PNG/JPEG/WebP via `read` and MCP tool outputs such as open-source CUA screenshots) from Phase 1.
+8. **Deterministic testability & verification** — Exercise the agent loop, SSE parsers, compaction state machine, cancellation, and TUI offline via Blood's `provide` test layers (`MemFs`, `Clock.Fixed`, `Tasks.Deterministic`, `LlmTransport.Stub`, `tui.TestApp`, and `pkg/verify`).
+
+### Non-Goals (for v1)
+- **Not a hosted/cloud multiplayer platform** (no remote container "Orbs", cloud sync, or web UI in v1; native macOS `pkg/ui` GUI is deferred past v1).
+- **Not a 1:1 JS/TS drop-in runner for `pi` TypeScript extensions** (Sanguine discovers `pi` configs/skills/MCPs/models/roles and lets you wrap scripts over JSON-RPC rather than embedding a Node/JS VM).
+- **No unsupported consumer-subscription scraping/spoofing** — Anthropic and Gemini consumer subscriptions stay on their own harnesses; Sanguine uses API keys for Anthropic/Gemini while supporting OAuth/subscription flows for providers that allow third-party harness access (Codex/ChatGPT OAuth, Moonshot/Kimi, Z.ai, etc.).
+- **No bespoke built-in GUI/CUA driver in v1** — CUA integration rides on open-source CUA via MCP (enabled natively by Sanguine's lazy MCP client + image-bearing MCP tool results).
+- **No standalone inference proxy/gateway** — Sanguine consumes local/cloud/router endpoints and provides capacity/lease hooks rather than duplicating a proxy server.
+- **No Windows native support in v1** (Blood Windows is experimental in `0.x`; target macOS Apple Silicon first, Linux x86-64/arm64 second).
+- **No persistent interactive REPL PTY sessions or live TUI keyboard passthrough into `bash` in v1** **[Our call]** — `pkg/pty` is used for unbuffered streaming, color, and clean process-group cancellation first; `pkg/vt` interactive focus passthrough is deferred.
+
+### Anti-Goals (what would make Sanguine fail even if it compiles)
+- **Hidden prompt bloat or opaque magic** — Never silently inject giant system prompts, auto-connect every MCP schema on Turn 1, auto-inject contradictory external global rules, or silently fall back/downgrade models mid-session.
+- **Artificial `max_tokens` caps** — Never impose arbitrary per-request `max_tokens` / `max_completion_tokens` caps; honor the model's real served context window and only pass a fitted value when a provider API requires the parameter.
+- **Fragile live-session crashes from extensions** — A buggy UI/telemetry extension must never trap/crash the host coding session (while explicit `fail_closed` safety guards and lease hooks must never silently bypass on failure).
+- **Unaudited TLS handling real credentials** — Never send real cloud/OpenRouter/OAuth credentials over Blood's unaudited pre-alpha `pkg/tls` by default.
+- **Mutating other harnesses' config directories** — Reading Antigravity / `pi` / Codex configs (and auth files) must be strictly read-only.
+
+---
+
+## 3. Technical Constraints (Blood `0.0.19` Realities)
+
+Verified directly against Blood `0.0.19` (`anomalyco/blood`):
+- **Early pre-alpha compiler:** Zero backward compatibility before Blood `1.0`; ownership checker has known gaps. Pin the Blood toolchain version in the repo and isolate Blood-version-sensitive code behind small internal modules.
+- **No runtime scripting VM & second-class closures:** Closures must be passed inline at call sites and cannot declare `fails`. Runtime extensibility cannot store arbitrary closures in maps.
+- **Pure-Blood `pkg/tls` is unaudited & `pkg/http` is IPv4-only:** `pkg/tls` has 21 known `false_accept` X.509 xfails and `SECURITY.md` warns against production use. Default outbound HTTPS uses audited system **`libcurl`** via Blood's `extern service` + `Ffi`, abstracted behind a Blood `LlmTransport` service.
+- **`pkg/tui` natively supports inline viewports (`RunConfig { alt_screen: false, inline_rows }`):** Verified in `pkg/tui/runtime.blood`—inline mode automatically disables mouse tracking so native terminal scrollback/copy/paste work while rendering a dynamically sized retained viewport at the bottom.
+- **`pkg/git` is read-only:** Use `pkg/git` for fast zero-shell-out repo status/diff/index/rev reads; invoke external `git` against an isolated shadow `GIT_DIR` for writing/restoring checkpoints and managing ephemeral worktrees.
+- **No imports yet in Blood:** Everything outside `@prelude` uses qualified paths; keep namespace hierarchies short and clean (`sanguine.*`).
+- **Explicit FFI boundaries:** Keep local FFI confined to a small, auditable transport package (`packages/curl`) plus Blood's first-party `pty` and `terminal` packages.
+
+---
+
+## 4. Approaches Considered
+
+| Approach | Core Idea | Trade-offs | Decision |
+|---|---|---|---|
+| **1. Hybrid: Blood Core + Bidirectional JSON-RPC/Declarative-Widget Extensions + Native Blood Escape Hatch** | Core loop, TUI (`pkg/tui`), compaction, checkpoints, and peer Unix-socket session mesh in Blood. Extensions run out-of-process over full-duplex JSON-RPC 2.0 (any language) with hooks, tools, slash commands, host callbacks, and a declarative interactive TUI widget tree rendered natively by `pkg/tui`. Optional compiled Blood extensions for raw `tui.canvas` / zero-IPC hooks. `libcurl` FFI default behind `LlmTransport` service. | **Pros:** Crash-isolated extensions; instant `/reload` with zero recompile; Sanguine can easily write & test extensions in Blood or scripting languages even as Blood `0.0.x` evolves; unifies MCP + extensions over `pkg/jsonrpc`; safe OS TLS. **Cons:** Must maintain a declarative widget protocol; two extension tiers to document. | **Selected** (by user) |
+| **2. Pure Blood-Only Extensions (`--emit dylib` / Incremental Rebuild)** | Every extension is compiled `.blood` against a Blood SDK with direct `tui.View<Msg>` access, hot-loaded via Blood's `--dev --emit dylib`. | **Pros:** Single language; no wire widget protocol; direct `tui.canvas` access. **Cons:** `--emit dylib` is dev-mode and ABI-coupled to pre-alpha compiler builds; an extension trap kills the live session; higher LLM friction authoring Blood UI extensions on the fly. | Rejected |
+| **3. Persistent Daemon + Embedded QuickJS Runtime** | Always-on Blood daemon (`sanguined`) + embedded QuickJS-NG via C FFI for in-process JS extensions like `pi`. | **Pros:** Closest to `pi`'s JS extension DX; central daemon for attach/detach. **Cons:** Pulls a C JS VM and large FFI bridge into a Blood codebase; heavy v1 complexity before reaching a daily driver. | Rejected |
+
+---
+
+## 5. Architecture & Subsystem Design
+
+> **Decision Provenance:** Choices explicitly decided by Steve are unmarked; engineering defaults filled in by us are marked **[Our call]** so Steve can verify or override them.
+
+### 5.1 Workspace Layout & Open-Source Repo
+
+**[Our call]** Organize `sanguine` as a Blood workspace (`workspace.blood`) split into cohesive packages with strict Blood capability boundaries (`caps`) so pure logic stays `caps: []` and fully deterministic-testable:
+
+```text
+sanguine/
+├── workspace.blood
+├── README.md
+├── LICENSE                          # MIT [Our call: matches Blood]
+├── AGENTS.md                        # Repo & Blood conventions for coding agents
+├── docs/
+│   ├── superpowers/specs/           # Design specs (this document committed here)
+│   ├── architecture.md              # Self-awareness reference bundled/read by Sanguine
+│   ├── extension-protocol.md        # Full-duplex JSON-RPC extension & widget spec
+│   └── config.md                    # Models, auth, roles, hooks, interop reference
+├── skills/
+│   └── sanguine/                    # Bundled self-awareness skill (building extensions/skills)
+├── packages/
+│   ├── core/                        # Canonical multimodal Message/ContentBlock, events, session tree (.jsonl), tool registry (caps: [])
+│   ├── llm/                         # Provider wire codecs (Anthropic, OpenAI Chat/Responses, Gemini), SSE parser, model registry, LlmTransport service
+│   ├── auth/                        # Static/env/api_key_cmd resolution, PKCE OAuth flows (Codex, remote MCP 2.1), file-locked ~/.sanguine/auth.json
+│   ├── curl/                        # Thin C FFI libcurl streaming transport layer implementing LlmTransport (local FFI package)
+│   ├── tools/                       # Built-in tools: read (text + PNG/JPEG/WebP), write, edit (pkg/diff), bash (pkg/pty), grep/find, checkpoint/rewind
+│   ├── compaction/                  # Tier 0 observation/image masking, Tier 1 pre_compact + decision model extractor, Tier 2 tree checkpointing
+│   ├── ext/                         # Full-duplex JSON-RPC extension host, declarative widget codec, lazy MCP client (with image outputs), native-ext loader
+│   ├── interop/                     # Read-only config/skill/MCP/model/role discovery & inspect/import for Antigravity/Gemini, pi, Codex
+│   ├── mesh/                        # Peer Unix-socket session bus (~/.sanguine/run/<id>.sock), blocking subagent runner + async wakeup inbox seam
+│   ├── tui/                         # Inline-first + fullscreen pkg/tui app, VList transcript, markdown/syntax, /tree, /context HUD, widget renderer
+│   └── cli/                         # Entrypoint binary `sanguine`: TUI, --print, --json, --rpc, auth, models, msg, sessions, interop, ext, doctor
+└── extensions/                      # Starter/reference extensions (e.g., fleet-lease, custom picker)
+```
+
+### 5.2 Model, Provider, Auth & Transport Layer (`packages/llm`, `packages/auth`, `packages/curl`)
+
+- **`LlmTransport` Blood service:** Pure request/stream/cancel abstraction (`open_stream(req, cancel) -> Stream`).
+  - **Default live layer (`sanguine.curl.Live`):** Thin C shim (~250 LOC) around system `libcurl` (`curl_multi` + non-blocking poll/write callbacks) giving audited OS TLS, HTTP/2, IPv4+IPv6, proxy env support, and instant `CancelToken` abort.
+  - **Optional pure-Blood layer (`sanguine.llm.PureHttp`):** Wraps Blood's `pkg/http` (`allow_http: true`, `allow_private_ips: true`) for zero-FFI local-only/offline builds.
+  - **Test layer (`sanguine.llm.Stub`):** Replays recorded SSE transcripts and injected faults (429, 5xx, mid-stream drops) deterministically offline.
+- **Wire adapters (all streaming SSE + multimodal content blocks):**
+  1. **Anthropic Messages** (`/v1/messages` — API key auth, native thinking blocks, prompt-cache `cache_control`, image blocks, tool use).
+  2. **OpenAI Chat Completions** (`/v1/chat/completions` — OpenAI, **OpenRouter**, **Moonshot/Kimi**, **Z.ai**, MiniMax, and local servers like Strata / llama.cpp / oMLX / Ollama; supports per-model `extra_body` fields such as `chat_template_kwargs`, `samplingParams`, OpenRouter routing headers).
+  3. **OpenAI Responses** (`/v1/responses` — reasoning items, OpenAI API + Codex/ChatGPT OAuth backend endpoint).
+  4. **Gemini API** (Google `generativelanguage` API key streaming, function calling, image parts).
+- **Authentication (`packages/auth`):**
+  - **Static credentials:** Environment variables, `config.toml` references (never raw secrets printed in logs/errors), and `api_key_cmd` (e.g., `op read` / Keychain / pass lookup).
+  - **Coding-plan & subscription support (where third-party harnesses are permitted):**
+    - Built-in provider profiles for **Moonshot/Kimi** coding plan, **Z.ai/GLM** coding plan, MiniMax, and OpenRouter.
+    - **Native OAuth 2.0 + PKCE** (`sanguine auth login <provider>`) for **OpenAI Codex / ChatGPT** subscription auth AND **remote Streamable HTTP MCP OAuth 2.1**, launching a local loopback callback server and persisting tokens exclusively under **`~/.sanguine/auth.json` (`0600`)** with advisory file-lock coordination so parallel subagents safely serialize token refreshes without ever mutating `~/.codex/auth.json` or `~/.pi/agent/auth.json`.
+  - **Anthropic & Gemini:** API-key auth only (no unsupported consumer-subscription spoofing).
+- **Authoritative Model Registry & Fail-Closed Validation **[Our call]**:**
+  - Merged registry built from: (1) small curated built-in frontier catalog (Anthropic, OpenAI, Gemini, Kimi, Z.ai, MiniMax with real `n_ctx`, `max_output_tokens`, and thinking-level support), (2) on-demand cached OpenRouter `/api/v1/models` (`sanguine models refresh`), (3) live local `/v1/models` `n_ctx` probing, (4) read-only mounted `pi`/`codex` model definitions, and (5) user `config.toml` definitions/overrides (highest precedence, so brand-new models can be added immediately).
+  - Exact `provider/model:thinking` selectors (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) **fail closed** against this merged registry before any request or child launches.
+  - **Strict session pinning:** Turns 2..N stay pinned to the session's active `provider/model:thinking` unless explicitly switched by `/model` or an explicitly permitted extension call.
+  - **Named model roles** in `~/.sanguine/config.toml`: `default`, **`decision`** (native decision model for compaction & lightweight judging), and `roles.<name>` (subagent role pins).
+  - **Token policy:** Track real served `n_ctx`; **never set artificial per-request `max_tokens` caps** (omit when optional; when required by an API such as Anthropic Messages, fit to `min(model.max_output_tokens, remaining_context)`).
+  - **Capacity/lease hook seam:** Pair **`pre_request`** with guaranteed **`post_request`** (always fires on success, error, or `CancelToken` abort via `defer`) so an `infra` extension can acquire/heartbeat/release `inference-fleet` or local-slot leases cleanly.
+
+### 5.3 Core Agent Loop, Built-in Tools & Safety (`packages/core`, `packages/tools`)
+
+- **Canonical multimodal `Message` & `ContentBlock`:** From Phase 1, messages and tool results hold typed content blocks (`Text`, `Thinking`, `ToolUse`, `ToolResult`, `Image { media_type, artifact_id, width, height, bytes_ref }`, `ArtifactRef`), enabling both `read` on PNG/JPEG/WebP and image-returning MCP tools (including open-source CUA screenshots).
+- **Minimal core toolset:**
+  - `read` — text reads with line ranges, plus image attachment support for PNG/JPEG/WebP (bounded size, stored in session artifacts); binary detection for non-image binaries.
+  - `write` — atomic write (`std.sys.Fs.write_atomic`) with parent dir creation.
+  - `edit` — exact/whitespace-aware targeted edit powered by `pkg/diff` (`edit_matches` / `edit_apply`), preserving line endings and returning a unified diff (`diff.format_unified`).
+  - `bash` — **[Our call]** one-shot shell execution via `pkg/pty` (for unbuffered streaming, ANSI color, and clean process-group `Esc` signal escalation: `SIGTERM` → 5s grace → `SIGKILL`), with bounded model-visible output (full stdout/stderr spilled to a session artifact) and dual wall-clock + idle-stall timeouts. *(Interactive keyboard passthrough / `pkg/vt` deferred past v1.)*
+  - Optional built-in fast read-only tools: `grep` (`pkg/regex` + `pkg/walk` `.gitignore`-aware), `find` (`pkg/walk`), `read_artifact` (retrieves offloaded Tier-0 payloads), plus session mesh tools (`spawn_session`, `list_sessions`, `talk_session`, `tail_session`).
+- **Mid-turn steering, queueing & async inbox seam:**
+  - Input box stays live while streaming/running tools: queue either a **steer** message (injected before the next tool/model step) or **follow-up** message (runs after the turn finishes).
+  - Core loop drains a typed event inbox (`UserSteer`, `UserFollowUp`, `PeerMessage`, `ExtensionTrigger`, reserved `ChildEvent`) so blocking subagents work cleanly in v1 while async background subagent wakeups slot in later without rewriting the loop.
+  - `Esc` cancels the active `CancelToken` immediately (aborts `libcurl` SSE stream and escalates PTY child cleanly).
+- **Execution modes (`ExecutionMode`):**
+  - **`auto` (default):** Autonomous daily-driver mode—reads, writes, edits, and shell commands execute directly without nagging confirmations (configured safety rules and `fail_closed` extension hooks still apply).
+  - **`sdd` (Spec-Driven Development + Software Factory mode):** Built on `auto`, specialized for planning and orchestrating **many Sanguine harnesses in their own OS processes** as a spec-driven development / software-factory pipeline (spec → plan → isolated worker harnesses + independent reviewer harnesses → verification → integration). In Milestone 1, `sdd` is a first-class mode (`--mode sdd` / `/mode sdd`) with SDD prompt/role framing and mode persistence; in Milestone 4 (`packages/mesh`), it unlocks full multi-process Sanguine worker/reviewer factory orchestration.
+  - **`manual`:** Interactive approval mode—gates mutating tools (`write`, `edit`, `bash`, and mutating extension/MCP tools) behind an explicit inline confirmation prompt (Allow once / Allow for session / Deny with feedback) before executing.
+- **Shadow-git checkpoints & `/rewind`:**
+  - **[Our call]** For git workspaces, maintain a private shadow git repo under `~/.sanguine/checkpoints/<repo-hash>.git` (`GIT_DIR=... GIT_WORK_TREE=<repo>`) without touching `.git`. Before the first mutating tool in a turn, snapshot the working tree into a shadow commit OID stored on the session tree node. `/rewind <node>` previews the diff (`pkg/git` + `pkg/diff`) and lets you restore conversation only, files only, or both. Non-git directories fall back to per-file backup blobs for `write`/`edit`.
+
+### 5.4 Session Trees & Three-Tier Smart Compaction + Native Decision Model (`packages/core`, `packages/compaction`)
+
+- **Tree-structured `.jsonl` sessions:**
+  - Stored under `~/.sanguine/sessions/<project-slug>/<session-id>.jsonl`, with binary/large payloads in `~/.sanguine/sessions/<project-slug>/<session-id>/artifacts/`.
+  - Every entry carries `{ id, parent_id, timestamp, kind, payload }` covering messages, tool calls/results, artifact pointers, checkpoint OIDs, model switches, compaction checkpoints, and **`extension_state`** entries.
+  - `/tree` navigates branches, inspects nodes, jumps to prior states (replaying `extension_state` to extensions), or forks a new branch without deleting prior history.
+- **Prompt-cache-stable context assembly:**
+  - Deterministic cache-friendly order: (1) static base prompt + repo `AGENTS.md`, (2) core tool schemas + compact lazy skill/MCP index, (3) latest active compaction checkpoint + structured working-state block, (4) recent uncompacted turns, (5) dynamic tail (steering / newly loaded skill bodies / recent attachments).
+- **Three-tier smart compaction pipeline:**
+  - **Tier 0 — Lossless observation & image masking (zero LLM calls):**
+    - Triggers first (e.g., ~55% of real `n_ctx` or immediately on oversized outputs). Spills bulky tool stdout/reads AND older image attachments (e.g., stale CUA screenshots beyond the recent window) to session artifacts, leaving compact previews + artifact handles (`[offloaded 42 KB -> artifact:a19f]` / `[image 1280x800 PNG -> artifact:b04c]`) while keeping exact edits/diffs intact.
+  - **Tier 1 — Pre-compaction hooks + Native Decision Model:**
+    - Triggers at configurable threshold (e.g., ~75% of real `n_ctx`) or manual `/compact`.
+    - **1a (`pre_compact` hooks):** Extensions receive token stats and candidate span; they may flush durable notes, inject pinned items to preserve, customize extraction guidance, or veto/defer compaction.
+    - **1b (Decision model boundary & structured extraction):** Invokes the configured **`decision` model** with a strict `@derive(std.Json)` schema to: (i) choose a clean cut point avoiding mid-debug/mid-tool splits, (ii) extract a **structured working-state block** (`goal`, `active_decisions[]`, `touched_files[]`, `verified_facts[]`, `open_tasks[]`, `failing_checks[]`, `artifact_refs[]`), and (iii) produce a concise narrative summary of pre-cut history.
+  - **Tier 2 — Reversible tree compaction:**
+    - Appends a `CompactionCheckpoint` node pointing to `compacted_up_to_id` without removing raw nodes—`/tree` can still inspect or branch from before compaction, and `post_compact` hooks receive the before/after token delta.
+
+### 5.5 Extensibility, Self-Awareness, Skills & MCP (`packages/ext`)
+
+- **Tier A — Full-Duplex JSON-RPC 2.0 Extensions (primary):**
+  - Discovered from `~/.sanguine/extensions/` and `<repo>/.sanguine/extensions/`.
+  - Each extension declares `extension.toml` (`name`, `command`, `args`, `scope = "user" | "infra"`, `capabilities`, `hooks` with per-hook **`failure_policy = "fail_open" | "fail_closed"`** **[Our call]**, and `commands`).
+  - Runs as an isolated child process speaking **full-duplex** newline-delimited JSON-RPC 2.0 over stdio (`pkg/jsonrpc`), written in any language (Blood, Python, TS/Bun, shell):
+    - **Host → Extension:** tool execution, slash commands, lifecycle hooks (`session_start`, `turn_start`, `context_build`, `pre_request`, `post_request`, `tool_call`, `tool_result`, `pre_compact`, `post_compact`, `turn_end`, `state_restore` on `/tree`/`/rewind`/`/reload`, `session_end`), and TUI interaction events (`click`, `select`, `submit`, `key`, `dismiss`, `resize`).
+    - **Extension → Host **[Our call]**:** unsolicited background widget/toast pushes (`ui.set_widget`, `ui.toast` — e.g., live `inference-fleet` status polling), `session.append_state` / `session.read_state` (persisted in `.jsonl`), and capability-gated calls (`host.call_decision_model`, `host.steer`, `host.follow_up`, `host.run_tool`, plus explicitly granted `host.set_model` which surfaces visibly and honors strict pinning). Re-entrancy guards prevent recursive hook deadlocks.
+    - **Declarative interactive TUI widget tree:** Slots (`status_item`, `above_input`, `below_transcript`, `modal`/`overlay`, `tool_renderer`) composed from `pkg/tui` & `tui.kit` primitives (`row`, `col`, `box`, `panel`, `text`, `markdown`, `badge`, `progress`, `table`, `vlist`, `fuzzy_picker`, `text_input`, `button`, `confirm_dialog`, `key_hints`, `toast`).
+  - **Fault isolation, failure policies & `/reload`:** Default `fail_open` surfaces a toast and keeps the session running if an extension crashes/times out; explicit `fail_closed` on safety guards (`tool_call`) or lease enforcers (`pre_request`) blocks execution on crash/timeout rather than silently bypassing. **`scope = "infra"`** extensions (such as capacity-lease holders) stay active in child subagent sessions even when `--no-extensions` strips user/UI extensions **[Our call]**. `/reload` restarts extensions cleanly and replays `extension_state`.
+- **Tier B — Native Blood Extensions (escape hatch):**
+  - Drop a `.blood` module in `~/.sanguine/native-extensions/<name>/` implementing `sanguine.ext.NativeExtension` for raw `tui.canvas` rendering or zero-IPC hooks; `sanguine ext build` / `sanguine rebuild` compiles incrementally via `blood build`.
+- **Repo-Local Trust Gate **[Our call]**:**
+  - Any repo-local executable config (`<repo>/.sanguine/extensions/`, `.pi/`, `.codex/` MCP commands) requires one-time explicit user approval on first open, persisted as content-hashed trust records in `~/.sanguine/trusted-repos.json`. Headless `--print`/`--json`/`--rpc` fails closed on untrusted repos unless `--trust-repo` is passed.
+- **Lazy Skills & Lazy MCP (CUA-ready):**
+  - **Skills:** Standard `SKILL.md` (YAML frontmatter + Markdown body). Only `(name, description, path)` enters the Turn 1 static prefix; full bodies load lazily via `/skill:<name>` or `load_skill`.
+  - **MCP:** Native Blood MCP client over `pkg/jsonrpc` (stdio + Streamable HTTP/SSE + OAuth 2.1). Servers are indexed lazily (`mcp_search` / `mcp_enable`, or per-server `eager = true`). Tool responses natively decode both text and **image content blocks**, allowing open-source **CUA MCP servers** to return screenshots straight into vision-capable models (and auto-offloaded cleanly by Tier-0 compaction once stale).
+- **Self-Awareness (like `pi`):**
+  - Ships bundled `skills/sanguine/SKILL.md`, `docs/extension-protocol.md`, `docs/architecture.md`, and starter extension templates (Blood, Python, TS) accessible via `sanguine docs`—so asking Sanguine to build an extension or skill inside a session produces a schema-checked, testable extension you can `/reload` immediately.
+
+### 5.6 Multi-Session Mesh & Subagent Orchestration (`packages/mesh`)
+
+- **Peer Unix-socket mesh (zero mandatory daemon):**
+  - Every live Sanguine session binds a `0600` Unix socket at `~/.sanguine/run/<session-id>.sock` alongside JSON metadata (`pid`, `cwd`, `model`, `title`, `status`, `parent_id`, `permissions`), reaping stale sockets on list.
+  - Speaks `pkg/jsonrpc` over `std.sys.unix`: `session.status`, `session.send`, `session.subscribe`, `session.cancel`, `session.snapshot`.
+- **Blocking subagents to start (`spawn_session`):**
+  - Launches child Sanguine sessions in **single**, **parallel** (bounded concurrency), or **chain** (`{previous}` substitution) modes, blocking the parent tool call until completion while `/sessions` lets you watch or steer live children. (Core event-inbox seam supports adding non-blocking background subagents with reactive wakeups later without rewriting the loop.)
+  - **Lean context by default:** Child runs with `--no-skills --no-extensions --no-mcp` unless opted in (while still loading `scope = "infra"` extensions such as capacity leases **[Our call]**).
+  - **Explicit fail-closed pins:** Validates every `provider/model:thinking` selector and tool allowlist before spawning any child.
+  - **Dual watchdogs:** Enforces both wall-clock and **idle-stall** timeouts (`SIGTERM` → 5s → `SIGKILL`).
+  - **Worktree isolation (`worktree = true`) **[Our call]**:** Creates an ephemeral git worktree seeded from a snapshot of HEAD + uncommitted parent working-tree changes; on child exit, keeps the worktree/branch alive so the parent can inspect diffs, apply/merge, or discard cleanly (plus `sanguine worktree prune` for cleanup).
+- **Actionable peer messaging (`list_sessions`, `talk_session`, `tail_session`):**
+  - Session B can send actionable prompts/steers onto live Session A's main turn queue (or pass `mode: "ask"` for an isolated read-only side-query when it only needs information without touching A's branch).
+  - **Privilege guardrail **[Our call]**:** Incoming actionable peer messages are **permission-intersected** with the caller's permission scope (so a `--read-only` subagent cannot escalate writes through an unrestricted sibling), and interactive sessions default to a quick inline confirm banner unless the peer is an already-paired child/trusted sibling or auto-accept is configured under `[mesh]`.
+- **Execution modes:** Interactive TUI (default), `--print`, `--json` (JSONL events), and `--rpc` (headless JSON-RPC over stdio/Unix socket).
+
+### 5.7 Cross-Harness Config Discovery & Interop (`packages/interop`)
+
+Strictly **read-only** discovery (never writes to external harness files) with explicit precedence (`repo .sanguine/` > `~/.sanguine/` > opt-in mounted external harnesses in `[interop]`):
+- **Gemini / Antigravity (`~/.gemini/`, `~/.agents/skills/`):** Discovers skills (`SKILL.md`), `mcp_config.json` MCP server definitions, and global rules.
+- **`pi` (`~/.pi/agent/`, `.pi/`):** Discovers `models.json` (including `samplingParams` and thinking maps), `agents/*.md` roles, skills, prompt templates, and `SYSTEM.md` / `AGENTS.md`.
+- **Codex (`~/.codex/`, `.codex/`):** Discovers `config.toml` (model profiles, MCP servers), skills, and `AGENTS.md`.
+- **Global-rule hygiene **[Our call]**:** Repo-local `AGENTS.md` plus external **skills** (lazy), **MCP servers** (lazy, gated by repo trust for repo-local ones), **models**, and **`pi` roles** can be auto-mounted read-only. External **global rules** and `pi`'s `SYSTEM.md` are **inspect-and-import-only** (`sanguine interop inspect` / `sanguine interop import`) so mounting all three harnesses never silently injects contradictory system prompts.
+
+### 5.8 Terminal User Interface (`packages/tui`)
+
+Built on Blood's `pkg/tui`, `pkg/terminal`, `pkg/md`, `pkg/syntax`, and `pkg/fuzzy`:
+- **Inline-first mode (default, via `pkg/tui` `RunConfig { alt_screen: false, inline_rows }`) **[Our call]**:**
+  - Mouse tracking stays off automatically, preserving native terminal scrollback, selection, copy/paste, and search.
+  - Completed turns flush cleanly into native terminal scrollback (frozen once flushed, zero flicker).
+  - The active streaming turn, active tool output, `above_input` extension panels, input box, and status bar live inside `pkg/tui`'s dynamically-resized bottom inline viewport.
+  - Interactive overlays (`/tree`, `/context`, `fuzzy_picker`, extension modals) expand cleanly inside the inline viewport (temporarily entering alt-screen only when taller than available space).
+- **Toggleable Fullscreen Mode (`Ctrl+F` or `--fullscreen`) **[Our call]**:**
+  - Uses `RunConfig { alt_screen: true }` with `tui.VList` virtualized transcript rows for full interactive history browsing, collapsible tool calls, inline diffs, and full-screen side-by-side `/tree` / `/sessions` inspection.
+  - Both modes share one `pkg/tui` layout & declarative widget engine and test headlessly via `tui.TestApp`.
+- **Rendering & responsiveness:** Streaming GFM Markdown (`pkg/md` `EventStream`), syntax highlighting (`pkg/syntax`), unified diffs (`pkg/diff`), mandatory `terminal.sanitize` / `v.text_untrusted` on all external output, live `/context` token-budget HUD against real `n_ctx`, and `terminal.WakeChannel` for cross-thread background streaming wakes (SSE, PTY, MCP, extension pushes, peer sockets).
+
+---
+
+## 6. Verification & Testing Strategy
+
+- **Layer-injected offline tests (`blood test`):** Full agent loop, multimodal codecs, SSE parsers, auth/token-refresh locking, steering/cancellation, and all 3 compaction tiers tested deterministically via `provide { std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.Tasks.Deterministic, sanguine.llm.Stub }`.
+- **Headless TUI tests:** `tui.TestApp` + `tui.audit_frame` / `tui.audit_focus` covering inline viewport, fullscreen `VList`, `/tree`, `/context`, and declarative extension widgets.
+- **State-machine model checking (`pkg/verify`):** Model-check cancellation during mid-turn tool execution + compaction, session tree branching/compaction pointers, and steer/follow-up/peer-message queue ordering.
+- **Real binary integration & contract tests:** Loopback mock HTTP server exercising `sanguine.curl.Live` FFI, real `pkg/pty` process-group cleanup, real shadow-git `/rewind`, real Unix-socket multi-session RPC, and end-to-end MCP image tool round-trip (CUA pattern).
+
+---
+
+## 7. Phasing / Milestones **[Our call]**
+
+- **Phase 1 — Foundation & Daily-Driver Core:** Public GitHub repo (`gh`) + Blood workspace scaffold, `LlmTransport` (`libcurl` FFI + `Stub`), static auth + `api_key_cmd`, curated model registry + OpenRouter/local discovery, OpenAI Chat + Anthropic + OpenRouter + local adapters, exact model/thinking pins, multimodal `Message`/`ContentBlock` + `read` (text + PNG/JPEG/WebP)/`write`/`edit`/`bash`, `.jsonl` session trees, inline + fullscreen `pkg/tui` with streaming Markdown + `Esc` cancel + steering, basic `/tree` and `/context` HUD, and Phase 1 hook/inbox seams.
+- **Phase 2 — Extensibility, Skills, MCP (CUA-ready), OAuth & Interop:** Full-duplex Tier A JSON-RPC extension host (tools, slash commands, full lifecycle hooks with `fail_open`/`fail_closed` + `infra` scope, `extension_state` replay, declarative interactive TUI widgets + `/reload`), repo-local trust gate, lazy Markdown skills, lazy MCP client (stdio + Streamable HTTP/SSE + image tool results for CUA + OAuth 2.1), Codex/ChatGPT PKCE OAuth + locked `auth.json` + Moonshot/Z.ai/MiniMax coding-plan profiles, read-only Antigravity/`pi`/Codex discovery (`/interop`), and bundled self-awareness skill + starter templates.
+- **Phase 3 — Smart Compaction, Decision Model & Checkpoints:** Tier 0 lossless observation & stale-image masking + artifact store, Tier 1 `pre_compact` hooks + native `decision` model structured extraction, Tier 2 reversible tree compaction checkpoints, shadow-git checkpoints + `/rewind`, plus macOS clipboard image paste.
+- **Phase 4 — Multi-Session Mesh, Subagents & Polish:** Peer Unix-socket session bus (`~/.sanguine/run/`), blocking `spawn_session` (single/parallel/chain, lean default context with `infra` pass-through, idle-stall watchdog, snapshot-seeded git worktrees), actionable `talk_session` (with permission intersection & confirm/trust rules) + `list_sessions`/`tail_session`, Gemini + OpenAI Responses adapters, Tier B native Blood extension packaging, `pkg/verify` state-machine proofs, and `--print`/`--json`/`--rpc` headless modes.
+
+---
+
+## 8. Explicitly Left to the Builder
+
+- Exact Blood module/file decomposition inside each workspace package and internal struct field layouts.
+- Exact JSON-RPC method names, wire-schema field names, and default keybindings (documented in `docs/extension-protocol.md` during planning/implementation).
+- Exact C shim implementation details for `libcurl` `curl_multi` polling and memory bridging into Blood.
+- Exact visual palette/theme tokens, default status-bar layout, and truncation thresholds.
+- Exact CLI flag names and subcommand help text beyond the capabilities specified above.

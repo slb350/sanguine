@@ -1,0 +1,91 @@
+namespace sanguine.core.tests
+
+test "multimodal message json roundtrip preserves image and tool blocks" {
+    let msg = sanguine.core.Message {
+        role: .User,
+        blocks: [
+            .Text { text: "inspect screenshot" },
+            .Image { media_type: .Png, artifact_id: "art_01", width: 1280u32, height: 800u32 },
+        ],
+    }
+    let decoded = std.json.decode<sanguine.core.Message>(std.json.encode(msg))?
+    assert decoded == msg
+}
+
+test "session tree branches and reconstructs root to leaf path" {
+    let tree = sanguine.core.SessionTree.new()
+    let n1 = tree.append(.None, 100u64, .Meta { key: "model", value: "anthropic/claude-opus-5-6:high" })
+    let n2 = tree.append(.Some(n1.clone()), 200u64, .Message { msg: sanguine.core.Message.user_text("hi") })
+    let n3a = tree.append(.Some(n2.clone()), 300u64, .Message { msg: sanguine.core.Message.assistant_text("branch A") })
+    let n3b = tree.append(.Some(n2.clone()), 400u64, .Message { msg: sanguine.core.Message.assistant_text("branch B") })
+    let path_a = tree.branch_path(n3a)?
+    let path_b = tree.branch_path(n3b)?
+    assert path_a.len() == 3 && path_b.len() == 3 && path_a[2].id != path_b[2].id
+}
+
+test "jsonl loader recovers intact prefix on truncated trailing line" {
+    let tree = sanguine.core.SessionTree.new()
+    let n1 = tree.append(.None, 100u64, .Message { msg: sanguine.core.Message.user_text("first") })
+    let _ = tree.append(.Some(n1), 200u64, .Message { msg: sanguine.core.Message.assistant_text("second") })
+    let corrupt = "${tree.to_jsonl()}{\"id\":\"broken\",\"parent_id\":null"
+    let report = sanguine.core.SessionTree.from_jsonl(corrupt)?
+    assert report.tree.len() == 2 && report.dropped_trailing_bytes > 0
+}
+
+test "artifact store roundtrips binary image bytes on MemFs" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let png_hdr: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8]
+        let id = sanguine.core.ArtifactStore.put_bytes("sess1", "png", png_hdr.view_of())?
+        let got = sanguine.core.ArtifactStore.get_bytes("sess1", id)?
+        assert got.view_of().eq(png_hdr.view_of())
+    }
+}
+
+test "execution mode defaults to auto and parses auto sdd manual fail-closed" {
+    assert sanguine.core.ExecutionMode.default() == .Auto
+    assert sanguine.core.ExecutionMode.parse("auto")? == .Auto
+    assert sanguine.core.ExecutionMode.parse("sdd")? == .Sdd
+    assert sanguine.core.ExecutionMode.parse("manual")? == .Manual
+    assert (try sanguine.core.ExecutionMode.parse("yolo")) is .Err
+}
+
+test "branch_path terminates on cyclic parent pointers without duplicating nodes" {
+    let tree = sanguine.core.SessionTree.new()
+    tree.insert_existing(sanguine.core.SessionEntry {
+        id: "n1",
+        parent_id: .Some("n2"),
+        timestamp_ms: 100u64,
+        kind: .Message { msg: sanguine.core.Message.user_text("a") },
+    })
+    tree.insert_existing(sanguine.core.SessionEntry {
+        id: "n2",
+        parent_id: .Some("n1"),
+        timestamp_ms: 200u64,
+        kind: .Message { msg: sanguine.core.Message.assistant_text("b") },
+    })
+    let path = tree.branch_path("n2")?
+    assert path.len() == 2 && path[0].id == "n1" && path[1].id == "n2"
+}
+
+test "from_jsonl_bytes recovers intact prefix when trailing line splits a utf8 scalar" {
+    let tree = sanguine.core.SessionTree.new()
+    let _ = tree.append(.None, 100u64, .Message { msg: sanguine.core.Message.user_text("ok") })
+    let raw = std.bytes.Bytes.new()
+    raw.push_str(tree.to_jsonl())
+    raw.push_str("{\"id\":\"bad\",\"msg\":\"")
+    // Leading 2 bytes of 3-byte UTF-8 U+2713 ('✓' = E2 9C 93) truncated mid-scalar
+    raw.push_byte(0xe2u8)
+    raw.push_byte(0x9cu8)
+    let report = sanguine.core.SessionTree.from_jsonl_bytes(raw.view_of())?
+    assert report.tree.len() == 1 && report.dropped_trailing_bytes > 0
+}
+
+test "is_safe_session_id rejects path traversal and control bytes" {
+    assert sanguine.core.is_safe_session_id("sess-123_abc")
+    assert !sanguine.core.is_safe_session_id("")
+    assert !sanguine.core.is_safe_session_id(".")
+    assert !sanguine.core.is_safe_session_id("..")
+    assert !sanguine.core.is_safe_session_id("../../etc/passwd")
+    assert !sanguine.core.is_safe_session_id("a/b")
+    assert !sanguine.core.is_safe_session_id("a\\b")
+}

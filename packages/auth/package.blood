@@ -1,0 +1,6 @@
+Package {
+    name: "sanguine.auth"
+    src: "."
+    caps: [.Env, .Process]
+    test_caps: [.Env, .Process]
+}

@@ -1,0 +1,19 @@
+Package {
+    name: "sanguine.cli"
+    src: "."
+    entry: "sanguine.cli.main"
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "sanguine.auth", caps: [.Env, .Process] }
+        Dep { name: "sanguine.llm" }
+        Dep { name: "sanguine.curl", caps: [.Net, .Clock, .Scheduler], allow_ffi: true }
+        Dep { name: "sanguine.tools", caps: [.Env, .Fs, .Process, .Clock, .Scheduler], allow_ffi: true }
+        Dep { name: "sanguine.agent", caps: [.Fs, .Clock, .Scheduler] }
+        Dep { name: "sanguine.tui", caps: [.Env, .Fs, .Process, .Clock, .Stdio, .Tty, .Scheduler], allow_ffi: true }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+    ]
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Tty, .Clock, .Scheduler]
+    test_caps: [.Env, .Fs, .Net, .Process, .Stdio, .Tty, .Clock, .Scheduler]
+    ffi: Ffi {}
+}

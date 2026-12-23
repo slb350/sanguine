@@ -1,0 +1,8 @@
+.blood/
+.superpowers/
+target/
+.DS_Store
+*.o
+*.a
+*.dylib
+*.so

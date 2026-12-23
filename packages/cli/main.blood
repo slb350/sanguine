@@ -1,0 +1,522 @@
+namespace sanguine.cli
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+priv fn sanguine_root() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".sanguine")
+}
+
+priv fn current_cwd() -> str needs { std.sys.FsSys, std.sys.Env } {
+    (try std.sys.cwd()).ok() ?? (std.sys.Env.var("PWD") ?? ".")
+}
+
+@overflow(wrap)
+priv fn slug_hash(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..s.len() {
+        h ^= s.byte(i).to_u64()
+        h *= 1099511628211
+    }
+    h
+}
+
+pub fn project_slug(cwd: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let norm = std.path.normalize(cwd)
+    for i in 0..norm.len() {
+        if out.len() >= 48 { break }
+        let c = norm.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok {
+            out.push_byte(c)
+        } else if out.len() > 0 && out.byte(out.len() - 1) != '-' {
+            out.push_byte('-')
+        }
+    }
+    let base = out.to_str() ?? "project"
+    let clean = if base.is_empty() { "project" } else { base }
+    let h = slug_hash(norm) & 0xffff_ffffu64
+    "${clean}-${h}"
+}
+
+priv fn check_env_status(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.trim().is_empty() { "empty" } else { "configured" }
+        .None => "unset"
+    }
+}
+
+pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = sanguine_root()
+    let cfg_path = std.path.join(root, "config.toml")
+    let cache_path = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
+    let has_cfg = (try std.sys.Fs.exists(cfg_path)).ok() ?? false
+    let has_cache = (try std.sys.Fs.exists(cache_path)).ok() ?? false
+
+    let cfg_status = if !has_cfg {
+        "using defaults"
+    } else {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+        match raw_opt {
+            .None => "INVALID: unable to read UTF-8 config"
+            .Some(raw) => {
+                let parsed = try sanguine.llm.SanguineConfig.parse_toml(raw)
+                match move parsed {
+                    .Ok(c) => "valid (mode=${c.mode.label()}, default=${c.default_model})"
+                    .Err(e) => "INVALID: ${e.message}"
+                }
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("sanguine doctor (v0.1.0-m1, built with Blood 0.0.19)\n")
+    out.push_str("  config:           ${cfg_path} (${cfg_status})\n")
+    out.push_str("  openrouter cache: ${cache_path} (${if has_cache { "present" } else { "not fetched" }})\n")
+    out.push_str("  transport:        system libcurl (audited OS TLS)\n")
+    out.push_str("  credentials (redacted):\n")
+    out.push_str("    ANTHROPIC_API_KEY:  ${check_env_status("ANTHROPIC_API_KEY")}\n")
+    out.push_str("    OPENAI_API_KEY:     ${check_env_status("OPENAI_API_KEY")}\n")
+    out.push_str("    OPENROUTER_API_KEY: ${check_env_status("OPENROUTER_API_KEY")}\n")
+    out.push_str("    KIMI_API_KEY:       ${check_env_status("KIMI_API_KEY")}\n")
+    out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
+    out.to_str() ?? ""
+}
+
+/// Loads `~/.sanguine/config.toml` fail-closed: if the file exists and fails to read or parse,
+/// returns `ConfigError` rather than silently reverting to `auto` mode.
+pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.ModelRegistry) needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+    let root = sanguine_root()
+    let cfg_path = std.path.join(root, "config.toml")
+    let cfg = if (try std.sys.Fs.exists(cfg_path)).ok() ?? false {
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+        let .Some(raw) = raw_opt else {
+            fail sanguine.llm.ConfigError { message: "failed to read config file `$cfg_path`" }
+        }
+        sanguine.llm.SanguineConfig.parse_toml(raw)?
+    } else {
+        sanguine.llm.SanguineConfig.default()
+    }
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let or_cache = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
+    if (try std.sys.Fs.exists(or_cache)).ok() ?? false {
+        let raw_or_opt: Option<str> = try std.sys.Fs.read_text(or_cache)
+        if raw_or_opt is .Some(raw_or) {
+            let _ = (try reg.merge_openrouter_catalog(raw_or)).ok()
+        }
+    }
+    reg.merge_config(cfg)
+    (move cfg, move reg)
+}
+
+priv fn load_repo_agents_md(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let p = std.path.join(cwd, "AGENTS.md")
+    if (try std.sys.Fs.exists(p)).ok() ?? false {
+        let opt: Option<str> = try std.sys.Fs.read_text(p)
+        opt
+    } else {
+        .None
+    }
+}
+
+priv fn find_latest_session_id(sessions_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let list_res = try std.sys.Fs.list(sessions_dir)
+    let .Ok(entries) = move list_res else { return .None }
+    let best_id: Option<str> = .None
+    let best_mtime: i64 = -1i64
+    let best_name: str = ""
+    for e in entries {
+        if !e.name.ends_with(".jsonl") || e.name.len() <= 6 {
+            continue
+        }
+        let stem = e.name[0..e.name.len() - 6].clone()
+        if !sanguine.core.is_safe_session_id(stem) {
+            continue
+        }
+        let full = std.path.join(sessions_dir, e.name)
+        let st_res = try std.sys.Fs.stat(full)
+        let mtime = match st_res {
+            .Ok(st) => st.modified.ns
+            .Err(_) => 0i64
+        }
+        let is_newer = best_id is .None || mtime > best_mtime || (mtime == best_mtime && e.name > best_name)
+        if is_newer {
+            best_mtime = mtime
+            best_name = e.name.clone()
+            best_id = .Some(stem)
+        }
+    }
+    best_id
+}
+
+/// Opens a new session or resumes an existing `.jsonl` session cleanly without overwriting prior history.
+/// Rejects unsafe `session_id` path traversal fail-closed.
+pub fn open_or_resume_session(
+    sessions_dir: str,
+    cwd: str,
+    requested_id: Option<str>,
+    continue_last: bool,
+    move spec: sanguine.llm.ModelSpec,
+    thinking: sanguine.llm.ThinkingLevel,
+    cli_mode: Option<sanguine.core.ExecutionMode>,
+    default_mode: sanguine.core.ExecutionMode,
+    api_key: str,
+) -> (sanguine.agent.AgentSession, Option<str>) needs { std.sys.Fs } fails { ArgError } {
+    let sid = match requested_id {
+        .Some(id) => {
+            if !sanguine.core.is_safe_session_id(id) {
+                fail ArgError { message: "invalid session ID `$id` (path separators and `..` are not allowed)" }
+            }
+            id
+        }
+        .None => if continue_last {
+            find_latest_session_id(sessions_dir) ?? "session-default"
+        } else {
+            "session-default"
+        }
+    }
+    let sess_path = std.path.join(sessions_dir, "${sid}.jsonl")
+    let eff_mode = cli_mode ?? default_mode
+    let sess = sanguine.agent.AgentSession.new(sid, cwd, sess_path, move spec, thinking, eff_mode, api_key)
+    sess.agents_md = load_repo_agents_md(cwd)
+    let warn_msg: Option<str> = .None
+
+    let exists = (try std.sys.Fs.exists(sess_path)).ok() ?? false
+    if exists {
+        let raw_res = try std.sys.Fs.read(sess_path)
+        let .Ok(raw_bytes) = move raw_res else {
+            fail ArgError { message: "failed to read existing session file `$sess_path`" }
+        }
+        let load_res = try sanguine.core.SessionTree.from_jsonl_bytes(raw_bytes.view_of())
+        let .Ok(report) = move load_res else {
+            fail ArgError { message: "corrupted session file `$sess_path`" }
+        }
+        if report.dropped_trailing_bytes > 0 {
+            warn_msg = .Some("recovered `$sess_path` (dropped ${report.dropped_trailing_bytes} truncated trailing bytes)")
+        }
+        sess.tree = move report.tree
+        sess.active_leaf = sess.tree.last_id()
+        // Replay recorded ModeSwitch along active branch unless explicit `--mode` CLI flag overrides it
+        if cli_mode is .None {
+            if sess.active_leaf is .Some(lid) {
+                if (try sess.tree.branch_path(lid)) is .Ok(branch) {
+                    for entry in branch {
+                        if entry.kind is .ModeSwitch { mode: m } {
+                            sess.mode = m
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (move sess, warn_msg)
+}
+
+priv fn resolve_api_key_for(
+    spec: sanguine.llm.ModelSpec,
+    cfg: sanguine.llm.SanguineConfig,
+) -> str needs { sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
+    for p in cfg.providers {
+        if p.name == spec.provider {
+            if !p.api_key_cmd.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })?
+                return sec.expose().to_owned()
+            }
+            if !p.api_key_env.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })?
+                return sec.expose().to_owned()
+            }
+            if spec.kind == .LocalOpenAi {
+                return ""
+            }
+        }
+    }
+    if spec.kind == .LocalOpenAi {
+        return ""
+    }
+    if !spec.api_key_env.is_empty() {
+        let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: spec.api_key_env.clone() })?
+        return sec.expose().to_owned()
+    }
+    ""
+}
+
+priv fn run_print_worker(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    prompt: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+) -> sanguine.agent.TurnOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        sanguine.agent.run_turn(mut s, prompt, inbox, ev_sink, tok)
+    }
+}
+
+pub fn run_print_session_existing(
+    move sess: sanguine.agent.AgentSession,
+    prompt: str,
+) -> (u8, str) needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+    defer std.sync.Channel.release(move inbox)
+    let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+    defer std.sync.Channel.release(move ev_ch)
+    let ev_sink = ev_ch.sink()
+    defer std.sync.Sink.release(move ev_sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let tok = cs.token()
+
+    let shared_sess = std.sync.Shared.new_mutex(move sess)
+    defer std.sync.Shared.release_mutex(move shared_sess)
+
+    let out = std.bytes.Bytes.new()
+    let outcome = sanguine.agent.TurnOutcome.Completed
+    scope {
+        let worker = fork {
+            defer std.sync.Sink.close(ev_sink)
+            run_print_worker(shared_sess, prompt, inbox, ev_sink, tok)
+        }
+        while (try ev_ch.recv()) is .Ok(ev) {
+            match move ev {
+                .TextDelta { text } => out.push_str(terminal.sanitize(text))
+                .Error { message } => {
+                    out.push_str("\n[error] ${terminal.sanitize(message)}\n")
+                }
+                _ => {}
+            }
+        }
+        outcome = match std.tasks.Task.join(move worker) {
+            .Ok(o) => move o
+            .Err(_) => .Failed { message: "worker task failed" }
+        }
+    }
+    let code = match outcome {
+        .Completed => 0u8
+        .Cancelled => 130u8
+        .Failed { .. } => 1u8
+    }
+    (code, out.to_str() ?? "")
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(s)) is .Err(_) {}
+}
+
+priv fn write_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(terminal.sanitize(s))
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.sys.FsSys,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        std.tasks.PoolTasks,
+        pty.PtySys,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        sanguine.curl.CurlSys,
+        sanguine.curl.Live,
+        sanguine.auth.AuthResolver.Live,
+        sanguine.core.HookBus.Noop,
+    } {
+        let args = std.os.args()
+        let cmd_res = try parse_args(args.view_of())
+        let cmd = match move cmd_res {
+            .Ok(c) => move c
+            .Err(e) => {
+                write_stderr("sanguine: ${e.message}")
+                return 2u8
+            }
+        }
+
+        let root = sanguine_root()
+        let cwd = current_cwd()
+        let sessions_dir = std.path.join(std.path.join(root, "sessions"), project_slug(cwd))
+        let clean_env = sanguine.tools.capture_sanitized_env()
+
+        provide { sanguine.core.ArtifactStore.Fs(sessions_dir), sanguine.tools.LiveTools(clean_env) } {
+            match move cmd {
+                .Help => {
+                    write_stdout(usage_text())
+                    0u8
+                }
+                .Version => {
+                    write_stdout("sanguine 0.1.0-m1 (Blood 0.0.19)\n")
+                    0u8
+                }
+                .Doctor => {
+                    write_stdout(build_doctor_report())
+                    0u8
+                }
+                .ModelsList => {
+                    let loaded = try load_config_and_registry()
+                    let .Ok((_, reg)) = move loaded else {
+                        write_stderr("sanguine: invalid config.toml (run `sanguine doctor` for details)")
+                        return 2u8
+                    }
+                    let keys = reg.list_keys()
+                    for k in keys {
+                        write_stdout("$k\n")
+                    }
+                    0u8
+                }
+                .ModelsRefresh => {
+                    let cache_dir = std.path.join(root, "cache")
+                    if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(_) {
+                        write_stderr("sanguine: failed to create cache dir $cache_dir")
+                        return 1u8
+                    }
+                    let res = try sanguine.curl.fetch_json("https://openrouter.ai/api/v1/models", [], 30_000)
+                    match move res {
+                        .Ok(json) => {
+                            let reg = sanguine.llm.ModelRegistry.new()
+                            let parsed = try reg.merge_openrouter_catalog(json)
+                            match parsed {
+                                .Ok(count) => {
+                                    let p = std.path.join(cache_dir, "openrouter-models.json")
+                                    if (try std.sys.Fs.write_atomic(p, json)) is .Err(_) {
+                                        write_stderr("sanguine: failed to save catalog cache")
+                                        return 1u8
+                                    }
+                                    write_stdout("refreshed OpenRouter catalog: $count models cached at $p\n")
+                                    0u8
+                                }
+                                .Err(_) => {
+                                    write_stderr("sanguine: OpenRouter returned unexpected JSON format")
+                                    1u8
+                                }
+                            }
+                        }
+                        .Err(e) => {
+                            write_stderr("sanguine: failed to fetch OpenRouter models: ${std.text.show(e)}")
+                            1u8
+                        }
+                    }
+                }
+                .Print { prompt, model, mode, session_id } => {
+                    let loaded = try load_config_and_registry()
+                    let .Ok((cfg, reg)) = move loaded else {
+                        write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
+                        return 2u8
+                    }
+                    let sel = model ?? cfg.default_model.clone()
+                    let resolved = try reg.resolve(sel)
+                    let .Ok((spec, lvl)) = move resolved else {
+                        write_stderr("sanguine: invalid or unknown model selector `$sel` (fail-closed)")
+                        return 2u8
+                    }
+                    let key_res = try resolve_api_key_for(spec, cfg)
+                    let .Ok(api_key) = move key_res else {
+                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor`)")
+                        return 2u8
+                    }
+                    let req_sid: Option<str> = match session_id {
+                        .Some(id) => .Some(id)
+                        .None => .Some("session-${std.sys.Clock.now() / 1_000_000}")
+                    }
+                    let sess_res = try open_or_resume_session(
+                        sessions_dir,
+                        cwd,
+                        req_sid,
+                        false,
+                        move spec,
+                        lvl,
+                        mode,
+                        cfg.mode,
+                        api_key,
+                    )
+                    let (sess, warn_opt) = match move sess_res {
+                        .Ok(pair) => move pair
+                        .Err(e) => {
+                            write_stderr("sanguine: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    if warn_opt is .Some(w) {
+                        write_stderr("sanguine: $w")
+                    }
+                    provide { sanguine.core.ApprovalGate.DenyManual } {
+                        let (code, text) = run_print_session_existing(move sess, prompt)
+                        write_stdout(text)
+                        if !text.ends_with("\n") && !text.is_empty() {
+                            write_stdout("\n")
+                        }
+                        code
+                    }
+                }
+                .Interactive { model, mode, fullscreen, session_id, continue_last } => {
+                    let loaded = try load_config_and_registry()
+                    let .Ok((cfg, reg)) = move loaded else {
+                        write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
+                        return 2u8
+                    }
+                    let sel = model ?? cfg.default_model.clone()
+                    let resolved = try reg.resolve(sel)
+                    let .Ok((spec, lvl)) = move resolved else {
+                        write_stderr("sanguine: invalid or unknown model selector `$sel` (fail-closed)")
+                        return 2u8
+                    }
+                    let key_res = try resolve_api_key_for(spec, cfg)
+                    let .Ok(api_key) = move key_res else {
+                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor`)")
+                        return 2u8
+                    }
+                    let req_sid: Option<str> = match session_id {
+                        .Some(id) => .Some(id)
+                        .None => if continue_last {
+                            .None
+                        } else {
+                            .Some("session-${std.sys.Clock.now() / 1_000_000}")
+                        }
+                    }
+                    let sess_res = try open_or_resume_session(
+                        sessions_dir,
+                        cwd,
+                        req_sid,
+                        continue_last,
+                        move spec,
+                        lvl,
+                        mode,
+                        cfg.mode,
+                        api_key,
+                    )
+                    let (sess, warn_opt) = match move sess_res {
+                        .Ok(pair) => move pair
+                        .Err(e) => {
+                            write_stderr("sanguine: ${e.message}")
+                            return 2u8
+                        }
+                    }
+                    if warn_opt is .Some(w) {
+                        write_stderr("sanguine: $w")
+                    }
+                    sanguine.tui.run_interactive(move sess, reg, cfg, sanguine.tui.TuiConfig { fullscreen })
+                }
+            }
+        }
+    }
+}

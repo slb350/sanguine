@@ -1,0 +1,88 @@
+namespace sanguine.core
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Role {
+    System
+    User
+    Assistant
+    Tool
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum ImageMediaType {
+    Png
+    Jpeg
+    Webp
+}
+
+pub fn ImageMediaType.mime(m: ImageMediaType) -> str {
+    match m {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Webp => "image/webp"
+    }
+}
+
+pub fn ImageMediaType.ext(m: ImageMediaType) -> str {
+    match m {
+        .Png => "png"
+        .Jpeg => "jpg"
+        .Webp => "webp"
+    }
+}
+
+@derive(Eq, Show, std.Json)
+pub enum ContentBlock {
+    Text { text: str }
+    Thinking { text: str, signature: Option<str> = .None }
+    RedactedThinking { data: str }
+    ToolUse { id: str, name: str, args_json: str }
+    ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false }
+    Image { media_type: ImageMediaType, artifact_id: str, width: u32, height: u32 }
+    ArtifactRef { artifact_id: str, preview: str, byte_len: u64 }
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Message {
+    pub role: Role
+    pub blocks: Vec<ContentBlock>
+}
+
+pub fn Message.user_text(text: str) -> Message {
+    Message { role: .User, blocks: [.Text { text: text.clone() }] }
+}
+
+pub fn Message.assistant_text(text: str) -> Message {
+    Message { role: .Assistant, blocks: [.Text { text: text.clone() }] }
+}
+
+pub fn Message.system_text(text: str) -> Message {
+    Message { role: .System, blocks: [.Text { text: text.clone() }] }
+}
+
+pub fn Message.first_text(m: Message) -> str {
+    for b in m.blocks {
+        if b is .Text { text } {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct TokenUsage {
+    pub input_tokens: u64 = 0
+    pub output_tokens: u64 = 0
+    pub cache_read_tokens: u64 = 0
+    pub cache_write_tokens: u64 = 0
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum StopReason {
+    EndTurn
+    ToolUse
+    MaxTokens
+    Refusal
+    Cancelled
+    Error
+}

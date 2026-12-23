@@ -1,0 +1,409 @@
+namespace sanguine.tui
+
+priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
+    if max_bytes >= s.len() {
+        return s.len()
+    }
+    let idx = max_bytes
+    while idx > 0 && (s.byte(idx) & 0xc0u8) == 0x80u8 {
+        idx -= 1
+    }
+    idx
+}
+
+@derive(Copy, Eq, Show)
+pub enum OverlayKind {
+    None
+    Tree
+    ContextHud
+    ModelPicker
+}
+
+@derive(Eq, Show)
+pub struct TranscriptItem {
+    pub role: str
+    pub body: str
+    pub collapsed: bool = false
+}
+
+@derive(Eq, Show)
+pub struct TreeRow {
+    pub id: str
+    pub parent_id: Option<str>
+    pub label: str
+    pub active: bool = false
+}
+
+@derive(Eq, Show)
+pub enum InputSubmitAction {
+    Empty
+    SlashHandled
+    StartTurn { text: str }
+    QueueSteer { text: str }
+    QueueFollowUp { text: str }
+    CancelTurn
+}
+
+@derive(Eq, Show)
+pub enum UiMsg {
+    AgentEv { ev: sanguine.core.AgentEvent }
+    RequestApproval { tool_name: str, args_preview: str }
+    ToggleFullscreen
+    CloseOverlay
+    SelectTreeNode { id: str }
+    SelectModel { selector: str }
+    ApproveToolOnce
+    ApproveToolSession
+    DenyTool
+    Quit
+}
+
+@derive(Copy, Eq, Show)
+pub struct TuiConfig {
+    pub fullscreen: bool = false
+    pub inline_rows: u16 = 16u16
+}
+
+pub struct AppState {
+    pub pinned_model: str
+    pub mode: sanguine.core.ExecutionMode
+    pub budget: sanguine.agent.ContextBudget
+    pub all_models: Vec<str>
+    pub filtered_models: Vec<str>
+    pub tree_rows: Vec<TreeRow>
+    pub fullscreen: bool
+    pub overlay: OverlayKind
+    pub transcript: Vec<TranscriptItem>
+    pub display_lines: Vec<str>
+    pub vlist: tui.VList
+    pub viewport_rows: i64
+    pub live_text: std.bytes.Bytes
+    pub live_thinking: std.bytes.Bytes
+    pub active_tool: Option<str>
+    pub last_tool_args: str
+    pub last_tool_output: str
+    pub queued_steers: Vec<str>
+    pub queued_followups: Vec<str>
+    pub status_notice: str
+    pub busy: bool
+    pub input: tui.TextInputState
+    pub pending_model_switch: Option<str>
+    pub pending_branch_switch: Option<str>
+    pub pending_mode_switch: Option<sanguine.core.ExecutionMode>
+    pub pending_approval_tool: Option<str>
+    pub pending_approval_args: str
+    pub model_picker_idx: u64
+    pub tree_picker_idx: u64
+}
+
+pub fn AppState.new(
+    pinned_model: str,
+    mode: sanguine.core.ExecutionMode,
+    budget: sanguine.agent.ContextBudget,
+    move all_models: Vec<str>,
+    fullscreen: bool,
+) -> AppState {
+    let filtered = all_models.clone()
+    let vl = tui.VList.new(256)
+    vl.set_follow_tail(true, 12i64)
+    AppState {
+        pinned_model: pinned_model.clone(),
+        mode,
+        budget,
+        all_models: move all_models,
+        filtered_models: move filtered,
+        tree_rows: [],
+        fullscreen,
+        overlay: .None,
+        transcript: [],
+        display_lines: [],
+        vlist: move vl,
+        viewport_rows: 12i64,
+        live_text: std.bytes.Bytes.new(),
+        live_thinking: std.bytes.Bytes.new(),
+        active_tool: .None,
+        last_tool_args: "",
+        last_tool_output: "",
+        queued_steers: [],
+        queued_followups: [],
+        status_notice: "",
+        busy: false,
+        input: tui.TextInputState.single_line(),
+        pending_model_switch: .None,
+        pending_branch_switch: .None,
+        pending_mode_switch: .None,
+        pending_approval_tool: .None,
+        pending_approval_args: "",
+        model_picker_idx: 0,
+        tree_picker_idx: 0,
+    }
+}
+
+pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
+    let clean = sanitize_display_text(body)
+    s.transcript.push(TranscriptItem { role: role.clone(), body: clean.clone(), collapsed: false })
+    let lines = if role == "assistant" {
+        render_markdown_lines(clean, 96)
+    } else {
+        clean.split("\n")
+    }
+    if lines.is_empty() {
+        s.display_lines.push("[${role}]")
+        let _ = s.vlist.push(1i64)
+    } else {
+        for i in 0..lines.len() {
+            let formatted = if i == 0 { "[${role}] ${lines[i]}" } else { "  ${lines[i]}" }
+            s.display_lines.push(formatted)
+            let _ = s.vlist.push(1i64)
+        }
+    }
+}
+
+pub fn AppState.sync_tree_from_session(mut s: AppState, tree: sanguine.core.SessionTree, active_leaf: Option<str>) {
+    s.tree_rows.clear()
+    for e in tree.entries {
+        let lbl = match e.kind {
+            .Message { msg } => {
+                let first = sanitize_display_text(msg.first_text())
+                let clipped = if first.len() > 60 {
+                    let cut = utf8_floor_boundary(first, 60)
+                    first[0..cut].clone()
+                } else {
+                    first
+                }
+                "${std.text.show(msg.role)}: ${clipped}"
+            }
+            .ModelSwitch { selector } => "model -> $selector"
+            .ModeSwitch { mode } => "mode -> ${mode.label()}"
+            .Checkpoint { note, .. } => "checkpoint: $note"
+            .CompactionCheckpoint { .. } => "compaction checkpoint"
+            .ToolEvent { name, status, .. } => "tool $name ($status)"
+            .ExtensionState { ext, .. } => "ext:$ext"
+            .Meta { key, value } => "$key=$value"
+        }
+        let is_active = match active_leaf {
+            .Some(al) => al == e.id
+            .None => false
+        }
+        s.tree_rows.push(TreeRow {
+            id: e.id.clone(),
+            parent_id: e.parent_id.clone(),
+            label: lbl,
+            active: is_active,
+        })
+    }
+}
+
+pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentEvent) {
+    match move ev {
+        .TurnStart { model, mode } => {
+            s.pinned_model = model
+            s.mode = mode
+            s.busy = true
+            s.live_text.clear()
+            s.live_thinking.clear()
+            s.active_tool = .None
+            s.last_tool_args = ""
+            s.last_tool_output = ""
+            s.queued_steers.clear()
+        }
+        .TextDelta { text } => {
+            s.live_text.push_str(sanitize_display_text(text))
+        }
+        .ThinkingDelta { text } => {
+            s.live_thinking.push_str(sanitize_display_text(text))
+        }
+        .ToolCallStart { name, args_json, .. } => {
+            let cname = sanitize_display_text(name)
+            let cargs = sanitize_display_text(args_json)
+            let cut = utf8_floor_boundary(cargs, 120)
+            s.active_tool = .Some(cname)
+            s.last_tool_args = cargs[0..cut].clone()
+            s.last_tool_output = ""
+        }
+        .ToolOutputDelta { chunk, .. } => {
+            let clean = sanitize_display_text(chunk)
+            s.status_notice = clean.clone()
+            if s.last_tool_output.is_empty() {
+                s.last_tool_output = clean
+            } else if s.last_tool_output.len() < 400 {
+                s.last_tool_output = "${s.last_tool_output}\n${clean}"
+            }
+        }
+        .ToolCallEnd { name, is_error, diff_preview, .. } => {
+            s.active_tool = .None
+            let tag = if is_error { "error" } else { "ok" }
+            let header = if s.last_tool_args.is_empty() {
+                "[tool:$name $tag]"
+            } else {
+                "[tool:$name $tag] ${s.last_tool_args}"
+            }
+            let body = match diff_preview {
+                .Some(d) => "${header}\n${d}"
+                .None => if !s.last_tool_output.is_empty() {
+                    "${header}\n${s.last_tool_output}"
+                } else {
+                    header
+                }
+            }
+            s.last_tool_args = ""
+            s.last_tool_output = ""
+            s.push_transcript_line("tool", body)
+        }
+        .TurnUsage { usage } => {
+            let total = usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+            if total > 0 {
+                s.budget.total_tokens = total
+            }
+        }
+        .BudgetUpdate { budget } => {
+            s.budget.n_ctx = budget.n_ctx
+            s.budget.system_tokens = budget.system_tokens
+            s.budget.tools_tokens = budget.tools_tokens
+            s.budget.history_tokens = budget.history_tokens
+            s.budget.image_tokens = budget.image_tokens
+            let est_total = budget.system_tokens + budget.tools_tokens + budget.history_tokens + budget.image_tokens
+            if est_total > s.budget.total_tokens || s.budget.total_tokens == 0 {
+                s.budget.total_tokens = est_total
+            }
+        }
+        .TreeUpdate { rows } => {
+            s.tree_rows.clear()
+            for r in move rows {
+                s.tree_rows.push(TreeRow {
+                    id: r.id,
+                    parent_id: .None,
+                    label: sanitize_display_text(r.label),
+                    active: r.active,
+                })
+            }
+        }
+        .TurnDone { reason } => {
+            s.busy = false
+            s.active_tool = .None
+            s.queued_steers.clear()
+            s.queued_followups.clear()
+            if s.live_text.len() > 0 {
+                let final_txt = s.live_text.to_str() ?? ""
+                s.push_transcript_line("assistant", final_txt)
+                s.live_text.clear()
+            }
+            s.live_thinking.clear()
+            if reason == .Cancelled {
+                s.status_notice = "turn cancelled"
+            } else if reason == .Refusal {
+                s.status_notice = "model refused request"
+            }
+        }
+        .StatusNotice { text } => {
+            s.status_notice = sanitize_display_text(text)
+        }
+        .Error { message } => {
+            s.busy = false
+            s.queued_steers.clear()
+            s.queued_followups.clear()
+            s.status_notice = "error: ${sanitize_display_text(message)}"
+            s.push_transcript_line("error", message)
+        }
+    }
+}
+
+pub fn filter_models_fuzzy(models: [str], query: str) -> Vec<str> {
+    let q = query.trim()
+    if q.is_empty() {
+        let all: Vec<str> = []
+        for m in models { all.push(m.clone()) }
+        return all
+    }
+    let fm = fuzzy.Matcher.new(.Smart)
+    let out: Vec<str> = []
+    for m in models {
+        if fm.score_only(q, m) is .Some(_) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
+    let cmd = raw.trim()
+    if !cmd.starts_with("/") {
+        return false
+    }
+    if cmd == "/context" {
+        s.overlay = .ContextHud
+        return true
+    }
+    if cmd == "/tree" {
+        s.overlay = .Tree
+        s.tree_picker_idx = 0
+        return true
+    }
+    if cmd == "/fullscreen" {
+        s.fullscreen = !s.fullscreen
+        return true
+    }
+    if cmd == "/model" || cmd.starts_with("/model ") {
+        let q = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        s.filtered_models = filter_models_fuzzy(s.all_models.view_of(), q)
+        s.model_picker_idx = 0
+        s.overlay = .ModelPicker
+        return true
+    }
+    if cmd == "/mode" || cmd.starts_with("/mode ") {
+        let arg = if cmd.len() > 5 { cmd[5..cmd.len()].trim() } else { "" }
+        if arg.is_empty() {
+            s.status_notice = "current mode: ${s.mode.label()} (use /mode auto|sdd|manual)"
+            return true
+        }
+        let parsed_mode = try sanguine.core.ExecutionMode.parse(arg)
+        match parsed_mode {
+            .Ok(m) => {
+                s.mode = m
+                s.pending_mode_switch = .Some(m)
+                s.status_notice = "mode switched to ${m.label()}"
+            }
+            .Err(_) => {
+                s.status_notice = "invalid mode `$arg` (expected: auto, sdd, manual)"
+            }
+        }
+        return true
+    }
+    if cmd == "/help" {
+        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /fullscreen (Ctrl+F) PgUp/PgDn=scroll Esc=cancel"
+        return true
+    }
+    false
+}
+
+pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmitAction {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Empty
+    }
+    if handle_slash_command(mut s, trimmed) {
+        return .SlashHandled
+    }
+    if s.busy {
+        if as_followup {
+            s.queued_followups.push(trimmed.clone())
+            return .QueueFollowUp { text: trimmed }
+        }
+        s.queued_steers.push(trimmed.clone())
+        return .QueueSteer { text: trimmed }
+    }
+    s.push_transcript_line("user", trimmed)
+    .StartTurn { text: trimmed }
+}
+
+pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
+    if s.overlay != .None {
+        s.overlay = .None
+        return .Empty
+    }
+    if s.busy {
+        s.status_notice = "cancelling..."
+        return .CancelTurn
+    }
+    .Empty
+}

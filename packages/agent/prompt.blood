@@ -1,0 +1,125 @@
+namespace sanguine.agent
+
+@derive(Copy, Eq, Show)
+pub struct ContextBudget {
+    pub system_tokens: u64 = 0
+    pub tools_tokens: u64 = 0
+    pub history_tokens: u64 = 0
+    pub image_tokens: u64 = 0
+    pub total_tokens: u64 = 0
+    pub n_ctx: u64 = 128_000
+}
+
+pub fn ContextBudget.percent_used(b: ContextBudget) -> u64 {
+    if b.n_ctx == 0 {
+        return 0
+    }
+    let pct = (b.total_tokens * 100) / b.n_ctx
+    if pct > 100 { 100 } else { pct }
+}
+
+pub fn ContextBudget.remaining(b: ContextBudget) -> u64 {
+    if b.n_ctx > b.total_tokens {
+        b.n_ctx - b.total_tokens
+    } else {
+        1024
+    }
+}
+
+priv fn approx_tokens(text: str) -> u64 {
+    (text.len() + 3) / 4
+}
+
+pub fn default_base_prompt() -> str {
+    "You are Sanguine, a fast, inspectable terminal coding agent written in Blood.\nBe direct, verify changes by running tests, and keep edits minimal and precise."
+}
+
+priv fn sdd_mode_addendum() -> str {
+    "\n\n## Mode: SDD (Spec-Driven Development + Software Factory)\nOperate spec-first: confirm requirements and acceptance criteria before writing code, break work into small independently testable tasks, enforce RED-GREEN TDD, and coordinate isolated worker and independent reviewer harnesses before committing."
+}
+
+priv fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
+    match b {
+        .Text { text } => (approx_tokens(text), 0)
+        .Thinking { text, .. } => (approx_tokens(text), 0)
+        .RedactedThinking { data } => (approx_tokens(data), 0)
+        .ToolUse { name, args_json, .. } => (approx_tokens(name) + approx_tokens(args_json) + 12, 0)
+        .ToolResult { content, .. } => {
+            let txt: u64 = 8
+            let img: u64 = 0
+            for c in content {
+                let (ct, ci) = estimate_block_tokens(c)
+                txt += ct
+                img += ci
+            }
+            (txt, img)
+        }
+        .Image { width, height, .. } => {
+            // Standard tile estimate (~1 token per 750 px, minimum 256)
+            let px = width.to_u64() * height.to_u64()
+            let est = if px > 0 { std.num.max<u64>(256, px / 750) } else { 1024 }
+            (0, est)
+        }
+        .ArtifactRef { preview, .. } => (approx_tokens(preview) + 16, 0)
+    }
+}
+
+/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch.
+pub fn build_prompt(
+    base_prompt: str,
+    agents_md: Option<str>,
+    tools: [sanguine.core.ToolSpec],
+    branch: [sanguine.core.SessionEntry],
+    mode: sanguine.core.ExecutionMode,
+    n_ctx: u64,
+) -> (sanguine.llm.ChatRequest, ContextBudget) {
+    let sys = std.bytes.Bytes.new()
+    sys.push_str(base_prompt)
+    if agents_md is .Some(am) {
+        if !am.trim().is_empty() {
+            sys.push_str("\n\n## Project Instructions (AGENTS.md)\n")
+            sys.push_str(am)
+        }
+    }
+    if mode == .Sdd {
+        sys.push_str(sdd_mode_addendum())
+    }
+    let system_str = sys.to_str() ?? ""
+    let sys_tok = approx_tokens(system_str)
+
+    let tool_vec: Vec<sanguine.core.ToolSpec> = []
+    let tools_tok: u64 = 0
+    for t in tools {
+        tools_tok += approx_tokens(t.name) + approx_tokens(t.description) + approx_tokens(t.schema_json) + 16
+        tool_vec.push(t.clone())
+    }
+
+    let msgs: Vec<sanguine.core.Message> = []
+    let hist_tok: u64 = 0
+    let img_tok: u64 = 0
+    for e in branch {
+        if e.kind is .Message { msg } {
+            for b in msg.blocks {
+                let (bt, bi) = estimate_block_tokens(b)
+                hist_tok += bt
+                img_tok += bi
+            }
+            msgs.push(msg.clone())
+        }
+    }
+
+    let budget = ContextBudget {
+        system_tokens: sys_tok,
+        tools_tokens: tools_tok,
+        history_tokens: hist_tok,
+        image_tokens: img_tok,
+        total_tokens: sys_tok + tools_tok + hist_tok + img_tok,
+        n_ctx,
+    }
+    let req = sanguine.llm.ChatRequest {
+        system: system_str,
+        messages: move msgs,
+        tools: move tool_vec,
+    }
+    (move req, budget)
+}

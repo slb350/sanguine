@@ -1,0 +1,233 @@
+namespace sanguine.tui.tests
+
+priv fn sample_state() -> sanguine.tui.AppState {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    sanguine.tui.AppState.new(
+        "anthropic/claude-opus-5-6:high",
+        .Auto,
+        sanguine.agent.ContextBudget {
+            system_tokens: 1000,
+            tools_tokens: 500,
+            history_tokens: 2500,
+            image_tokens: 0,
+            total_tokens: 4000,
+            n_ctx: 200_000,
+        },
+        reg.list_keys(),
+        false,
+    )
+}
+
+test "inline mode renders active streaming turn, context HUD, and input without layout audit issues" {
+    let st = sample_state()
+    st.apply_agent_event(.TextDelta { text: "Hello from **Blood**!" })
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 16u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    let screen = app.text()
+    assert screen.contains("claude-opus-5-6") && screen.contains("2%") && screen.contains("auto")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "Ctrl+F toggles inline and fullscreen VList mode preserving transcript entries" {
+    let st = sample_state()
+    st.push_transcript_line("user", "first prompt")
+    st.push_transcript_line("assistant", "first reply")
+    st.push_transcript_line("user", "second prompt")
+    assert !st.fullscreen
+    let _ = sanguine.tui.handle_msg(mut st, .ToggleFullscreen)
+    assert st.fullscreen && st.transcript.len() == 3
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 30u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    let screen = app.text()
+    assert screen.contains("first prompt") && screen.contains("second prompt")
+}
+
+test "overlays render /tree navigator, /context token breakdown, /model fuzzy picker, and /mode switch" {
+    let st = sample_state()
+    assert sanguine.tui.handle_slash_command(mut st, "/context")
+    assert st.overlay is .ContextHud
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("Context Budget")
+
+    assert sanguine.tui.handle_slash_command(mut st, "/mode sdd")
+    assert st.mode == .Sdd
+    assert sanguine.tui.handle_slash_command(mut st, "/tree")
+    assert st.overlay is .Tree
+    assert sanguine.tui.handle_slash_command(mut st, "/model opus")
+    assert st.overlay is .ModelPicker
+    assert !st.filtered_models.is_empty()
+}
+
+test "hostile ANSI escape sequences in tool stdout are sanitized before display" {
+    let hostile = "\x1b]52;c;SGVsbG8=\x07\x1b[2J\x1bP+q544e\x1b\\\x1b_Ga=T\x1b\\evil"
+    let clean = sanguine.tui.sanitize_display_text(hostile)
+    assert !terminal.has_term_hazard(clean) && clean.contains("evil")
+    // Complete DCS/APC sequences must not leak payload bodies
+    assert !clean.contains("544e") && !clean.contains("Ga=T")
+}
+
+test "Esc cancels active turn and Enter while streaming queues UserSteer" {
+    let st = sample_state()
+    st.busy = true
+    let act1 = sanguine.tui.submit_input(mut st, "adjust plan", false)
+    assert act1 is .QueueSteer { text: "adjust plan" }
+    assert st.queued_steers.len() == 1
+    let act2 = sanguine.tui.submit_input(mut st, "afterwards run tests", true)
+    assert act2 is .QueueFollowUp { text: "afterwards run tests" }
+    let act3 = sanguine.tui.handle_escape(mut st)
+    assert act3 is .CancelTurn
+}
+
+test "Kitty KEY_RELEASE events are ignored and bracketed Paste inserts text" {
+    let st = sample_state()
+    let _ = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    let _ = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_RELEASE },
+        b"",
+    )
+    assert st.input.text() == "a"
+
+    // Bracketed paste inserts pasted slice into input
+    let raw_paste = b"hello pasted"
+    let _ = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Paste { span: std.bytes.Span { off: 0u32, len: raw_paste.len.to_u32() } },
+        raw_paste,
+    )
+    assert st.input.text() == "ahello pasted"
+}
+
+test "interactive /tree and /model overlays navigate with Up/Down and select on Enter" {
+    let st = sample_state()
+    st.apply_agent_event(.TreeUpdate {
+        rows: [
+            sanguine.core.TreeRowSnapshot { id: "00000001", label: "User: hello", active: false },
+            sanguine.core.TreeRowSnapshot { id: "00000002", label: "Assistant: world", active: true },
+        ],
+    })
+    assert sanguine.tui.handle_slash_command(mut st, "/tree")
+    assert st.overlay == .Tree && st.tree_picker_idx == 0
+    let _ = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert st.tree_picker_idx == 1
+    let res_t = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert st.overlay == .None && res_t is .SwitchBranch { leaf_id: "00000002" }
+
+    assert sanguine.tui.handle_slash_command(mut st, "/model opus")
+    assert st.overlay == .ModelPicker && !st.filtered_models.is_empty()
+    let expected_model = st.filtered_models[0].clone()
+    let res_m = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert st.overlay == .None && res_m is .SwitchModel { selector } && selector == expected_model
+}
+
+test "manual mode approval banner handles y, a, n, and Esc decisions" {
+    let st = sample_state()
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "bash", args_preview: "{\"command\":\"ls\"}" })
+    assert st.pending_approval_tool is .Some("bash")
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 20u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("Manual Mode Approval Required") && app.text().contains("bash")
+
+    let r1 = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert st.pending_approval_tool is .None && r1 is .Approval { decision: .AllowOnce }
+
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "write", args_preview: "{}" })
+    let r2 = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert r2 is .Approval { decision: .AllowSession }
+
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "edit", args_preview: "{}" })
+    let r3 = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert r3 is .Approval { decision: .Deny { .. } }
+}
+
+test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache tokens, UTF-8 tree labels, and tool previews work" {
+    let st = sample_state()
+    // Push 30 lines so content exceeds both inline and fullscreen viewports
+    for i in 0..30u64 {
+        st.push_transcript_line("assistant", "line_${i}_content")
+    }
+    st.fullscreen = true
+    let app_bot = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 18u16)
+    let _ = app_bot.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app_bot.text().contains("line_29_content")
+
+    // Scroll up with PgUp to reveal earlier lines
+    for _ in 0..4u64 {
+        let _ = sanguine.tui.handle_terminal_event(
+            mut st,
+            terminal.Event.Key { code: terminal.KEY_PAGE_UP, mods: 0u8, kind: terminal.KEY_PRESS },
+            b"",
+        )
+    }
+    let app_top = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 18u16)
+    let _ = app_top.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app_top.text().contains("line_0_content")
+
+    // BudgetUpdate + TurnUsage with cached tokens
+    st.apply_agent_event(.BudgetUpdate {
+        budget: sanguine.core.ContextBudgetSnapshot {
+            n_ctx: 100_000,
+            system_tokens: 1200,
+            tools_tokens: 800,
+            history_tokens: 3000,
+            image_tokens: 512,
+        },
+    })
+    assert st.budget.system_tokens == 1200 && st.budget.image_tokens == 512
+    st.apply_agent_event(.TurnUsage {
+        usage: sanguine.core.TokenUsage {
+            input_tokens: 100,
+            output_tokens: 50,
+            cache_read_tokens: 5000,
+            cache_write_tokens: 200,
+        },
+    })
+    assert st.budget.total_tokens == 5350
+
+    // Tool output preview included in transcript & queued badges cleared on TurnDone
+    st.busy = true
+    let _ = sanguine.tui.submit_input(mut st, "steer1", false)
+    st.apply_agent_event(.ToolCallStart { id: "t1", name: "bash", args_json: "{\"command\":\"echo hi\"}" })
+    st.apply_agent_event(.ToolOutputDelta { id: "t1", chunk: "hi from stdout" })
+    st.apply_agent_event(.ToolCallEnd { id: "t1", name: "bash", is_error: false, diff_preview: .None })
+    let last_t = st.transcript[st.transcript.len() - 1]
+    assert last_t.body.contains("hi from stdout")
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert st.queued_steers.is_empty() && st.queued_followups.is_empty()
+
+    // Multi-byte UTF-8 label across byte 60 in sync_tree_from_session does not panic
+    let tree = sanguine.core.SessionTree.new()
+    let utf8_msg = std.text.repeat("✓", 30)
+    let _ = tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(utf8_msg) })
+    st.sync_tree_from_session(tree, .None)
+    assert st.tree_rows.len() == 1
+}

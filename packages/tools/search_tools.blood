@@ -1,0 +1,157 @@
+namespace sanguine.tools
+
+priv const MAX_GREP_MATCHES: u64 = 200
+priv const MAX_GREP_LINE_BYTES: u64 = 512
+priv const MAX_FIND_RESULTS: u64 = 500
+priv const MAX_GREP_FILE_BYTES: u64 = 2_097_152
+
+priv fn glob_match(pat: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while ti < text.len() {
+        if pi < pat.len() && (pat.byte(pi) == '?' || pat.byte(pi) == text.byte(ti)) {
+            pi += 1
+            ti += 1
+        } else if pi < pat.len() && pat.byte(pi) == '*' {
+            star_p = .Some(pi)
+            star_t = ti
+            pi += 1
+        } else if star_p is .Some(sp) {
+            pi = sp + 1
+            star_t += 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pat.len() && pat.byte(pi) == '*' {
+        pi += 1
+    }
+    pi == pat.len()
+}
+
+pub fn run_grep(
+    cwd: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+) -> sanguine.core.ToolOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return sanguine.core.ToolOutput.error("grep: cancelled by user")
+    }
+    let cur = std.json.Cursor.new(args_json)
+    let pat = (try { cur.field("pattern")?.as_str()? }).ok() ?? ""
+    if pat.is_empty() {
+        return sanguine.core.ToolOutput.error("grep: missing required field `pattern`")
+    }
+    let rel_root = (try { cur.field("path")?.as_str()? }).ok() ?? "."
+    let root = if rel_root.starts_with("/") {
+        std.path.normalize(rel_root)
+    } else {
+        std.path.normalize(std.path.join(cwd, rel_root))
+    }
+    let exists = (try std.sys.Fs.exists(root)).ok() ?? false
+    if !exists {
+        return sanguine.core.ToolOutput.error("grep: path does not exist: `$root`")
+    }
+    let matcher_res = try regex.compile_pcre(pat)
+    let .Ok(matcher) = move matcher_res else {
+        return sanguine.core.ToolOutput.error("grep: invalid regex pattern `$pat`")
+    }
+    let opts = walk.Options.new([root])
+    opts.gitignore = .Always
+    let w = walk.Walk.new(opts)
+    let out = std.bytes.Bytes.new()
+    let hits: u64 = 0
+    while w.next() is .Some(entry) {
+        if cancel.is_cancelled() {
+            return sanguine.core.ToolOutput.error("grep: cancelled by user")
+        }
+        if !(entry.kind is .File) {
+            continue
+        }
+        let bytes_res = try std.sys.Fs.read(entry.path)
+        let .Ok(data) = move bytes_res else { continue }
+        if data.len() > MAX_GREP_FILE_BYTES || looks_binary(data.view_of()) {
+            continue
+        }
+        let text_res = try std.text.from_utf8(data)
+        let text = match move text_res {
+            .Ok(t) => t
+            .Err(_) => continue
+        }
+        let lines = text.split("\n")
+        for i in 0..lines.len() {
+            if cancel.is_cancelled() {
+                return sanguine.core.ToolOutput.error("grep: cancelled by user")
+            }
+            let line = lines[i]
+            if matcher.is_match(line) {
+                out.push_str(entry.rel)
+                out.push_byte(':')
+                out.push_u64(i + 1)
+                out.push_byte(':')
+                if line.len() > MAX_GREP_LINE_BYTES {
+                    let cut = utf8_floor_boundary(line, MAX_GREP_LINE_BYTES)
+                    out.push_str(line[0..cut])
+                    out.push_str("...[truncated]")
+                } else {
+                    out.push_str(line)
+                }
+                out.push_byte('\n')
+                hits += 1
+                if hits >= MAX_GREP_MATCHES {
+                    out.push_str("... [truncated at 200 matches]\n")
+                    return sanguine.core.ToolOutput.text(out.to_str() ?? "")
+                }
+            }
+        }
+    }
+    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+}
+
+pub fn run_find(
+    cwd: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+) -> sanguine.core.ToolOutput needs { std.sys.Fs, std.tasks.Tasks } {
+    if cancel.is_cancelled() {
+        return sanguine.core.ToolOutput.error("find: cancelled by user")
+    }
+    let cur = std.json.Cursor.new(args_json)
+    let pat = (try { cur.field("pattern")?.as_str()? }).ok() ?? "*"
+    let rel_root = (try { cur.field("path")?.as_str()? }).ok() ?? "."
+    let root = if rel_root.starts_with("/") {
+        std.path.normalize(rel_root)
+    } else {
+        std.path.normalize(std.path.join(cwd, rel_root))
+    }
+    let exists = (try std.sys.Fs.exists(root)).ok() ?? false
+    if !exists {
+        return sanguine.core.ToolOutput.error("find: path does not exist: `$root`")
+    }
+    let opts = walk.Options.new([root])
+    opts.gitignore = .Always
+    let w = walk.Walk.new(opts)
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while w.next() is .Some(entry) {
+        if cancel.is_cancelled() {
+            return sanguine.core.ToolOutput.error("find: cancelled by user")
+        }
+        if !(entry.kind is .File) {
+            continue
+        }
+        if glob_match(pat, entry.name) || glob_match(pat, entry.rel) {
+            out.push_str(entry.rel)
+            out.push_byte('\n')
+            count += 1
+            if count >= MAX_FIND_RESULTS {
+                out.push_str("... [truncated at 500 files]\n")
+                break
+            }
+        }
+    }
+    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+}

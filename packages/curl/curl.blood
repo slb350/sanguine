@@ -1,0 +1,188 @@
+namespace sanguine.curl
+
+pub shareable extern service CurlSys {
+    fn open(
+        url: [u8],
+        is_post: u8,
+        headers_block: [u8],
+        body: [u8],
+        total_timeout_ms: u64,
+        idle_timeout_ms: u64,
+    ) -> u64 = "sanguine_curl_open";
+
+    fn poll_read(
+        handle: u64,
+        mut out: [u8],
+        poll_ms: u32,
+    ) -> i64 = "sanguine_curl_poll_read";
+
+    fn status(handle: u64) -> i64 = "sanguine_curl_status";
+
+    fn last_error(handle: u64, mut out: [u8]) -> u64 = "sanguine_curl_last_error";
+
+    fn close(handle: u64) = "sanguine_curl_close";
+}
+
+priv linear struct CurlTransfer {
+    priv handle: u64
+}
+
+priv fn CurlTransfer.close(move t: CurlTransfer) needs { CurlSys } {
+    let CurlTransfer { handle } = move t
+    if handle != 0 {
+        CurlSys.close(handle)
+    }
+}
+
+priv fn has_crlf(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '\r' || c == '\n' || c == 0 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_headers(headers: Vec<sanguine.llm.HttpHeader>) -> std.bytes.Bytes fails { sanguine.llm.TransportError } {
+    let out = std.bytes.Bytes.new()
+    for h in headers {
+        if has_crlf(h.name) || has_crlf(h.value) {
+            fail sanguine.llm.TransportError.Network { message: "invalid header containing CR/LF/NUL" }
+        }
+        out.push_str(h.name)
+        out.push_str(": ")
+        out.push_str(h.value)
+        out.push_byte('\n')
+    }
+    out
+}
+
+priv fn read_error_string(handle: u64) -> str needs { CurlSys } {
+    let buf: [u8; 512] = [0u8; 512]
+    let n = CurlSys.last_error(handle, mut buf)
+    if n == 0 {
+        return "curl transport error"
+    }
+    let slice = buf[0..n]
+    std.text.from_utf8_lossy(slice)
+}
+
+/// Audited OS-TLS streaming transport layer over system `libcurl`.
+pub layer Live: sanguine.llm.LlmTransport needs { CurlSys, std.tasks.Tasks } {
+    fn stream_into(
+        req: sanguine.llm.StreamRequest,
+        cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { sanguine.llm.TransportError } {
+        if cancel.is_cancelled() {
+            fail sanguine.llm.TransportError.Cancelled {}
+        }
+        let hdrs = encode_headers(req.headers)?
+        let raw_h = CurlSys.open(req.url, 1u8, hdrs.view_of(), req.body, req.timeout_ms, req.idle_timeout_ms)
+        if raw_h == 0 {
+            fail sanguine.llm.TransportError.Network { message: "failed to open libcurl request" }
+        }
+        let tr = CurlTransfer { handle: raw_h }
+        defer CurlTransfer.close(move tr)
+
+        let scratch: [u8; 16384] = [0u8; 16384]
+        let err_body = std.bytes.Bytes.new()
+        let err_cap: u64 = 65536
+        loop {
+            if cancel.is_cancelled() {
+                fail sanguine.llm.TransportError.Cancelled {}
+            }
+            let n = CurlSys.poll_read(tr.handle, mut scratch, 25u32)
+            if n > 0 {
+                let count = n.to_u64()
+                let code = CurlSys.status(tr.handle)
+                if code >= 300 {
+                    if err_body.len() < err_cap {
+                        let room = err_cap - err_body.len()
+                        let take = std.num.min<u64>(count, room)
+                        err_body.push_bytes(scratch[0..take])
+                    }
+                } else {
+                    let chunk: Vec<u8> = scratch[0..count].to_vec()
+                    let send_res = sink.send(move chunk)
+                    if send_res is .Err(_) {
+                        // Consumer dropped receiver; abort cleanly
+                        return
+                    }
+                }
+                continue
+            }
+            if n == -1 {
+                continue
+            }
+            if n == 0 {
+                let code = CurlSys.status(tr.handle)
+                if code >= 300 {
+                    let body_txt = std.text.from_utf8_lossy(err_body.view_of())
+                    fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+                }
+                break
+            }
+            if n == -3 {
+                fail sanguine.llm.TransportError.Timeout {}
+            }
+            let code = CurlSys.status(tr.handle)
+            if code >= 300 {
+                let body_txt = std.text.from_utf8_lossy(err_body.view_of())
+                fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+            }
+            fail sanguine.llm.TransportError.Network { message: read_error_string(tr.handle) }
+        }
+    }
+}
+
+/// Fetches a JSON document via HTTP(S) GET (used for `sanguine models refresh` and local `/v1/models`).
+pub fn fetch_json(
+    url: str,
+    headers: Vec<sanguine.llm.HttpHeader>,
+    timeout_ms: u64,
+) -> str needs { CurlSys } fails { sanguine.llm.TransportError } {
+    let hdrs = encode_headers(headers)?
+    let raw_h = CurlSys.open(url, 0u8, hdrs.view_of(), b"", timeout_ms, 0u64)
+    if raw_h == 0 {
+        fail sanguine.llm.TransportError.Network { message: "failed to open libcurl GET request" }
+    }
+    let tr = CurlTransfer { handle: raw_h }
+    defer CurlTransfer.close(move tr)
+
+    let scratch: [u8; 16384] = [0u8; 16384]
+    let out = std.bytes.Bytes.new()
+    let max_bytes: u64 = 16_777_216
+    loop {
+        let n = CurlSys.poll_read(tr.handle, mut scratch, 50u32)
+        if n > 0 {
+            let count = n.to_u64()
+            if out.len() + count > max_bytes {
+                fail sanguine.llm.TransportError.Network { message: "response exceeded 16 MiB cap" }
+            }
+            out.push_bytes(scratch[0..count])
+            continue
+        }
+        if n == -1 {
+            continue
+        }
+        if n == 0 {
+            let code = CurlSys.status(tr.handle)
+            let body_txt = std.text.from_utf8_lossy(out.view_of())
+            if code >= 300 {
+                fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+            }
+            return body_txt
+        }
+        if n == -3 {
+            fail sanguine.llm.TransportError.Timeout {}
+        }
+        let code = CurlSys.status(tr.handle)
+        if code >= 300 {
+            let body_txt = std.text.from_utf8_lossy(out.view_of())
+            fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+        }
+        fail sanguine.llm.TransportError.Network { message: read_error_string(tr.handle) }
+    }
+}

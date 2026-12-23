@@ -1,0 +1,699 @@
+namespace sanguine.tui
+
+@derive(Eq, Show)
+pub enum EventOutcome {
+    None
+    Redraw
+    Quit
+    ToggleFullscreen
+    CancelTurn
+    StartTurn { text: str }
+    QueueSteer { text: str }
+    QueueFollowUp { text: str }
+    SwitchMode { mode: sanguine.core.ExecutionMode }
+    SwitchModel { selector: str }
+    SwitchBranch { leaf_id: str }
+    Approval { decision: sanguine.core.ApprovalDecision }
+}
+
+pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        // Status HUD bar
+        let pct = s.budget.percent_used()
+        let mode_lbl = s.mode.label()
+        let view_lbl = if s.fullscreen { "full" } else { "inline" }
+        let busy_lbl = if s.busy { " [streaming]" } else { "" }
+        let left = "sanguine | ${s.pinned_model} | mode:${mode_lbl}${busy_lbl}"
+        let right = "ctx ${pct}% (${s.budget.total_tokens}/${s.budget.n_ctx}) | ${view_lbl}"
+        tui.kit.status_bar(mut v, "hdr", left, right)
+
+        // Overlay or manual approval banner when active
+        if s.overlay != .None || (s.pending_approval_tool is .Some(_)) {
+            draw_overlay(s, mut v)
+        }
+
+        // Scrollable transcript area backed by `tui.VList` (works in BOTH inline and fullscreen!)
+        let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            if s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_)) {
+                let tail_hist = if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
+                let vr = s.vlist.visible_range(tail_hist, 0u64)
+                let end = std.num.min<u64>(vr.end, s.display_lines.len())
+                for i in vr.first..end {
+                    v.text_untrusted(s.display_lines[i])
+                }
+                if s.live_thinking.len() > 0 {
+                    v.text("... thinking ...")
+                }
+                if s.active_tool is .Some(tname) {
+                    if s.last_tool_args.is_empty() {
+                        v.text_untrusted("[running tool: ${tname}]")
+                    } else {
+                        v.text_untrusted("[running tool: ${tname} ${s.last_tool_args}]")
+                    }
+                }
+                if s.live_text.len() > 0 {
+                    let live = s.live_text.to_str() ?? ""
+                    let lines = render_markdown_lines(live, 96)
+                    let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+                    for i in start..lines.len() {
+                        v.text_untrusted(lines[i])
+                    }
+                }
+            } else {
+                let vr = s.vlist.visible_range(vis_h, 0u64)
+                let end = std.num.min<u64>(vr.end, s.display_lines.len())
+                for i in vr.first..end {
+                    v.text_untrusted(s.display_lines[i])
+                }
+            }
+        }
+
+        // Queued steer / follow-up badges & status notices
+        if !s.queued_steers.is_empty() || !s.queued_followups.is_empty() {
+            v.text("queued: ${s.queued_steers.len()} steer, ${s.queued_followups.len()} follow-up")
+        }
+        if !s.status_notice.is_empty() {
+            v.text_untrusted(s.status_notice)
+        }
+
+        // Prompt input box
+        let placeholder = if s.busy {
+            "Type to steer (Enter) or follow-up (Alt+Enter), Esc to cancel..."
+        } else {
+            "Ask Sanguine... (/context /tree /model /mode PgUp/PgDn=scroll Ctrl+F=fullscreen)"
+        }
+        tui.text_input(mut v, "prompt_input", mut s.input, placeholder)
+    }
+}
+
+pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
+    match move msg {
+        .AgentEv { ev } => {
+            s.apply_agent_event(move ev)
+            .Redraw
+        }
+        .RequestApproval { tool_name, args_preview } => {
+            s.pending_approval_tool = .Some(sanitize_display_text(tool_name))
+            let clean_args = sanitize_display_text(args_preview)
+            let cut = utf8_floor_boundary(clean_args, 160)
+            s.pending_approval_args = clean_args[0..cut].clone()
+            .Redraw
+        }
+        .ToggleFullscreen => {
+            s.fullscreen = !s.fullscreen
+            .Redraw
+        }
+        .CloseOverlay => {
+            s.overlay = .None
+            .Redraw
+        }
+        .SelectTreeNode { id } => {
+            s.pending_branch_switch = .Some(id)
+            s.overlay = .None
+            .Redraw
+        }
+        .SelectModel { selector } => {
+            s.pending_model_switch = .Some(selector)
+            s.overlay = .None
+            .Redraw
+        }
+        .ApproveToolOnce => {
+            s.pending_approval_tool = .None
+            s.pending_approval_args = ""
+            .Redraw
+        }
+        .ApproveToolSession => {
+            s.pending_approval_tool = .None
+            s.pending_approval_args = ""
+            .Redraw
+        }
+        .DenyTool => {
+            s.pending_approval_tool = .None
+            s.pending_approval_args = ""
+            .Redraw
+        }
+        .Quit => .Quit
+    }
+}
+
+/// Pure, unit-testable terminal event router: filters Kitty KEY_RELEASE, handles bracketed paste,
+/// manual approval `[y]/[a]/[n]/Esc`, `/tree` & `/model` keyboard navigation, `VList` scrolling,
+/// `Ctrl+F` screen toggle, `Esc` cancel, and prompt submission.
+pub fn handle_terminal_event(
+    mut st: AppState,
+    ev: terminal.Event,
+    raw_rx: [u8],
+) -> EventOutcome {
+    match ev {
+        .Resize { rows, .. } => {
+            let r = rows.to_i64()
+            st.viewport_rows = if r > 5i64 { r - 4i64 } else { 4i64 }
+            .Redraw
+        }
+        .Paste { span } => {
+            let off = span.off.to_u64()
+            let end = off + span.len.to_u64()
+            if end <= raw_rx.len {
+                let raw_txt = std.text.from_utf8_lossy(raw_rx[off..end])
+                let clean = sanitize_display_text(raw_txt)
+                let _ = st.input.paste(clean)
+            }
+            .Redraw
+        }
+        .Key { code, mods, kind, .. } => {
+            // Filter Kitty keyboard protocol key-release events so letters/shortcuts never fire twice.
+            if kind == terminal.KEY_RELEASE {
+                return .None
+            }
+            if code == 'c' && (mods & 4u8) != 0 {
+                return .Quit
+            }
+            // Manual Mode interactive approval takes priority over normal editing.
+            if st.pending_approval_tool is .Some(_) {
+                if code == 'y' || code == 'Y' {
+                    st.pending_approval_tool = .None
+                    st.pending_approval_args = ""
+                    st.status_notice = "approved once"
+                    return .Approval { decision: .AllowOnce }
+                }
+                if code == 'a' || code == 'A' {
+                    st.pending_approval_tool = .None
+                    st.pending_approval_args = ""
+                    st.status_notice = "approved for session"
+                    return .Approval { decision: .AllowSession }
+                }
+                if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
+                    st.pending_approval_tool = .None
+                    st.pending_approval_args = ""
+                    st.status_notice = "tool denied by user"
+                    return .Approval { decision: .Deny { reason: "denied by user in manual mode" } }
+                }
+                return .None
+            }
+            // Interactive overlay navigation (/tree, /model, /context)
+            match st.overlay {
+                .Tree => {
+                    if code == terminal.KEY_ESCAPE {
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_UP {
+                        if st.tree_picker_idx > 0 { st.tree_picker_idx -= 1 }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_DOWN {
+                        if st.tree_picker_idx + 1 < st.tree_rows.len() { st.tree_picker_idx += 1 }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_ENTER {
+                        if st.tree_picker_idx < st.tree_rows.len() {
+                            let id = st.tree_rows[st.tree_picker_idx].id.clone()
+                            st.overlay = .None
+                            return .SwitchBranch { leaf_id: id }
+                        }
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    return .None
+                }
+                .ModelPicker => {
+                    if code == terminal.KEY_ESCAPE {
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_UP {
+                        if st.model_picker_idx > 0 { st.model_picker_idx -= 1 }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_DOWN {
+                        if st.model_picker_idx + 1 < st.filtered_models.len() { st.model_picker_idx += 1 }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_ENTER {
+                        if st.model_picker_idx < st.filtered_models.len() {
+                            let sel = st.filtered_models[st.model_picker_idx].clone()
+                            st.overlay = .None
+                            return .SwitchModel { selector: sel }
+                        }
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    return .None
+                }
+                .ContextHud => {
+                    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    return .None
+                }
+                .None => {}
+            }
+
+            if code == 'f' && (mods & 4u8) != 0 {
+                st.fullscreen = !st.fullscreen
+                return .ToggleFullscreen
+            }
+            if code == terminal.KEY_PAGE_UP {
+                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
+                st.vlist.scroll_by(0i64 - step, st.viewport_rows)
+                return .Redraw
+            }
+            if code == terminal.KEY_PAGE_DOWN {
+                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
+                st.vlist.scroll_by(step, st.viewport_rows)
+                return .Redraw
+            }
+            if code == terminal.KEY_ESCAPE {
+                let act = handle_escape(mut st)
+                if act is .CancelTurn {
+                    return .CancelTurn
+                }
+                return .Redraw
+            }
+            if code == terminal.KEY_ENTER {
+                let txt = st.input.text()
+                st.input.clear()
+                let was_fs = st.fullscreen
+                let as_followup = (mods & 2u8) != 0
+                let act = submit_input(mut st, txt, as_followup)
+                if st.fullscreen != was_fs {
+                    return .ToggleFullscreen
+                }
+                if st.pending_mode_switch is .Some(nm) {
+                    st.pending_mode_switch = .None
+                    return .SwitchMode { mode: nm }
+                }
+                return match move act {
+                    .StartTurn { text } => .StartTurn { text }
+                    .QueueSteer { text } => .QueueSteer { text }
+                    .QueueFollowUp { text } => .QueueFollowUp { text }
+                    _ => .Redraw
+                }
+            }
+            let _ = st.input.handle_key(tui.KeyEvent { code, mods })
+            .Redraw
+        }
+        _ => .None
+    }
+}
+
+/// Interactive `ApprovalGate` layer bridging the background agent worker to the TUI prompt.
+pub layer InteractiveApproval(
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    resp_ch: std.sync.Channel<sanguine.core.ApprovalDecision>,
+    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
+): sanguine.core.ApprovalGate needs { terminal.TermWakeSys, std.tasks.Tasks } {
+    fn check(
+        mode: sanguine.core.ExecutionMode,
+        tool_name: str,
+        args_json: str,
+        mutating: bool,
+    ) -> sanguine.core.ApprovalDecision {
+        if mode != .Manual || !mutating {
+            return .AllowOnce
+        }
+        // Drain any stale responses before sending a new prompt
+        while resp_ch.try_recv() is .Ok(_) {}
+        if rx_sink.send(.RequestApproval {
+            tool_name: tool_name.clone(),
+            args_preview: args_json.clone(),
+        }) is .Err(_) {
+            return .Deny { reason: "UI closed before manual approval" }
+        }
+        let _ = waker.wake()
+        loop {
+            if resp_ch.try_recv() is .Ok(dec) {
+                return dec
+            }
+            let cancelled = std.sync.Shared.with(cancel_req) { a =>
+                std.sync.Atomic.load(a, .SeqCst)
+            }
+            if cancelled {
+                return .Deny { reason: "cancelled by user" }
+            }
+            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) {
+                return .Deny { reason: "approval interrupted" }
+            }
+        }
+    }
+}
+
+priv enum WorkerCmd {
+    RunTurn { text: str }
+    SwitchMode { mode: sanguine.core.ExecutionMode }
+    SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel, api_key: str }
+    SwitchBranch { leaf_id: str }
+    Shutdown
+}
+
+priv fn resolve_provider_key(
+    spec: sanguine.llm.ModelSpec,
+    cfg: sanguine.llm.SanguineConfig,
+) -> str needs { sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
+    for p in cfg.providers {
+        if p.name == spec.provider {
+            if !p.api_key_cmd.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })?
+                return sec.expose().to_owned()
+            }
+            if !p.api_key_env.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })?
+                return sec.expose().to_owned()
+            }
+            if spec.kind == .LocalOpenAi {
+                return ""
+            }
+        }
+    }
+    if spec.kind == .LocalOpenAi {
+        return ""
+    }
+    if !spec.api_key_env.is_empty() {
+        let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: spec.api_key_env.clone() })?
+        return sec.expose().to_owned()
+    }
+    ""
+}
+
+priv fn run_turn_locked(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    text: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        let _ = sanguine.agent.run_turn_live(mut s, text, inbox, ev_sink, tok, live_mode)
+    }
+}
+
+priv fn worker_switch_mode(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    mode: sanguine.core.ExecutionMode,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now() / 1_000_000
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        s.set_mode(mode, ts)
+        let _ = s.persist()
+    }
+}
+
+priv fn worker_switch_model(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    move spec: sanguine.llm.ModelSpec,
+    thinking: sanguine.llm.ThinkingLevel,
+    api_key: str,
+) -> (str, Vec<sanguine.core.TreeRowSnapshot>) needs { std.sys.Fs, std.sys.Clock } {
+    let ts = std.sys.Clock.now() / 1_000_000
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        s.set_model(move spec, thinking, api_key, ts)
+        let _ = s.persist()
+        (s.pinned_selector(), sanguine.agent.build_tree_rows(s))
+    }
+}
+
+priv fn worker_switch_branch(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    leaf_id: str,
+) -> Vec<sanguine.core.TreeRowSnapshot> {
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        let _ = s.switch_branch(leaf_id)
+        sanguine.agent.build_tree_rows(s)
+    }
+}
+
+priv fn worker_loop(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    while (try cmd_ch.recv()) is .Ok(cmd) {
+        match move cmd {
+            .Shutdown => break
+            .SwitchMode { mode } => worker_switch_mode(shared_sess, mode)
+            .SwitchModel { spec, thinking, api_key } => {
+                let (sel, rows) = worker_switch_model(shared_sess, move spec, thinking, api_key)
+                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
+                let _ = rx_sink.send(.AgentEv { ev: .StatusNotice { text: "switched model to $sel" } })
+                let _ = waker.wake()
+            }
+            .SwitchBranch { leaf_id } => {
+                let rows = worker_switch_branch(shared_sess, leaf_id)
+                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
+                let _ = rx_sink.send(.AgentEv { ev: .StatusNotice { text: "switched branch to $leaf_id" } })
+                let _ = waker.wake()
+            }
+            .RunTurn { text } => {
+                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, false, .SeqCst) }
+                let cs = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move cs)
+                let tok = cs.token()
+                let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+                defer std.sync.Channel.release(move ev_ch)
+                let ev_sink = ev_ch.sink()
+                defer std.sync.Sink.release(move ev_sink)
+                let done_flag = std.sync.Atomic.new<bool>(false)
+                scope {
+                    let runner = fork {
+                        defer done_flag.store(true, .SeqCst)
+                        defer std.sync.Sink.close(ev_sink)
+                        run_turn_locked(shared_sess, text, inbox, ev_sink, tok, live_mode)
+                    }
+                    let cancel_watch = fork {
+                        while !done_flag.load(.SeqCst) {
+                            let req_cancel = std.sync.Shared.with(cancel_req) { a =>
+                                std.sync.Atomic.load(a, .SeqCst)
+                            }
+                            if req_cancel {
+                                cs.cancel()
+                                break
+                            }
+                            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) {
+                                break
+                            }
+                        }
+                    }
+                    while (try ev_ch.recv()) is .Ok(aev) {
+                        let _ = rx_sink.send(.AgentEv { ev: move aev })
+                        let _ = waker.wake()
+                    }
+                    let _ = std.tasks.Task.join(move runner)
+                    let _ = std.tasks.Task.join(move cancel_watch)
+                }
+            }
+        }
+    }
+}
+
+/// Runs the interactive terminal UI (inline-first by default, real `alt_screen` toggle on Ctrl+F).
+/// Runs agent turns on a background worker task, re-resolves credentials on the main thread when
+/// switching models, wires interactive Manual Mode approvals, and keeps `Esc` cancel & steering live.
+pub fn run_interactive(
+    move sess: sanguine.agent.AgentSession,
+    reg: sanguine.llm.ModelRegistry,
+    s_cfg: sanguine.llm.SanguineConfig,
+    cfg: TuiConfig,
+) -> u8 needs {
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+    std.os.Libc,
+    std.os.ExitCleanup,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Env,
+    std.tasks.Tasks,
+    sanguine.auth.AuthResolver,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+} {
+    let caps = terminal.caps_from_env()
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+
+    let rx_ch = std.sync.Channel.new<UiMsg>(0)
+    defer std.sync.Channel.release(move rx_ch)
+    let rx_sink = rx_ch.sink()
+    defer std.sync.Sink.release(move rx_sink)
+
+    let cmd_ch = std.sync.Channel.new<WorkerCmd>(0)
+    defer std.sync.Channel.release(move cmd_ch)
+    let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(0)
+    defer std.sync.Channel.release(move inbox)
+    let approval_resp = std.sync.Channel.new<sanguine.core.ApprovalDecision>(8)
+    defer std.sync.Channel.release(move approval_resp)
+
+    let cancel_req = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move cancel_req)
+    let live_mode = std.sync.Shared.new_atomic<u8>(sess.mode.to_u8())
+    defer std.sync.Shared.release_atomic(move live_mode)
+
+    let state = AppState.new(
+        sess.pinned_selector(),
+        sess.mode,
+        sess.last_budget,
+        reg.list_keys(),
+        cfg.fullscreen,
+    )
+    state.sync_tree_from_session(sess.tree, sess.active_leaf)
+    // Pre-populate transcript when resuming an existing session
+    if sess.active_leaf is .Some(lid) {
+        if (try sess.tree.branch_path(lid)) is .Ok(branch) {
+            for e in branch {
+                if e.kind is .Message { msg } {
+                    let role_s = match msg.role {
+                        .User => "user"
+                        .Assistant => "assistant"
+                        .Tool => "tool"
+                        .System => "system"
+                    }
+                    let txt = msg.first_text()
+                    if !txt.is_empty() {
+                        state.push_transcript_line(role_s, txt)
+                    }
+                }
+            }
+        }
+    }
+
+    let shared_sess = std.sync.Shared.new_mutex(move sess)
+    defer std.sync.Shared.release_mutex(move shared_sess)
+
+    let rc: i32 = 0
+    provide { InteractiveApproval(rx_sink, waker, approval_resp, cancel_req) } {
+        scope {
+            let worker = fork {
+                worker_loop(shared_sess, cmd_ch, inbox, rx_sink, waker, cancel_req, live_mode)
+            }
+
+            loop {
+                let reenter_screen = false
+                let run_cfg = tui.RunConfig {
+                    alt_screen: state.fullscreen,
+                    inline_rows: cfg.inline_rows,
+                    title: "Sanguine",
+                }
+                let rt = tui.Runtime.new<UiMsg>(100u16, 24u16, .Dark, caps, run_cfg)
+                rc = tui.run(
+                    mut rt,
+                    mut state,
+                    run_cfg,
+                    wch,
+                    rx_ch,
+                    { mut st, mut v => draw_frame(mut st, mut v) },
+                    { mut st, move m => handle_msg(mut st, move m) },
+                    { mut st, ev, raw_rx =>
+                        let outcome = handle_terminal_event(mut st, ev, raw_rx)
+                        match move outcome {
+                            .None => .None
+                            .Redraw => .Redraw
+                            .Quit => .Quit
+                            .ToggleFullscreen => {
+                                reenter_screen = true
+                                .Quit
+                            }
+                            .CancelTurn => {
+                                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, true, .SeqCst) }
+                                // Drain any stale queued steers/follow-ups on cancel so they don't fire on next turn
+                                while inbox.try_recv() is .Ok(_) {}
+                                st.queued_steers.clear()
+                                st.queued_followups.clear()
+                                .Redraw
+                            }
+                            .Approval { decision } => {
+                                let _ = approval_resp.send(move decision)
+                                .Redraw
+                            }
+                            .SwitchMode { mode } => {
+                                std.sync.Shared.with(live_mode) { a =>
+                                    std.sync.Atomic.store(a, mode.to_u8(), .SeqCst)
+                                }
+                                let _ = cmd_ch.send(.SwitchMode { mode })
+                                .Redraw
+                            }
+                            .SwitchModel { selector } => {
+                                // Re-resolve credentials on the UI main thread (never reuse old provider's key!)
+                                let res_model = try reg.resolve(selector)
+                                match move res_model {
+                                    .Ok((spec, lvl)) => {
+                                        let key_res = try resolve_provider_key(spec, s_cfg)
+                                        match move key_res {
+                                            .Ok(new_key) => {
+                                                st.pinned_model = "${spec.qualified()}:${lvl.label()}"
+                                                st.budget.n_ctx = spec.n_ctx
+                                                let _ = cmd_ch.send(.SwitchModel { spec: move spec, thinking: lvl, api_key: new_key })
+                                            }
+                                            .Err(_) => {
+                                                st.status_notice = "missing credentials for `${spec.provider}` (kept ${st.pinned_model})"
+                                            }
+                                        }
+                                    }
+                                    .Err(_) => {
+                                        st.status_notice = "unknown model: $selector"
+                                    }
+                                }
+                                .Redraw
+                            }
+                            .SwitchBranch { leaf_id } => {
+                                let _ = cmd_ch.send(.SwitchBranch { leaf_id })
+                                .Redraw
+                            }
+                            .StartTurn { text } => {
+                                st.busy = true
+                                let _ = cmd_ch.send(.RunTurn { text })
+                                .Redraw
+                            }
+                            .QueueSteer { text } => {
+                                let _ = inbox.send(.UserSteer { text })
+                                .Redraw
+                            }
+                            .QueueFollowUp { text } => {
+                                let _ = inbox.send(.UserFollowUp { text })
+                                .Redraw
+                            }
+                        }
+                    },
+                )
+                if !reenter_screen {
+                    break
+                }
+            }
+
+            std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, true, .SeqCst) }
+            let _ = cmd_ch.send(.Shutdown)
+            std.sync.Channel.close(cmd_ch)
+            let _ = std.tasks.Task.join(move worker)
+        }
+    }
+    if rc == 0 { 0u8 } else { 1u8 }
+}

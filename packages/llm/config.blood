@@ -1,0 +1,124 @@
+namespace sanguine.llm
+
+@derive(Eq, Show)
+pub struct ProviderConfig {
+    pub name: str
+    pub kind: Option<ProviderKind> = .None
+    pub base_url: str = ""
+    pub api_key_env: str = ""
+    pub api_key_cmd: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct ModelOverride {
+    pub selector: str
+    pub n_ctx: u64 = 0
+    pub max_output_tokens: u64 = 0
+    pub supports_images: Option<bool> = .None
+    pub extra_body_json: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub struct CompactionConfig {
+    pub tier0_pct: u64 = 55
+    pub tier1_pct: u64 = 75
+}
+
+@derive(Eq, Show)
+pub struct SanguineConfig {
+    pub default_model: str = "anthropic/claude-opus-5-6:high"
+    pub decision_model: str = "anthropic/claude-haiku-5-5:off"
+    pub mode: sanguine.core.ExecutionMode = .Auto
+    pub providers: Vec<ProviderConfig> = []
+    pub models: Vec<ModelOverride> = []
+    pub compaction: CompactionConfig = CompactionConfig {}
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub message: str
+}
+
+pub fn SanguineConfig.default() -> SanguineConfig {
+    SanguineConfig {}
+}
+
+pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError } {
+    let doc_res = try toml.parse(src)
+    let .Ok(doc) = move doc_res else {
+        fail ConfigError { message: "invalid TOML config" }
+    }
+    let cfg = SanguineConfig.default()
+    if doc.get_str("default_model") is .Some(m) {
+        cfg.default_model = m
+    }
+    if doc.get_str("decision_model") is .Some(dm) {
+        cfg.decision_model = dm
+    }
+    if doc.get_str("mode") is .Some(mode_str) {
+        let parsed_mode = try sanguine.core.ExecutionMode.parse(mode_str)
+        match parsed_mode {
+            .Ok(em) => cfg.mode = em
+            .Err(_) => fail ConfigError { message: "unknown execution mode: $mode_str" }
+        }
+    }
+    if doc.get_table("compaction") is .Some(ct) {
+        if ct.get_int("tier0_pct") is .Some(v) && v > 0 {
+            cfg.compaction.tier0_pct = v.to_u64()
+        }
+        if ct.get_int("tier1_pct") is .Some(v) && v > 0 {
+            cfg.compaction.tier1_pct = v.to_u64()
+        }
+    }
+    if doc.get("providers") is .Some(pval) {
+        if pval is .Table(entries) {
+            for e in entries {
+                let pcfg = ProviderConfig { name: e.key.clone() }
+                if e.value.get_str("kind") is .Some(ks) {
+                    if ProviderKind.parse(ks) is .Some(k) {
+                        pcfg.kind = .Some(k)
+                    } else {
+                        fail ConfigError { message: "unknown provider kind: $ks" }
+                    }
+                }
+                if e.value.get_str("base_url") is .Some(bu) {
+                    pcfg.base_url = bu
+                }
+                if e.value.get_str("api_key_env") is .Some(ake) {
+                    pcfg.api_key_env = ake
+                }
+                if e.value.get("api_key_cmd") is .Some(cmd_val) {
+                    if cmd_val is .Array(items) {
+                        for it in items {
+                            if it is .Str(sv) {
+                                pcfg.api_key_cmd.push(sv.clone())
+                            }
+                        }
+                    }
+                }
+                cfg.providers.push(move pcfg)
+            }
+        }
+    }
+    if doc.get("models") is .Some(mval) {
+        if mval is .Table(entries) {
+            for e in entries {
+                let mo = ModelOverride { selector: e.key.clone() }
+                if e.value.get_int("n_ctx") is .Some(v) && v > 0 {
+                    mo.n_ctx = v.to_u64()
+                }
+                if e.value.get_int("max_output_tokens") is .Some(v) && v > 0 {
+                    mo.max_output_tokens = v.to_u64()
+                }
+                if e.value.get_bool("supports_images") is .Some(b) {
+                    mo.supports_images = .Some(b)
+                }
+                if e.value.get_str("extra_body_json") is .Some(eb) {
+                    mo.extra_body_json = eb
+                }
+                cfg.models.push(move mo)
+            }
+        }
+    }
+    cfg
+}

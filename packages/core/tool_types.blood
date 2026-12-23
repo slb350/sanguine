@@ -1,0 +1,58 @@
+namespace sanguine.core
+
+@derive(Eq, Show, std.Json)
+pub struct ToolSpec {
+    pub name: str
+    pub description: str
+    pub schema_json: str
+    pub mutating: bool = false
+}
+
+@derive(Eq, Show)
+pub struct ToolOutput {
+    pub blocks: Vec<ContentBlock>
+    pub is_error: bool = false
+    pub diff_preview: Option<str> = .None
+}
+
+pub fn ToolOutput.text(text: str) -> ToolOutput {
+    ToolOutput {
+        blocks: [.Text { text: text.clone() }],
+        is_error: false,
+        diff_preview: .None,
+    }
+}
+
+pub fn ToolOutput.error(message: str) -> ToolOutput {
+    ToolOutput {
+        blocks: [.Text { text: message.clone() }],
+        is_error: true,
+        diff_preview: .None,
+    }
+}
+
+pub fn ToolOutput.first_text(o: ToolOutput) -> str {
+    for b in o.blocks {
+        if b is .Text { text } {
+            return text.clone()
+        }
+    }
+    ""
+}
+
+@derive(Eq, Show)
+pub struct ToolError {
+    pub message: str
+}
+
+pub service ToolRunner {
+    fn specs() -> Vec<ToolSpec>;
+    fn is_mutating(name: str) -> bool;
+    fn execute(
+        name: str,
+        args_json: str,
+        cwd: str,
+        session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> ToolOutput fails { ToolError };
+}

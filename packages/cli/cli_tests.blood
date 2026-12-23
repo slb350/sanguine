@@ -1,0 +1,228 @@
+namespace sanguine.cli.tests
+
+test "cli parser routes interactive, print, mode, fullscreen, model selector, models refresh, and doctor" {
+    let p1 = sanguine.cli.parse_args(["--model", "anthropic/claude-opus-5-6:xhigh", "--mode", "sdd", "--fullscreen"])?
+    assert p1 is .Interactive { fullscreen: true, mode: .Some(.Sdd), .. }
+    let p2 = sanguine.cli.parse_args(["-p", "summarize README.md", "--mode", "manual"])?
+    assert p2 is .Print { prompt: "summarize README.md", mode: .Some(.Manual), .. }
+    let p3 = sanguine.cli.parse_args(["models", "refresh"])?
+    assert p3 is .ModelsRefresh
+    let p4 = sanguine.cli.parse_args(["models", "list"])?
+    assert p4 is .ModelsList
+    let p5 = sanguine.cli.parse_args(["doctor"])?
+    assert p5 is .Doctor
+    assert (try sanguine.cli.parse_args(["--mode", "invalid_mode"])) is .Err
+}
+
+test "doctor redacts API keys and checks readiness cleanly" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("ANTHROPIC_API_KEY", "sk-ant-do-not-print-secret")
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        let report = sanguine.cli.build_doctor_report()
+        assert !report.contains("sk-ant-do-not-print-secret")
+        assert report.contains("ANTHROPIC_API_KEY") && report.contains("configured")
+    }
+}
+
+priv fn loopback_addr() -> std.sys.SocketAddr {
+    .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+}
+
+priv fn close_fd_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    let _ = try std.sys.Net.close(move fd)
+}
+
+priv fn drain_req(conn: std.os.Fd) needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    for _ in 0..32u64 {
+        let n = (try std.sys.Net.recv_upto(conn, mut buf, 4096)).ok() ?? 0
+        if n == 0 { break }
+        let s = std.text.from_utf8_slice(buf.view_of()) ?? ""
+        if s.contains("\r\n\r\n") { break }
+    }
+}
+
+test "end-to-end loopback smoke test edits temp file via real libcurl and persists valid jsonl" {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        pty.PtySys,
+        std.tasks.PoolTasks,
+        sanguine.curl.CurlSys,
+        sanguine.curl.Live,
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-e2e-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let target_file = tmp.join("hello.txt")?
+        std.sys.write_text(target_file, "hello world\n")?
+        let sess_path = tmp.join("session.jsonl")?
+        let art_root = tmp.join("artifacts")?
+
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+
+        let sse1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"old_text\\\":\\\"world\\\",\\\"new_text\\\":\\\"sanguine\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let sse2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Edited hello.txt.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+        let clean_env = sanguine.tools.capture_sanitized_env()
+        provide { sanguine.core.ArtifactStore.Fs(art_root), sanguine.tools.LiveTools(clean_env) } {
+            scope {
+                let srv = fork {
+                    // Request 1: emit edit tool call
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer close_fd_quiet(move c1)
+                    drain_req(c1)
+                    let r1 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse1.len()}\r\nConnection: close\r\n\r\n${sse1}"
+                    std.sys.Net.send(c1, r1)?
+                    // Request 2: emit final assistant answer
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer close_fd_quiet(move c2)
+                    drain_req(c2)
+                    let r2 = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse2.len()}\r\nConnection: close\r\n\r\n${sse2}"
+                    std.sys.Net.send(c2, r2)?
+                }
+                let spec = sanguine.llm.ModelSpec {
+                    provider: "local",
+                    id: "mock-1",
+                    kind: .LocalOpenAi,
+                    base_url: "http://127.0.0.1:${port}/v1",
+                    n_ctx: 32768,
+                    max_output_tokens: 8192,
+                    supports_images: false,
+                    thinking_levels: [.Off],
+                }
+                let sess = sanguine.agent.AgentSession.new("print", tmp.path(), sess_path, move spec, .Off, .Auto, "")
+                let (code, output_text) = sanguine.cli.run_print_session_existing(
+                    move sess,
+                    "replace world with sanguine",
+                )
+                let _ = std.tasks.Task.join(move srv)
+                assert code == 0u8 && output_text.contains("Edited hello.txt.")
+            }
+        }
+        assert std.sys.Fs.read_text(target_file)? == "hello sanguine\n"
+        let raw_jsonl = std.sys.Fs.read_text(sess_path)?
+        let loaded = sanguine.core.SessionTree.from_jsonl(raw_jsonl)?
+        assert loaded.dropped_trailing_bytes == 0 && loaded.tree.len() >= 4
+    }
+}
+
+test "malformed config.toml fails closed and doctor reports invalid config" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        std.sys.write_text("/home/tester/.sanguine/config.toml", "mode = \"manual\"\nbroken = [unclosed\n")?
+        assert (try sanguine.cli.load_config_and_registry()) is .Err
+        let rep = sanguine.cli.build_doctor_report()
+        assert rep.contains("INVALID")
+    }
+}
+
+test "session resume preserves history and replays mode, --continue finds latest, and traversal session_id fails closed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/sessions/proj")?
+        let t = sanguine.core.SessionTree.new()
+        let n1 = t.append(.None, 100u64, .ModeSwitch { mode: .Manual })
+        let _ = t.append(.Some(n1), 200u64, .Message { msg: sanguine.core.Message.user_text("prior question") })
+        std.sys.write_text("/sessions/proj/s_old.jsonl", t.to_jsonl())?
+
+        let reg = sanguine.llm.ModelRegistry.with_builtins()
+        let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+        let (resumed, _) = sanguine.cli.open_or_resume_session(
+            "/sessions/proj",
+            "/w",
+            .Some("s_old"),
+            false,
+            move spec,
+            lvl,
+            .None,
+            .Auto,
+            "",
+        )?
+        assert resumed.tree.len() == 2 && resumed.mode == .Manual && resumed.active_leaf is .Some(_)
+
+        // --continue picks existing session in project directory
+        let (spec2, lvl2) = reg.resolve("openai/gpt-5.6-luna:high")?
+        let (cont, _) = sanguine.cli.open_or_resume_session(
+            "/sessions/proj",
+            "/w",
+            .None,
+            true,
+            move spec2,
+            lvl2,
+            .None,
+            .Auto,
+            "",
+        )?
+        assert cont.id == "s_old" && cont.tree.len() == 2
+
+        // Path traversal session_id fails closed
+        let (spec3, lvl3) = reg.resolve("openai/gpt-5.6-luna:high")?
+        assert (try sanguine.cli.open_or_resume_session(
+            "/sessions/proj",
+            "/w",
+            .Some("../../etc/evil"),
+            false,
+            move spec3,
+            lvl3,
+            .None,
+            .Auto,
+            "",
+        )) is .Err
+    }
+}
+
+priv layer EmptyTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(
+        _name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("")
+    }
+}
+
+test "run_print_session streams >300 SSE events without truncation and sanitizes ANSI escapes" {
+    let chunks_buf = std.bytes.Bytes.new()
+    // 280 thinking deltas + 50 text deltas (330 > old 256 cap!) including an OSC 52 attack
+    for _ in 0..280u64 {
+        chunks_buf.push_str("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"r\"}}]}\n\n")
+    }
+    chunks_buf.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"\\u001b]52;c;SGVsbG8=\\u0007START_\"}}]}\n\n")
+    for i in 0..50u64 {
+        chunks_buf.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"${i},\"}}]}\n\n")
+    }
+    chunks_buf.push_str("data: {\"choices\":[{\"delta\":{\"content\":\"END\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [chunks_buf.view_of().to_vec()] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        EmptyTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("p_big", "/w", "/sessions/p_big.jsonl", move spec, lvl, .Auto, "")
+        let (code, text) = sanguine.cli.run_print_session_existing(
+            move sess,
+            "stream lots",
+        )
+        assert code == 0u8
+        assert text.contains("START_") && text.contains("49,END")
+        assert !terminal.has_term_hazard(text)
+    }
+}

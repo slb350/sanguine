@@ -1,0 +1,108 @@
+namespace sanguine.auth
+
+@derive(Eq, Show)
+pub enum CredentialSource {
+    EnvVar { name: str }
+    Command { argv: Vec<str> }
+    None
+}
+
+@derive(Eq)
+pub struct ResolvedSecret {
+    priv raw: str
+}
+
+impl std.Show for ResolvedSecret {
+    fn show(_x: ResolvedSecret, mut s: str) {
+        s.push("<redacted>")
+    }
+}
+
+pub fn ResolvedSecret.from_raw(raw: str) -> ResolvedSecret {
+    ResolvedSecret { raw: raw.clone() }
+}
+
+pub fn ResolvedSecret.empty() -> ResolvedSecret {
+    ResolvedSecret { raw: "" }
+}
+
+pub fn ResolvedSecret.is_empty(s: ResolvedSecret) -> bool {
+    s.raw.is_empty()
+}
+
+pub fn ResolvedSecret.expose(s: ResolvedSecret) -> view str {
+    s.raw
+}
+
+@derive(Eq, Show)
+pub enum AuthError {
+    MissingEnv { name: str }
+    EmptySecret { source: str }
+    CommandFailed { program: str, code: i32 }
+    Io { message: str }
+}
+
+pub service AuthResolver {
+    fn resolve(src: CredentialSource) -> ResolvedSecret fails { AuthError };
+}
+
+pub layer AuthResolver.Live: AuthResolver needs { std.sys.Env, std.sys.Process } {
+    fn resolve(src: CredentialSource) -> ResolvedSecret fails { AuthError } {
+        match src {
+            .None => ResolvedSecret.empty()
+            .EnvVar { name } => {
+                let .Some(val) = std.sys.Env.var(name) else {
+                    fail AuthError.MissingEnv { name: name.clone() }
+                }
+                let trimmed = val.trim()
+                if trimmed.is_empty() {
+                    fail AuthError.EmptySecret { source: "env:$name" }
+                }
+                ResolvedSecret { raw: trimmed }
+            }
+            .Command { argv } => {
+                if argv.is_empty() {
+                    fail AuthError.EmptySecret { source: "command:<empty>" }
+                }
+                let prog = argv[0].clone()
+                let args: Vec<str> = []
+                for i in 1..argv.len() {
+                    args.push(argv[i].clone())
+                }
+                let cmd = std.sys.Command {
+                    program: prog.clone(),
+                    args: move args,
+                    cwd: "",
+                    stdout: .Capture,
+                    stderr: .Capture,
+                    timeout_ns: 10_000_000_000,
+                }
+                let out = try std.sys.Process.run_status(cmd)
+                match move out {
+                    .Err(e) => fail AuthError.Io { message: "credential command failed for ${e.path}" }
+                    .Ok(res) => {
+                        match res.status {
+                            .Code(code) => {
+                                if code != 0 {
+                                    fail AuthError.CommandFailed { program: prog, code: code.to_i32() }
+                                }
+                            }
+                            _ => fail AuthError.CommandFailed { program: prog, code: -1 }
+                        }
+                        let trimmed = res.stdout.trim()
+                        if trimmed.is_empty() {
+                            fail AuthError.EmptySecret { source: "command:$prog" }
+                        }
+                        ResolvedSecret { raw: trimmed }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub layer AuthResolver.Stub(token: str): AuthResolver {
+    fn resolve(_src: CredentialSource) -> ResolvedSecret fails { AuthError } {
+        ResolvedSecret { raw: token.clone() }
+    }
+}

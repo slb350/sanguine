@@ -1,0 +1,175 @@
+namespace sanguine.llm
+
+priv fn ascii_lower_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn is_sensitive_header(name: str) -> bool {
+    let low = ascii_lower_str(name.trim())
+    low == "authorization"
+        || low == "x-api-key"
+        || low == "api-key"
+        || low == "proxy-authorization"
+        || low == "cookie"
+        || low == "set-cookie"
+        || low == "x-auth-token"
+}
+
+@derive(Eq)
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+impl std.Show for HttpHeader {
+    fn show(h: HttpHeader, mut s: str) {
+        s.push("HttpHeader { name: ")
+        s.push(h.name)
+        s.push(", value: ")
+        if is_sensitive_header(h.name) {
+            s.push("[REDACTED]")
+        } else {
+            s.push(h.value)
+        }
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct ChatRequest {
+    pub system: str
+    pub messages: Vec<sanguine.core.Message>
+    pub tools: Vec<sanguine.core.ToolSpec>
+}
+
+@derive(Eq)
+pub struct StreamRequest {
+    pub url: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+    /// Total wall-clock timeout in milliseconds (0 = no total cap for active streams).
+    pub timeout_ms: u64 = 0
+    /// Idle stall timeout in milliseconds when zero bytes arrive.
+    pub idle_timeout_ms: u64 = 120_000
+}
+
+impl std.Show for StreamRequest {
+    fn show(r: StreamRequest, mut s: str) {
+        s.push("StreamRequest { url: ")
+        s.push(r.url)
+        s.push(", headers: [")
+        for i in 0..r.headers.len() {
+            if i > 0 { s.push(", ") }
+            std.Show.show(r.headers[i], mut s)
+        }
+        s.push("], body_len: ")
+        s.push_u64(r.body.len())
+        s.push(", timeout_ms: ")
+        s.push_u64(r.timeout_ms)
+        s.push(", idle_timeout_ms: ")
+        s.push_u64(r.idle_timeout_ms)
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub enum StreamEvent {
+    TextDelta { text: str }
+    ThinkingDelta { text: str }
+    ThinkingSignatureDelta { delta: str }
+    RedactedThinking { data: str }
+    ToolCallStart { id: str, name: str }
+    ToolCallArgsDelta { id: str, delta: str }
+    ToolCallEnd { id: str }
+    Usage { usage: sanguine.core.TokenUsage }
+    Done { reason: sanguine.core.StopReason }
+    Error { kind: str, message: str }
+}
+
+@derive(Eq, Show)
+pub enum TransportError {
+    Network { message: str }
+    HttpStatus { status: u16, body: str }
+    Cancelled
+    Timeout
+}
+
+pub shareable service LlmTransport {
+    fn stream_into(
+        req: StreamRequest,
+        cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { TransportError };
+}
+
+/// Deterministic offline replay layer for tests: replays preloaded chunks or errors in FIFO order.
+pub struct StubResponse {
+    pub chunks: Vec<Vec<u8>> = []
+    pub error: Option<TransportError> = .None
+    pub delay_ms: u64 = 0
+}
+
+pub struct StubState {
+    pub responses: Vec<StubResponse>
+    pub seen_requests: Vec<StreamRequest>
+    pub cursor: u64 = 0
+}
+
+pub fn StubState.new(move responses: Vec<StubResponse>) -> StubState {
+    StubState {
+        responses: move responses,
+        seen_requests: [],
+        cursor: 0,
+    }
+}
+
+pub layer LlmTransport.Stub(state: std.sync.Shared<std.sync.Mutex<StubState>>): LlmTransport needs { std.tasks.Tasks } {
+    fn stream_into(
+        req: StreamRequest,
+        cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { TransportError } {
+        if cancel.is_cancelled() {
+            fail TransportError.Cancelled {}
+        }
+        let resp_opt: Option<StubResponse> = std.sync.Shared.with_mutex(state) { mut s =>
+            s.seen_requests.push(req.clone())
+            if s.cursor < s.responses.len() {
+                let idx = s.cursor
+                s.cursor += 1
+                s.responses.get_cloned(idx)
+            } else {
+                .None
+            }
+        }
+        let .Some(resp) = move resp_opt else {
+            fail TransportError.Network { message: "stub queue exhausted" }
+        }
+        if resp.delay_ms > 0 {
+            if (try std.tasks.sleep(std.time.millis(resp.delay_ms.to_i64()))) is .Err(_) {}
+            if cancel.is_cancelled() {
+                fail TransportError.Cancelled {}
+            }
+        }
+        if resp.error is .Some(err) {
+            fail err
+        }
+        for chunk in move resp.chunks {
+            if cancel.is_cancelled() {
+                fail TransportError.Cancelled {}
+            }
+            if sink.send(move chunk) is .Err(_) {
+                return
+            }
+        }
+    }
+}
