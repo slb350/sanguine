@@ -17,3 +17,116 @@ test "missing env var fails cleanly without leaking key value" {
         assert res is .Err
     }
 }
+
+test "generate_pkce computes RFC 7636 S256 challenge and redacts verifier in Show" {
+    provide { std.sys.Random.Fixed } {
+        let pair = sanguine.auth.generate_pkce()?
+        assert pair.verifier.len() == 43
+        assert pair.challenge.len() == 43
+        assert pair.verifier != pair.challenge
+        // Verify challenge == BASE64URL_NOPAD(SHA256(verifier))
+        let digest = std.crypto.sha256(pair.verifier)
+        let expected = std.enc.base64_str(digest, .UrlNoPad)
+        assert pair.challenge == expected
+        // Show must redact verifier so secrets never leak into logs
+        let shown = std.text.show(pair)
+        assert !shown.contains(pair.verifier) && shown.contains("<redacted>")
+    }
+    let tok = sanguine.auth.OAuthToken {
+        access_token: "eyJ-super-secret-access",
+        refresh_token: .Some("rt-super-secret-refresh"),
+        expires_at_ms: 9_999_999u64,
+        token_type: "Bearer",
+    }
+    let tok_shown = std.text.show(tok)
+    assert !tok_shown.contains("eyJ-super-secret-access") && !tok_shown.contains("rt-super-secret-refresh")
+    assert tok_shown.contains("<redacted>")
+}
+
+test "AuthStore persists 0600 auth.json under advisory lock and serializes refresh without clobbering" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-auth-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+
+        let t1 = sanguine.auth.OAuthToken {
+            access_token: "tok-expired",
+            refresh_token: .Some("rt-1"),
+            expires_at_ms: 1_000u64,
+            token_type: "Bearer",
+        }
+        sanguine.auth.AuthStore.save_token_locked(store_path, "openai-codex", move t1)?
+        let st = std.sys.Fs.stat(store_path)?
+        assert (st.mode & 0o777u16) == 0o600u16
+
+        let loaded = sanguine.auth.AuthStore.load_token(store_path, "openai-codex")?
+        assert loaded is .Some(t) && t.access_token == "tok-expired"
+
+        // First refresh_if_expired sees expired token -> invokes refresh callback once and saves new token
+        let calls: u64 = 0
+        let refreshed = sanguine.auth.AuthStore.refresh_if_expired(store_path, "openai-codex", 5_000u64, { rt =>
+            calls += 1
+            assert rt == "rt-1"
+            sanguine.auth.OAuthToken {
+                access_token: "tok-fresh-2",
+                refresh_token: .Some("rt-2"),
+                expires_at_ms: 500_000u64,
+                token_type: "Bearer",
+            }
+        })?
+        assert calls == 1 && refreshed.access_token == "tok-fresh-2"
+
+        // Second caller checking at the same timestamp inside lock sees fresh token and does NOT re-refresh
+        let again = sanguine.auth.AuthStore.refresh_if_expired(store_path, "openai-codex", 5_000u64, { _rt =>
+            calls += 1
+            sanguine.auth.OAuthToken {
+                access_token: "tok-should-not-happen",
+                refresh_token: .None,
+                expires_at_ms: 999_999u64,
+                token_type: "Bearer",
+            }
+        })?
+        assert calls == 1 && again.access_token == "tok-fresh-2"
+
+        // Remove token cleanly
+        assert sanguine.auth.AuthStore.remove_token_locked(store_path, "openai-codex")?
+        let after_rm = sanguine.auth.AuthStore.load_token(store_path, "openai-codex")?
+        assert after_rm is .None
+    }
+}
+
+test "loopback oauth callback validates state and rejects mismatched state" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        // 1. Valid state returns auth code
+        let (listener, port) = sanguine.auth.bind_callback_listener()?
+        scope {
+            let client = fork {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+                let fd = std.sys.Net.connect(addr, .None)?
+                defer { let _ = try std.sys.Net.close(move fd) }
+                std.sys.Net.send(fd, "GET /callback?code=auth_code_42&state=st_good HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+                let resp = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(fd, mut resp, 4096)
+            }
+            let code_res = try sanguine.auth.await_callback(move listener, "st_good", 5_000u64)
+            let _ = std.tasks.Task.join(move client)
+            assert code_res is .Ok("auth_code_42")
+        }
+
+        // 2. Mismatched state fails closed
+        let (listener2, port2) = sanguine.auth.bind_callback_listener()?
+        scope {
+            let client2 = fork {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: port2 }
+                let fd = std.sys.Net.connect(addr, .None)?
+                defer { let _ = try std.sys.Net.close(move fd) }
+                std.sys.Net.send(fd, "GET /callback?code=evil_code&state=st_wrong HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")?
+                let resp = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(fd, mut resp, 4096)
+            }
+            let bad = try sanguine.auth.await_callback(move listener2, "st_expected", 5_000u64)
+            let _ = std.tasks.Task.join(move client2)
+            assert bad is .Err
+        }
+    }
+}

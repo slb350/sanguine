@@ -1,0 +1,272 @@
+namespace sanguine.auth
+
+/// Persisted OAuth 2.0/2.1 token bundle stored inside `~/.sanguine/auth.json` (`0600`).
+/// Custom `Show` implementation redacts both access and refresh tokens unconditionally.
+@derive(Eq)
+pub struct OAuthToken {
+    pub access_token: str
+    pub refresh_token: Option<str> = .None
+    pub expires_at_ms: u64 = 0u64
+    pub token_type: str = "Bearer"
+}
+
+impl std.Show for OAuthToken {
+    fn show(t: OAuthToken, mut s: str) {
+        s.push("OAuthToken { access_token: <redacted>, refresh_token: ")
+        if t.refresh_token is .Some(_) {
+            s.push("Some(<redacted>)")
+        } else {
+            s.push("None")
+        }
+        s.push(", expires_at_ms: ")
+        s.push(std.text.show(t.expires_at_ms))
+        s.push(", token_type: ")
+        s.push(t.token_type)
+        s.push(" }")
+    }
+}
+
+@derive(Copy)
+pub struct AuthStore {}
+
+priv const REFRESH_LEEWAY_MS: u64 = 60_000u64
+
+priv fn ensure_parent_dir(store_path: str) needs { std.sys.Fs } fails { AuthError } {
+    let dir = (try std.path.parent(store_path)).ok() ?? ""
+    if !dir.is_empty() {
+        if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+            fail AuthError.Io { message: "failed to create auth dir ${e.path}" }
+        }
+    }
+}
+
+priv fn lock_path_for(store_path: str) -> str {
+    "${store_path}.lock"
+}
+
+priv fn decode_token_map(raw: str) -> Vec<(str, OAuthToken)> fails { AuthError } {
+    let entries: Vec<(str, OAuthToken)> = []
+    if raw.trim().is_empty() {
+        return entries
+    }
+    let root_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let .Some(root) = move root_opt else {
+        fail AuthError.Io { message: "malformed auth.json" }
+    }
+    let .Object { keys, values } = move root else {
+        fail AuthError.Io { message: "auth.json root must be a JSON object" }
+    }
+    let count = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..count {
+        let provider = keys[i].clone()
+        if values[i] is .Object { keys: fkeys, values: fvals } {
+            let access = ""
+            let refresh: Option<str> = .None
+            let expires: u64 = 0u64
+            let tok_type = "Bearer"
+            let fcount = std.num.min<u64>(fkeys.len(), fvals.len())
+            for j in 0..fcount {
+                let fk = fkeys[j]
+                if fk == "access_token" && fvals[j] is .Str { value: v } {
+                    access = v.clone()
+                } else if fk == "refresh_token" && fvals[j] is .Str { value: v } && !v.is_empty() {
+                    refresh = .Some(v.clone())
+                } else if fk == "expires_at_ms" && fvals[j] is .Number { value: n } {
+                    expires = (try std.text.parse_u64(n.text)).ok() ?? 0u64
+                } else if fk == "token_type" && fvals[j] is .Str { value: v } && !v.is_empty() {
+                    tok_type = v.clone()
+                }
+            }
+            if !access.is_empty() {
+                entries.push((provider, OAuthToken {
+                    access_token: access,
+                    refresh_token: refresh,
+                    expires_at_ms: expires,
+                    token_type: tok_type,
+                }))
+            }
+        }
+    }
+    entries
+}
+
+priv fn encode_token_map(entries: [(str, OAuthToken)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        let name = entries[i].0
+        let tok = entries[i].1
+        out.push_str(std.json.encode(name))
+        out.push_str(":{\"access_token\":")
+        out.push_str(std.json.encode(tok.access_token))
+        if tok.refresh_token is .Some(rt) {
+            out.push_str(",\"refresh_token\":")
+            out.push_str(std.json.encode(rt))
+        }
+        out.push_str(",\"expires_at_ms\":")
+        out.push_u64(tok.expires_at_ms)
+        out.push_str(",\"token_type\":")
+        out.push_str(std.json.encode(tok.token_type))
+        out.push_byte('}')
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+priv fn load_entries_unlocked(store_path: str) -> Vec<(str, OAuthToken)> needs { std.sys.Fs } fails { AuthError } {
+    let exists = (try std.sys.Fs.exists(store_path)).ok() ?? false
+    if !exists {
+        return []
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(store_path)
+    let .Some(raw) = move raw_opt else {
+        fail AuthError.Io { message: "failed to read auth store" }
+    }
+    decode_token_map(raw)?
+}
+
+priv fn write_entries_atomic_0600(store_path: str, entries: [(str, OAuthToken)]) needs { std.sys.Fs } fails { AuthError } {
+    let json = encode_token_map(entries)
+    let bytes = std.bytes.of_str(json)
+    // `std.sys.Fs.write` writes atomically with mode 0600 + fsync on SystemFs.
+    if (try std.sys.Fs.write(store_path, bytes)) is .Err(_) {
+        fail AuthError.Io { message: "failed to persist auth store" }
+    }
+}
+
+pub fn AuthStore.load_token(store_path: str, provider: str) -> Option<OAuthToken> needs { std.sys.Fs } fails { AuthError } {
+    let entries = load_entries_unlocked(store_path)?
+    for e in move entries {
+        if e.0 == provider {
+            return .Some(e.1)
+        }
+    }
+    .None
+}
+
+/// Lists configured OAuth providers and their `expires_at_ms` without exposing any secret values.
+pub fn AuthStore.list_providers(store_path: str) -> Vec<(str, u64)> needs { std.sys.Fs } fails { AuthError } {
+    let entries = load_entries_unlocked(store_path)?
+    let out: Vec<(str, u64)> = []
+    for e in move entries {
+        out.push((e.0, e.1.expires_at_ms))
+    }
+    out
+}
+
+pub fn AuthStore.save_token_locked(
+    store_path: str,
+    provider: str,
+    move tok: OAuthToken,
+) needs { std.sys.Fs } fails { AuthError } {
+    ensure_parent_dir(store_path)?
+    let lp = lock_path_for(store_path)
+    try {
+        std.sys.Fs.with_lock(lp, .Exclusive, { =>
+            let entries = load_entries_unlocked(store_path)?
+            let updated: Vec<(str, OAuthToken)> = []
+            let replaced = false
+            for e in move entries {
+                if e.0 == provider {
+                    updated.push((provider.clone(), tok.clone()))
+                    replaced = true
+                } else {
+                    updated.push(move e)
+                }
+            }
+            if !replaced {
+                updated.push((provider.clone(), tok.clone()))
+            }
+            write_entries_atomic_0600(store_path, updated.view_of())?
+        })?
+    } catch {
+        std.sys.IoError { path, .. } => fail AuthError.Io { message: "auth store lock/write failed: $path" }
+        _ => ?
+    }
+}
+
+pub fn AuthStore.remove_token_locked(
+    store_path: str,
+    provider: str,
+) -> bool needs { std.sys.Fs } fails { AuthError } {
+    ensure_parent_dir(store_path)?
+    let lp = lock_path_for(store_path)
+    try {
+        std.sys.Fs.with_lock(lp, .Exclusive, { =>
+            let entries = load_entries_unlocked(store_path)?
+            let kept: Vec<(str, OAuthToken)> = []
+            let removed = false
+            for e in move entries {
+                if e.0 == provider {
+                    removed = true
+                } else {
+                    kept.push(move e)
+                }
+            }
+            if removed {
+                write_entries_atomic_0600(store_path, kept.view_of())?
+            }
+            removed
+        })?
+    } catch {
+        std.sys.IoError { path, .. } => fail AuthError.Io { message: "auth store remove failed: $path" }
+        _ => ?
+    }
+}
+
+/// Acquires an exclusive advisory lock on `<store_path>.lock`, re-reads the current token,
+/// and invokes `refresh_fn(refresh_token)` ONLY if the stored token is expired (within 60s leeway).
+/// Prevents concurrent processes from clobbering rotating refresh tokens.
+pub fn AuthStore.refresh_if_expired(
+    store_path: str,
+    provider: str,
+    now_ms: u64,
+    refresh_fn: |str| -> OAuthToken fails E,
+) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
+    ensure_parent_dir(store_path)?
+    let lp = lock_path_for(store_path)
+    let open_res = try std.sys.Fs.open(lp, .ReadWriteCreateNoFollow)
+    let .Ok(lock_fd) = move open_res else {
+        fail AuthError.Io { message: "failed to open auth lock file: $lp" }
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
+        fail AuthError.Io { message: "failed to acquire exclusive lock on $lp" }
+    }
+    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock) }
+
+    let entries = load_entries_unlocked(store_path)?
+    let current: Option<OAuthToken> = .None
+    for e in entries {
+        if e.0 == provider {
+            current = .Some(e.1.clone())
+            break
+        }
+    }
+    let .Some(cur) = move current else {
+        fail AuthError.OAuth { message: "no stored OAuth token for `$provider`" }
+    }
+    let fresh_cutoff = if cur.expires_at_ms > REFRESH_LEEWAY_MS {
+        cur.expires_at_ms - REFRESH_LEEWAY_MS
+    } else {
+        0u64
+    }
+    if cur.expires_at_ms == 0u64 || now_ms < fresh_cutoff {
+        return cur
+    }
+    let .Some(rt) = cur.refresh_token else {
+        fail AuthError.OAuth { message: "OAuth token for `$provider` expired and has no refresh_token" }
+    }
+    let next_tok = refresh_fn(rt)?
+    let updated: Vec<(str, OAuthToken)> = []
+    for e in move entries {
+        if e.0 == provider {
+            updated.push((provider.clone(), next_tok.clone()))
+        } else {
+            updated.push(move e)
+        }
+    }
+    write_entries_atomic_0600(store_path, updated.view_of())?
+    next_tok
+}

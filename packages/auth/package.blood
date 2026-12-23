@@ -1,6 +1,6 @@
 Package {
     name: "sanguine.auth"
     src: "."
-    caps: [.Env, .Process]
-    test_caps: [.Env, .Process]
+    caps: [.Env, .Process, .Fs, .Net, .Random, .Clock, .Scheduler]
+    test_caps: [.Env, .Process, .Fs, .Net, .Random, .Clock, .Scheduler]
 }

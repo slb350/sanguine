@@ -1,0 +1,286 @@
+namespace sanguine.auth
+
+/// RFC 7636 PKCE verifier + S256 challenge pair. Custom `Show` redacts `verifier`.
+@derive(Eq)
+pub struct PkcePair {
+    pub verifier: str
+    pub challenge: str
+}
+
+impl std.Show for PkcePair {
+    fn show(p: PkcePair, mut s: str) {
+        s.push("PkcePair { verifier: <redacted>, challenge: ")
+        s.push(p.challenge)
+        s.push(" }")
+    }
+}
+
+@derive(Eq, Show)
+pub struct OAuthProviderConfig {
+    pub name: str
+    pub auth_url: str
+    pub token_url: str
+    pub client_id: str
+    pub scopes: str
+}
+
+pub fn codex_oauth_profile() -> OAuthProviderConfig {
+    OAuthProviderConfig {
+        name: "openai-codex",
+        auth_url: "https://auth.openai.com/oauth/authorize",
+        token_url: "https://auth.openai.com/oauth/token",
+        client_id: "app_EMoamEEZ73f0CkXaXp7hrann",
+        scopes: "openid profile email offline_access",
+    }
+}
+
+pub fn generate_pkce() -> PkcePair needs { std.sys.Random } fails { AuthError } {
+    let raw_res = try std.sys.Random.bytes(32u64)
+    let .Ok(raw) = move raw_res else {
+        fail AuthError.OAuth { message: "CSPRNG failed generating PKCE verifier" }
+    }
+    let verifier = std.enc.base64_str(raw.view_of(), .UrlNoPad)
+    let digest = std.crypto.sha256(verifier)
+    let challenge = std.enc.base64_str(digest, .UrlNoPad)
+    PkcePair { verifier, challenge }
+}
+
+pub fn generate_oauth_state() -> str needs { std.sys.Random } fails { AuthError } {
+    let raw_res = try std.sys.Random.bytes(16u64)
+    let .Ok(raw) = move raw_res else {
+        fail AuthError.OAuth { message: "CSPRNG failed generating OAuth state" }
+    }
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+priv fn is_unreserved_uri(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+priv fn hex_upper_nibble(n: u8) -> u8 {
+    if n < 10u8 { '0' + n } else { 'A' + (n - 10u8) }
+}
+
+pub fn url_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_uri(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper_nibble((b >> 4) & 0x0fu8))
+            out.push_byte(hex_upper_nibble(b & 0x0fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if b == '%' && i + 2 < s.len() {
+            if hex_val(s.byte(i + 1)) is .Some(hi) && hex_val(s.byte(i + 2)) is .Some(lo) {
+                out.push_byte((hi << 4) | lo)
+                i += 3
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        } else {
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn build_authorize_url(
+    cfg: OAuthProviderConfig,
+    redirect_uri: str,
+    pkce: PkcePair,
+    state: str,
+) -> str {
+    "${cfg.auth_url}?response_type=code&client_id=${url_encode(cfg.client_id)}&redirect_uri=${url_encode(redirect_uri)}&scope=${url_encode(cfg.scopes)}&code_challenge=${url_encode(pkce.challenge)}&code_challenge_method=S256&state=${url_encode(state)}"
+}
+
+pub fn build_token_exchange_form(
+    cfg: OAuthProviderConfig,
+    code: str,
+    redirect_uri: str,
+    pkce_verifier: str,
+) -> str {
+    "grant_type=authorization_code&client_id=${url_encode(cfg.client_id)}&code=${url_encode(code)}&redirect_uri=${url_encode(redirect_uri)}&code_verifier=${url_encode(pkce_verifier)}"
+}
+
+pub fn build_token_refresh_form(
+    cfg: OAuthProviderConfig,
+    refresh_token: str,
+) -> str {
+    "grant_type=refresh_token&client_id=${url_encode(cfg.client_id)}&refresh_token=${url_encode(refresh_token)}"
+}
+
+pub fn parse_token_response_json(body: str, now_ms: u64) -> OAuthToken fails { AuthError } {
+    let cur = std.json.Cursor.new(body)
+    let access = (try { cur.field("access_token")?.as_str()? }).ok() ?? ""
+    if access.is_empty() {
+        fail AuthError.OAuth { message: "OAuth token response missing access_token" }
+    }
+    let refresh_opt: Option<str> = match (try { cur.field("refresh_token")?.as_str()? }).ok() {
+        .Some(rt) => if rt.is_empty() { .None } else { .Some(rt) }
+        .None => .None
+    }
+    let expires_in_s = (try { cur.field("expires_in")?.as_i64()? }).ok() ?? 3600i64
+    let expires_at_ms = if expires_in_s > 0 {
+        now_ms + (expires_in_s.to_u64() * 1_000u64)
+    } else {
+        0u64
+    }
+    let tok_type = (try { cur.field("token_type")?.as_str()? }).ok() ?? "Bearer"
+    OAuthToken {
+        access_token: access,
+        refresh_token: refresh_opt,
+        expires_at_ms,
+        token_type: if tok_type.is_empty() { "Bearer" } else { tok_type },
+    }
+}
+
+priv fn close_net_quiet(move fd: std.os.Fd) needs { std.sys.Net } {
+    if (try std.sys.Net.close(move fd)) is .Err(_) {}
+}
+
+priv fn send_http_best_effort(conn: std.os.Fd, resp: str) needs { std.sys.Net } {
+    if (try std.sys.Net.send(conn, resp)) is .Err(_) {}
+}
+
+pub fn bind_callback_listener() -> (std.os.Fd, u16) needs { std.sys.Net } fails { AuthError } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 }
+    let l_res = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
+    let .Ok(listener) = move l_res else {
+        fail AuthError.OAuth { message: "failed to bind 127.0.0.1 OAuth callback listener" }
+    }
+    let p_res = try std.sys.Net.local_port(listener)
+    let .Ok(port) = p_res else {
+        close_net_quiet(move listener)
+        fail AuthError.OAuth { message: "failed to query OAuth callback port" }
+    }
+    (move listener, port)
+}
+
+priv fn parse_query_param(query: str, wanted: str) -> Option<str> {
+    for part in query.split("&") {
+        let eq: Option<u64> = for i in 0..part.len() {
+            if part.byte(i) == '=' { break .Some(i) }
+        } else {
+            .None
+        }
+        if eq is .Some(pos) {
+            let k = url_decode(part[0..pos])
+            if k == wanted {
+                let v = if pos + 1 < part.len() { url_decode(part[pos + 1..part.len()]) } else { "" }
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+/// Waits for a single loopback OAuth redirect on `listener` up to `timeout_ms`, strictly validating
+/// `state == expected_state`, responding with an HTML confirmation page, and returning `code`.
+pub fn await_callback(
+    move listener: std.os.Fd,
+    expected_state: str,
+    timeout_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { AuthError } {
+    defer close_net_quiet(move listener)
+    let _ = (try std.sys.Net.set_nonblocking(listener, true)).ok()
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = if timeout_ms > 0 { start_ns + timeout_ms * 1_000_000 } else { start_ns + 120_000_000_000 }
+    let conn: std.os.Fd = loop {
+        let a_res = try std.sys.Net.accept_nonblocking(listener)
+        match move a_res {
+            .Ok(fd) => break move fd
+            .Err(_) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    fail AuthError.OAuth { message: "timed out waiting for OAuth browser callback" }
+                }
+                if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) {
+                    fail AuthError.OAuth { message: "OAuth callback wait interrupted" }
+                }
+            }
+        }
+    }
+    defer close_net_quiet(move conn)
+    let _ = (try std.sys.Net.set_nonblocking(conn, true)).ok()
+
+    let req_buf = std.bytes.Bytes.new()
+    loop {
+        let r_res = try std.sys.Net.recv_upto(conn, mut req_buf, 4096)
+        match r_res {
+            .Ok(n) => {
+                if n == 0 { break }
+                let s = std.text.from_utf8_lossy(req_buf.view_of())
+                if s.contains("\r\n\r\n") || req_buf.len() >= 16_384 { break }
+            }
+            .Err(_) => {
+                if std.sys.Clock.now() >= deadline_ns {
+                    break
+                }
+                if (try std.tasks.sleep(std.time.millis(10))) is .Err(_) {
+                    break
+                }
+            }
+        }
+    }
+    let req_txt = std.text.from_utf8_lossy(req_buf.view_of())
+    let first_line = req_txt.split("\r\n")[0]
+    let parts = first_line.split(" ")
+    if parts.len() < 2 {
+        send_http_best_effort(conn, "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nBad Request")
+        fail AuthError.OAuth { message: "malformed OAuth callback request line" }
+    }
+    let target = parts[1]
+    let q_pos: Option<u64> = for i in 0..target.len() {
+        if target.byte(i) == '?' { break .Some(i) }
+    } else {
+        .None
+    }
+    let query = match q_pos {
+        .Some(pos) => if pos + 1 < target.len() { target[pos + 1..target.len()] } else { "" }
+        .None => ""
+    }
+    if parse_query_param(query, "error") is .Some(err_code) {
+        send_http_best_effort(conn, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>OAuth authorization denied. You may close this window.</body></html>")
+        fail AuthError.OAuth { message: "OAuth provider returned error: $err_code" }
+    }
+    let got_state = parse_query_param(query, "state") ?? ""
+    if got_state != expected_state {
+        send_http_best_effort(conn, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>Invalid OAuth state. Authorization rejected.</body></html>")
+        fail AuthError.OAuth { message: "OAuth state mismatch (possible CSRF)" }
+    }
+    let .Some(code) = parse_query_param(query, "code") else {
+        send_http_best_effort(conn, "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body>Missing authorization code.</body></html>")
+        fail AuthError.OAuth { message: "OAuth callback missing authorization code" }
+    }
+    if code.is_empty() {
+        fail AuthError.OAuth { message: "OAuth callback returned empty authorization code" }
+    }
+    let ok_body = "<html><body><h3>Sanguine login complete</h3><p>You may close this tab and return to your terminal.</p></body></html>"
+    send_http_best_effort(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${ok_body.len()}\r\nConnection: close\r\n\r\n${ok_body}")
+    code
+}

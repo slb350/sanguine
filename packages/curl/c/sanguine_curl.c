@@ -19,6 +19,9 @@ typedef struct {
     size_t buf_len;
     size_t buf_cap;
     size_t buf_off;
+    uint8_t *hdr_buf;
+    size_t hdr_len;
+    size_t hdr_cap;
     int done;
     int oom;
     CURLcode result;
@@ -76,6 +79,36 @@ static size_t on_write_cb(char *ptr, size_t size, size_t nmemb, void *userdata) 
     }
     memcpy(h->buf + h->buf_len, ptr, total);
     h->buf_len += total;
+    return total;
+}
+
+static size_t on_header_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    SanguineCurlHandle *h = (SanguineCurlHandle *)userdata;
+    if (!h) return 0;
+    if (size != 0 && nmemb > SIZE_MAX / size) return 0;
+    size_t total = size * nmemb;
+    if (total == 0) return 0;
+    /* Reset captured headers on a new HTTP status line (e.g. after 100 Continue) */
+    if (total >= 5 && memcmp(ptr, "HTTP/", 5) == 0) {
+        h->hdr_len = 0;
+        return total;
+    }
+    const size_t max_hdrs = 32U * 1024U;
+    if (h->hdr_len >= max_hdrs) return total;
+    size_t take = total;
+    if (take > max_hdrs - h->hdr_len) take = max_hdrs - h->hdr_len;
+    size_t need = h->hdr_len + take;
+    if (need > h->hdr_cap) {
+        size_t new_cap = h->hdr_cap ? h->hdr_cap * 2 : 4096;
+        while (new_cap < need) new_cap *= 2;
+        if (new_cap > max_hdrs) new_cap = max_hdrs;
+        uint8_t *nb = (uint8_t *)realloc(h->hdr_buf, new_cap);
+        if (!nb) return total;
+        h->hdr_buf = nb;
+        h->hdr_cap = new_cap;
+    }
+    memcpy(h->hdr_buf + h->hdr_len, ptr, take);
+    h->hdr_len += take;
     return total;
 }
 
@@ -158,6 +191,8 @@ uint64_t sanguine_curl_open(
     }
     curl_easy_setopt(h->easy, CURLOPT_WRITEFUNCTION, on_write_cb);
     curl_easy_setopt(h->easy, CURLOPT_WRITEDATA, h);
+    curl_easy_setopt(h->easy, CURLOPT_HEADERFUNCTION, on_header_cb);
+    curl_easy_setopt(h->easy, CURLOPT_HEADERDATA, h);
 
     if (is_post) {
         curl_easy_setopt(h->easy, CURLOPT_POST, 1L);
@@ -326,6 +361,14 @@ uint64_t sanguine_curl_last_error(uint64_t handle, uint8_t *out_ptr, size_t out_
     return (uint64_t)n;
 }
 
+uint64_t sanguine_curl_resp_headers(uint64_t handle, uint8_t *out_ptr, size_t out_len) {
+    SanguineCurlHandle *h = (SanguineCurlHandle *)(uintptr_t)handle;
+    if (!h || !out_ptr || out_len == 0 || !h->hdr_buf || h->hdr_len == 0) return 0;
+    size_t n = h->hdr_len < out_len ? h->hdr_len : out_len;
+    memcpy(out_ptr, h->hdr_buf, n);
+    return (uint64_t)n;
+}
+
 void sanguine_curl_close(uint64_t handle) {
     SanguineCurlHandle *h = (SanguineCurlHandle *)(uintptr_t)handle;
     if (!h) return;
@@ -336,6 +379,7 @@ void sanguine_curl_close(uint64_t handle) {
     if (h->multi) curl_multi_cleanup(h->multi);
     if (h->headers) curl_slist_free_all(h->headers);
     free(h->body_copy);
+    free(h->hdr_buf);
     free(h->buf);
     free(h);
 }

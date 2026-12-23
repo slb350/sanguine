@@ -54,6 +54,12 @@ pub fn ProviderKind.parse(raw: str) -> Option<ProviderKind> {
     }
 }
 
+@derive(Copy, Eq, Show)
+pub enum AuthMode {
+    ApiKey
+    OAuth
+}
+
 @derive(Eq, Show)
 pub struct ModelSpec {
     pub provider: str
@@ -66,6 +72,7 @@ pub struct ModelSpec {
     pub thinking_levels: Vec<ThinkingLevel> = [.Off]
     pub extra_body_json: str = ""
     pub api_key_env: str = ""
+    pub auth_mode: AuthMode = .ApiKey
 }
 
 pub fn ModelSpec.qualified(s: ModelSpec) -> str {
@@ -289,6 +296,30 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         supports_images: true,
         thinking_levels: [.Low, .High, .Max],
         api_key_env: "ZAI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "minimax",
+        id: "minimax-m2.5",
+        kind: .OpenAiChat,
+        base_url: "https://api.minimax.io/v1",
+        n_ctx: 1_000_000,
+        max_output_tokens: 8_192,
+        supports_images: false,
+        thinking_levels: [.Off, .Low, .Medium, .High],
+        api_key_env: "MINIMAX_API_KEY",
+    })
+    // ChatGPT / Codex subscription OAuth profile (PKCE via `sanguine auth login openai-codex`)
+    r.register(ModelSpec {
+        provider: "openai-codex",
+        id: "gpt-5.6-codex",
+        kind: .OpenAiChat,
+        base_url: "https://chatgpt.com/backend-api/codex",
+        n_ctx: 400_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: [.Low, .Medium, .High, .XHigh],
+        api_key_env: "",
+        auth_mode: .OAuth,
     })
     r
 }

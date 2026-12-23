@@ -20,7 +20,71 @@ pub shareable extern service CurlSys {
 
     fn last_error(handle: u64, mut out: [u8]) -> u64 = "sanguine_curl_last_error";
 
+    fn resp_headers(handle: u64, mut out: [u8]) -> u64 = "sanguine_curl_resp_headers";
+
     fn close(handle: u64) = "sanguine_curl_close";
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16
+    pub headers: Vec<sanguine.llm.HttpHeader>
+    pub body: str
+}
+
+priv fn eq_ascii_icase(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let ca = a.byte(i)
+        let cb = b.byte(i)
+        let la = if ca >= 'A' && ca <= 'Z' { ca + 32u8 } else { ca }
+        let lb = if cb >= 'A' && cb <= 'Z' { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+pub fn HttpResponse.header(r: HttpResponse, name: str) -> Option<str> {
+    for h in r.headers {
+        if eq_ascii_icase(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_response_headers(raw: str) -> Vec<sanguine.llm.HttpHeader> {
+    let out: Vec<sanguine.llm.HttpHeader> = []
+    for line in raw.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let colon: Option<u64> = for i in 0..t.len() {
+            if t.byte(i) == ':' { break .Some(i) }
+        } else {
+            .None
+        }
+        if colon is .Some(pos) {
+            let k = t[0..pos].trim()
+            let v = if pos + 1 < t.len() { t[pos + 1..t.len()].trim() } else { "" }
+            if !k.is_empty() {
+                out.push(sanguine.llm.HttpHeader { name: k, value: v })
+            }
+        }
+    }
+    out
+}
+
+priv fn read_response_headers(handle: u64) -> Vec<sanguine.llm.HttpHeader> needs { CurlSys } {
+    let buf: [u8; 32768] = [0u8; 32768]
+    let n = CurlSys.resp_headers(handle, mut buf)
+    if n == 0 {
+        return []
+    }
+    parse_response_headers(std.text.from_utf8_lossy(buf[0..n]))
 }
 
 priv linear struct CurlTransfer {
@@ -182,6 +246,61 @@ pub fn fetch_json(
         if code >= 300 {
             let body_txt = std.text.from_utf8_lossy(out.view_of())
             fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+        }
+        fail sanguine.llm.TransportError.Network { message: read_error_string(tr.handle) }
+    }
+}
+
+/// Sends an HTTP(S) POST request over audited system `libcurl` and returns full status,
+/// response headers (e.g. `Mcp-Session-Id`, `Content-Type`), and response body.
+/// Automatically supplies `Content-Type: application/json` if not already provided.
+pub fn post_json_response(
+    url: str,
+    headers: Vec<sanguine.llm.HttpHeader>,
+    body: str,
+    timeout_ms: u64,
+) -> HttpResponse needs { CurlSys } fails { sanguine.llm.TransportError } {
+    let has_ct = for h in headers {
+        if eq_ascii_icase(h.name, "Content-Type") { break true }
+    } else {
+        false
+    }
+    let req_hdrs = headers.clone()
+    if !has_ct {
+        req_hdrs.push(sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" })
+    }
+    let hdrs = encode_headers(req_hdrs)?
+    let raw_h = CurlSys.open(url, 1u8, hdrs.view_of(), body, timeout_ms, 0u64)
+    if raw_h == 0 {
+        fail sanguine.llm.TransportError.Network { message: "failed to open libcurl POST request" }
+    }
+    let tr = CurlTransfer { handle: raw_h }
+    defer CurlTransfer.close(move tr)
+
+    let scratch: [u8; 16384] = [0u8; 16384]
+    let out = std.bytes.Bytes.new()
+    let max_bytes: u64 = 16_777_216
+    loop {
+        let n = CurlSys.poll_read(tr.handle, mut scratch, 50u32)
+        if n > 0 {
+            let count = n.to_u64()
+            if out.len() + count > max_bytes {
+                fail sanguine.llm.TransportError.Network { message: "POST response exceeded 16 MiB cap" }
+            }
+            out.push_bytes(scratch[0..count])
+            continue
+        }
+        if n == -1 {
+            continue
+        }
+        if n == 0 {
+            let code = CurlSys.status(tr.handle)
+            let resp_hdrs = read_response_headers(tr.handle)
+            let body_txt = std.text.from_utf8_lossy(out.view_of())
+            return HttpResponse { status: code.to_u16(), headers: move resp_hdrs, body: body_txt }
+        }
+        if n == -3 {
+            fail sanguine.llm.TransportError.Timeout {}
         }
         fail sanguine.llm.TransportError.Network { message: read_error_string(tr.handle) }
     }
