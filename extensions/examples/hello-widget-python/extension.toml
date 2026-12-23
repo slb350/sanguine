@@ -1,0 +1,10 @@
+name = "hello-widget"
+command = "python3"
+args = ["-u", "main.py"]
+scope = "user"
+commands = ["/hello"]
+capabilities = ["ui", "tools", "state"]
+timeout_ms = 5000
+
+[hooks]
+turn_end = "fail_open"

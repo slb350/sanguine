@@ -22,21 +22,25 @@ Modern AI coding agent harnesses spend most of their time juggling concurrent st
 
 ---
 
-## Highlights (Milestone 1)
+## Highlights (Milestone 1 & Milestone 2)
 
-- **Multi-provider streaming:** Anthropic Messages (with adaptive thinking + `output_config.effort`, signed thinking replay, prompt-cache breakpoints, and base64 image hydration), OpenAI Chat Completions, Google Gemini 4 (`GEMINI_API_KEY`), OpenRouter, Kimi/Z.ai coding plans, and local inference servers (Strata, oMLX, llama.cpp, Ollama — probed & cached via `sanguine models refresh`) with custom per-model `extra_body` fields (`chat_template_kwargs`, `samplingParams`), exact `provider/model:thinking` fail-closed selectors, configurable `max_steps_per_turn`, strict mid-session pinning, and **zero artificial `max_tokens` caps**.
+- **Multi-provider streaming & OAuth 2.0/2.1:** Anthropic Messages (with adaptive thinking + `output_config.effort`, signed thinking replay, prompt-cache breakpoints, and base64 image hydration), OpenAI Chat Completions, Google Gemini 4 (`GEMINI_API_KEY`), OpenRouter, Kimi/Z.ai/MiniMax coding plans, file-locked `0600` `~/.sanguine/auth.json` with RFC 7636 PKCE OAuth (`sanguine auth login openai-codex`), and local inference servers (Strata, oMLX, llama.cpp, Ollama — probed & cached via `sanguine models refresh`) with custom per-model `extra_body` fields, exact `provider/model:thinking` fail-closed selectors, configurable `max_steps_per_turn`, strict mid-session pinning, and **zero artificial `max_tokens` caps**.
+- **Full-duplex Tier A JSON-RPC extensions & declarative TUI widgets:** Isolated subprocess extensions in any language over Blood's linear `std.sys.IoChild` + pure-Blood `pkg/jsonrpc`, with lifecycle hooks (`fail_open` vs `fail_closed`), `scope = "infra"` survival under `--no-extensions`, re-entrancy cycle blocking (`-32001`), live declarative `pkg/tui` widgets (`Panel`, `Row`, `Col`, `Badge`, `Progress`, `Button`, `List`, `Markdown`), branch-scoped `state.restore` replay, and `/reload`.
+- **SHA-256 repository trust gate:** Untrusted or modified repo-local `.sanguine/extensions/`, `.pi/`, and `.codex/` executables require one-time content-hashed approval (interactive modal or `--trust-repo`; headless `-p` fails closed).
+- **Lazy Markdown skills & lazy CUA-ready MCP client:** Turn-1 static prompt indexes keep zero full skill bodies or MCP tool schemas in context until requested (`load_skill`, `/skill:<name>`, `mcp_search`, `mcp_enable`). Supports both stdio and Streamable HTTP/SSE MCP transports (`Mcp-Session-Id`, Bearer/OAuth) plus base64 PNG/JPEG/WebP image tool outputs hydrated directly into `ArtifactStore` (ready for `cua-driver`).
+- **Strictly read-only cross-harness interop:** Opt-in `[interop]` discovery for Antigravity (`~/.gemini/`, `~/.agents/skills/`), `pi` (`~/.pi/agent/`), and Codex (`~/.codex/`) with compile-time capability isolation (`caps: [.Fs, .Env]` — zero Net/Process/FFI), `sanguine interop inspect` / `/interop`, and explicit snippet import (`sanguine interop import`).
+- **Self-aware out of the box:** Bundled [skills/sanguine/SKILL.md](skills/sanguine/SKILL.md), [docs/extension-protocol.md](docs/extension-protocol.md), [docs/architecture.md](docs/architecture.md), `sanguine docs`, and working starter extension [extensions/examples/hello-widget-python/](extensions/examples/hello-widget-python/).
 - **Three execution modes:**
   - `auto` *(default)* — frictionless autonomous daily-driver execution
   - `sdd` — Spec-Driven Development + software-factory mode (multi-process orchestration lands in Milestone 4)
-  - `manual` — interactive `[y] once / [a] session / [n/Esc] deny` confirmation gate before mutating tools (`write`, `edit`, `bash`), enforceable immediately mid-turn via `/mode manual`
+  - `manual` — interactive `[y] once / [a] session / [n/Esc] deny` confirmation gate before mutating tools (`write`, `edit`, `bash`, MCP tools), enforceable immediately mid-turn via `/mode manual`
 - **Multimodal core tools:** `read` (text ranges + PNG/JPEG/WebP base64 image attachment), `write` & `edit` (atomic, symlink- and mode-preserving, powered by Blood's `pkg/diff`), `bash` (secret-stripped `pkg/pty` with `PAGER=cat`, idle-stall timeout, `>32 KiB` artifact spilling, and `SIGTERM -> SIGKILL` process-group `Esc` kill), `grep` (`.gitignore`-aware `pkg/regex` + `pkg/walk` with `CancelToken`), and `find`.
-- **Tree-structured `.jsonl` sessions:** Project-scoped branchable session history (`--continue` / `--session ID`) with byte-level UTF-8 truncated-tail crash recovery, interactive `/tree` navigation, and live `/context` token-budget HUD.
-- **Inline-first + fullscreen TUI:** Default inline mode (`pkg/tui` `alt_screen: false`) flushing completed turns cleanly into native terminal scrollback, `Ctrl+F` switching cleanly into real `alt_screen` fullscreen, virtualized `tui.VList` scrolling (`PgUp`/`PgDn`), slash commands (`/context`, `/tree`, `/model`, `/mode`, `/fullscreen`, `/help`, `/quit`), Kitty keyboard protocol + bracketed paste support, mid-turn steering/follow-up queueing, and instant `Esc` cancellation.
+- **Tree-structured `.jsonl` sessions & Inline-first TUI:** Project-scoped branchable session history (`--continue` / `--session ID`) with byte-level UTF-8 crash recovery, `/tree`, `/context`, `/model`, `/mode`, `/reload`, `/skill:<name>`, `/interop`, `/quit`, inline scrollback flushing, and `Ctrl+F` real `alt_screen` fullscreen.
 
 ## Roadmap
 
-- **Milestone 1 (current):** Foundation & Daily-Driver Core (`core`, `auth`, `llm`, `curl`, `tools`, `agent`, `tui`, `cli`)
-- **Milestone 2:** Full-duplex JSON-RPC extensions + declarative interactive TUI widgets + `/reload`, lazy Markdown skills, lazy MCP client (CUA-ready image tool results + OAuth 2.1), Codex PKCE OAuth + Moonshot/Z.ai profiles, read-only Antigravity/`pi`/Codex config interop, and bundled self-awareness skill
+- **Milestone 1 (shipped `v0.1.0-m1`):** Foundation & Daily-Driver Core (`core`, `auth`, `llm`, `curl`, `tools`, `agent`, `tui`, `cli`)
+- **Milestone 2 (current `v0.2.0-m2`):** Full-duplex JSON-RPC extensions + declarative interactive TUI widgets + `/reload`, SHA-256 repo trust gate, lazy Markdown skills, lazy CUA-ready MCP client (stdio + Streamable HTTP/SSE + image tool outputs + OAuth), locked `0600` `auth.json` + Codex PKCE OAuth, strictly read-only Antigravity/`pi`/Codex interop, and bundled self-awareness skill & docs
 - **Milestone 3:** Three-tier smart compaction (Tier 0 lossless observation/image masking, Tier 1 `pre_compact` hooks + native `decision` model extraction, Tier 2 reversible tree checkpoints), shadow-git checkpoints + `/rewind`, macOS clipboard paste
 - **Milestone 4:** Peer Unix-socket multi-session mesh (`~/.sanguine/run/`), blocking `spawn_session` (single/parallel/chain + SDD multi-process factory + snapshot worktrees), actionable `talk_session`, Gemini & OpenAI Responses adapters, Tier B native Blood extensions, and `pkg/verify` state-machine proofs
 
@@ -72,14 +76,16 @@ export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / GEMINI_API_KEY / OPENR
 
 ```text
 packages/
-├── core/   # Multimodal messages, .jsonl session trees, ArtifactStore, HookBus, ExecutionMode (caps: [])
-├── auth/   # Static env / api_key_cmd credential resolution with redacted ResolvedSecret
-├── llm/    # Fail-closed ModelRegistry, TOML config, WHATWG SSE parser, Anthropic & OpenAI/OpenRouter/Local codecs
-├── curl/   # Audited system libcurl C11 FFI shim implementing LlmTransport
-├── tools/  # read (text + images), write, edit (pkg/diff), bash (pkg/pty), grep, find
-├── agent/  # Cache-stable PromptAssembler + cancellable/steerable AgentLoop
-├── tui/    # Inline-first + fullscreen pkg/tui app, streaming Markdown, /tree, /context, /model
-└── cli/    # sanguine entrypoint binary
+├── core/    # Multimodal messages, .jsonl session trees, ArtifactStore, HookBus, ExecutionMode, MCP specs (caps: [])
+├── auth/    # Env/cmd credential resolver, file-locked 0600 auth.json, RFC 7636 PKCE OAuth 2.0/2.1
+├── llm/     # Fail-closed ModelRegistry, TOML config, WHATWG SSE parser, Anthropic & OpenAI/OpenRouter/Local codecs
+├── curl/    # Audited system libcurl C11 FFI shim implementing LlmTransport + header capture
+├── ext/     # SHA-256 repo trust gate, lazy SKILL.md index, Tier A JSON-RPC extension host, widget AST, lazy MCP client
+├── interop/ # Strictly read-only Antigravity, pi, and Codex config discovery (caps: [.Fs, .Env])
+├── tools/   # read (text + images), write, edit (pkg/diff), bash (pkg/pty), grep, find, lazy discovery specs
+├── agent/   # Cache-stable PromptAssembler + cancellable/steerable AgentLoop
+├── tui/     # Inline-first + fullscreen pkg/tui app, declarative widget renderer, /reload, /skill, /interop
+└── cli/     # sanguine entrypoint binary (auth, interop, docs, models, doctor, print, interactive)
 ```
 
 See [docs/superpowers/specs/2026-12-22-sanguine-design.md](docs/superpowers/specs/2026-12-22-sanguine-design.md) for the full design specification.

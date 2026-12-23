@@ -1,0 +1,64 @@
+---
+name: sanguine
+description: Self-awareness guide for extending Sanguine with JSON-RPC extensions, declarative TUI widgets, Markdown skills, lazy MCP servers, and read-only external harness interop.
+---
+
+# Sanguine Self-Awareness Skill
+
+Use this skill whenever the user asks you to build, debug, or reload a Sanguine extension, skill, MCP server entry, or cross-harness interop setup.
+
+## Inspect Built-In Docs Anytime
+Run:
+- `sanguine docs extension-protocol` — full Tier A JSON-RPC 2.0 wire spec, hooks, and widget AST
+- `sanguine docs architecture` — Blood `0.0.19` 10-package DAG & capability boundaries
+- `sanguine interop inspect` — strictly read-only summary of Antigravity, `pi`, and Codex configs
+- `sanguine auth status` — redacted OAuth login status (`~/.sanguine/auth.json`, mode `0600`)
+
+## Authoring a New Extension (Tier A JSON-RPC)
+1. Create `~/.sanguine/extensions/<name>/` (user-global) or `<repo>/.sanguine/extensions/<name>/` (repo-local; requires one-time SHA-256 trust approval).
+2. Add `extension.toml`:
+   ```toml
+   name = "my-ext"
+   command = "python3"
+   args = ["-u", "main.py"]
+   scope = "user"         # set "infra" if it must stay active under --no-extensions
+   commands = ["/mycmd"]
+   timeout_ms = 5000
+
+   [hooks]
+   tool_call = "fail_open"
+   ```
+3. Implement newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (copy `extensions/examples/hello-widget-python/main.py` as a starter).
+   - Always flush `stdout` after every line (`flush=True`).
+   - Write debug logs strictly to `stderr`, never `stdout`.
+   - Use `ui.set_widget` notifications to render `status_item`, `above_input`, `below_transcript`, or `modal` widgets.
+   - Persist branch-scoped state via `session.append_state` and handle `state.restore` on `/tree` and `/reload`.
+4. Run `/reload` inside Sanguine to hot-restart extensions and replay active-branch state without restarting your session.
+
+## Authoring a Lazy Markdown Skill
+1. Create `~/.sanguine/skills/<name>/SKILL.md` (or `<repo>/.sanguine/skills/<name>/SKILL.md`).
+2. Start with YAML frontmatter:
+   ```markdown
+   ---
+   name: my-skill
+   description: Short one-line trigger description indexed lazily on Turn 1.
+   ---
+   # Full Instructions
+   ...
+   ```
+3. Sanguine indexes ONLY `name`, `description`, and `path` on Turn 1; full bodies load on demand via `load_skill` or `/skill:<name>`.
+
+## Adding Lazy MCP Servers (including CUA)
+- Add servers under `mcpServers` in `~/.sanguine/mcp.json` (stdio `command`/`args`/`env` or Streamable HTTP `url`/`bearerEnv`/`oauthProvider`).
+- MCP servers remain lazy (zero schemas injected on Turn 1) until discovered via `mcp_search` and connected via `mcp_enable`.
+- Base64 PNG/JPEG/WebP image outputs (e.g., `cua-driver` desktop screenshots) are automatically validated, stored in `ArtifactStore`, and hydrated as multimodal `ContentBlock.Image`.
+
+## External Harness Interop (Strictly Read-Only)
+Enable opt-in mounts in `~/.sanguine/config.toml`:
+```toml
+[interop]
+antigravity = true
+pi = true
+codex = true
+```
+Sanguine NEVER mutates `~/.gemini/`, `~/.pi/agent/`, or `~/.codex/`. External global rules and `SYSTEM.md` are inspect/import-only (`sanguine interop import <src>`).

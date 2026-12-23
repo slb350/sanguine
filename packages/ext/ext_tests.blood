@@ -352,3 +352,75 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
         }
     }
 }
+
+test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md work end to end" {
+    provide { std.sys.Host } {
+        let repo_root = if (try std.sys.Fs.exists("extensions/examples/hello-widget-python/extension.toml")).ok() ?? false {
+            "."
+        } else {
+            "../.."
+        }
+        let ex_dir = std.path.join(repo_root, "extensions/examples")
+        let skills_dir = std.path.join(repo_root, "skills")
+
+        // 1. Bundled self-awareness skill indexes lazily and loads full body on demand
+        let idx = sanguine.ext.discover_skills([(skills_dir, "bundled")])
+        assert idx.skills.len() >= 1
+        let prompt_idx = idx.format_prompt_index()
+        assert prompt_idx.contains("sanguine")
+        assert !prompt_idx.contains("ui.set_widget")
+        let body = idx.load_body("sanguine")?
+        assert body.contains("/reload") && body.contains("extension.toml")
+
+        // 2. Real starter Python extension handshake -> widget push -> tool -> /hello -> ui.event -> /reload state.restore
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ex_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+
+        let init_cbs = host.drain_callbacks()
+        let saw_init_badge = for cb in init_cbs {
+            if cb is .SetWidget { update } && update.ext == "hello-widget" && update.slot == .StatusItem {
+                if update.node is .Some(.Badge { label, .. }) && label == "HELLO:0" {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        assert saw_init_badge
+
+        let specs = host.tool_specs()
+        assert specs.len() == 1 && specs[0].name == "ext__hello-widget__greet"
+
+        let g1 = host.call_tool("ext__hello-widget__greet", "{\"who\":\"Blood\"}")
+        assert !g1.is_error && g1.first_text().contains("Hello, Blood! (count=1)")
+
+        let cmd = host.handle_command("/hello", "Sanguine")
+        assert cmd == .Some("Hello from /hello, Sanguine! (count=2)")
+
+        // Trigger ui.event reset button -> resets counter back to 0
+        host.send_ui_event(sanguine.ext.UiEventPayload {
+            ext_name: "hello-widget",
+            id: "reset",
+            kind: "click",
+            value: "Reset",
+        })
+        let reset_cbs = host.drain_callbacks()
+        let saw_reset_badge = for cb in reset_cbs {
+            if cb is .SetWidget { update } && update.ext == "hello-widget" {
+                if update.node is .Some(.Badge { label, .. }) && label == "HELLO:0" {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        assert saw_reset_badge
+
+        // Reload replays persisted state_json and continues counter from restored state
+        let reload_warns = host.reload([("hello-widget", "{\"greets\":41,\"last_who\":\"Builder\"}")])
+        assert reload_warns.is_empty()
+        let g_after = host.call_tool("ext__hello-widget__greet", "{}")
+        assert !g_after.is_error && g_after.first_text().contains("Hello, Builder! (count=42)")
+    }
+}
