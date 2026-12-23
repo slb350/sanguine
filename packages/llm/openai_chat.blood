@@ -232,7 +232,8 @@ pub fn OpenAiStreamDecoder.feed(mut d: OpenAiStreamDecoder, ev: SseEvent) -> Vec
     }
     let cur = std.json.Cursor.new(trimmed)
     if (try { cur.field("error")? }) is .Ok(err_cur) {
-        let kind = (try { err_cur.field("type")?.as_str()? }).ok() ?? "api_error"
+        let kind = cursor_code_or_num(err_cur, "code")
+            ?? (cursor_nonempty_str(err_cur, "type") ?? (cursor_nonempty_str(err_cur, "status") ?? ""))
         let msg = (try { err_cur.field("message")?.as_str()? }).ok() ?? trimmed
         out.push(.Error { kind, message: msg })
         return out

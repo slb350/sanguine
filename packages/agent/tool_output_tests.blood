@@ -286,3 +286,143 @@ test "tool_result ReplaceOutput replaces text and clears diff_preview; fail_clos
         assert saw_err_end
     }
 }
+
+priv layer FailingArtifacts: sanguine.core.ArtifactStore {
+    fn put_bytes(_session_id: str, _ext: str, _data: [u8]) -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 28i32 }, path: "/disk-full" }
+    }
+    fn get_bytes(_session_id: str, _artifact_id: str) -> Vec<u8> fails { std.sys.IoError, NotFound } {
+        fail NotFound {}
+    }
+}
+
+priv layer ReadFileTools: sanguine.core.ToolRunner needs { std.sys.Fs, sanguine.core.ArtifactStore } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false, parallel_safe: true }]
+    }
+    fn is_mutating(_name: str) -> bool { false }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        _name: str,
+        args_json: str,
+        cwd: str,
+        session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.tools.run_read(cwd, session_id, args_json)
+    }
+}
+
+priv fn minimal_png_bytes() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8,
+        0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x10u8,
+        0x00u8, 0x00u8, 0x00u8, 0x10u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+priv fn run_read_png_turn(
+    hook_state: OutputHookSpy,
+) -> (Vec<str>, Vec<(str, Vec<u8>)>, Vec<str>) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let t1 = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_img\",\"name\":\"read\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"pic.png\\\"}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":5}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let t2 = "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let spy = std.sync.Shared.new_mutex(hook_state.clone())
+    defer std.sync.Shared.release_mutex(move spy)
+    let arts = std.sync.Shared.new_mutex(StoredArtifacts {})
+    defer std.sync.Shared.release_mutex(move arts)
+    provide {
+        RecordingArtifacts(arts),
+        OutputSpyHooks(spy),
+        sanguine.core.ApprovalGate.AutoAllow,
+        ReadFileTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_img", "/w", "", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let _ = sanguine.agent.run_turn(mut sess, "inspect pic.png", inbox, ev_sink, cs.token())
+    }
+    let reqs = std.sync.Shared.with_mutex(stub) { s =>
+        let out: Vec<str> = []
+        for r in s.seen_requests { out.push(r.body.clone()) }
+        out
+    }
+    let stored = std.sync.Shared.with_mutex(arts) { a => a.items.clone() }
+    let payloads = std.sync.Shared.with_mutex(spy) { s => s.seen_payloads.clone() }
+    (move reqs, move stored, move payloads)
+}
+
+test "tool_result hooks see image descriptions and Deny or ReplaceOutput stores zero image artifacts" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/pic.png", minimal_png_bytes())?
+
+        // 1. Deny withholds image and writes ZERO artifacts
+        let (reqs_d, arts_d, payloads_d) = run_read_png_turn(
+            OutputHookSpy { wants_result: true, decision: .Deny { reason: "no images" } },
+        )?
+        assert payloads_d.len() == 1
+        let p_d = std.json.Value.parse(payloads_d[0])?
+        let out_d = sanguine.core.json_str(p_d, "output") ?? ""
+        assert out_d.contains("[image image/png 16x16]")
+        assert arts_d.is_empty()
+        assert reqs_d[1].contains("withheld") && !reqs_d[1].contains("\"type\":\"image\"")
+
+        // 2. ReplaceOutput replaces image and writes ZERO artifacts
+        let (reqs_r, arts_r, _) = run_read_png_turn(
+            OutputHookSpy { wants_result: true, decision: .ReplaceOutput { text: "[image stripped]" } },
+        )?
+        assert arts_r.is_empty()
+        assert reqs_r[1].contains("[image stripped]") && !reqs_r[1].contains("\"type\":\"image\"")
+
+        // 3. Continue stores 1 PNG artifact and delivers image to model
+        let (reqs_c, arts_c, _) = run_read_png_turn(
+            OutputHookSpy { wants_result: true, decision: .Continue },
+        )?
+        assert arts_c.len() == 1 && reqs_c[1].contains("\"type\":\"image\"")
+    }
+}
+
+test "spill_oversized falls back to bounded preview when ArtifactStore write fails" {
+    provide { FailingArtifacts } {
+        let huge = "HEAD_${std.text.repeat("x", 100_000)}_TAIL"
+        let bash_out = sanguine.agent.spill_oversized("s1", sanguine.core.ToolOutput {
+            blocks: [.Text { text: huge.clone() }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepEnd,
+        })
+        let t1 = bash_out.first_text()
+        assert t1.len() <= 34_000 && t1.contains("_TAIL") && !t1.contains("HEAD_")
+
+        let mcp_out = sanguine.agent.spill_oversized("s1", sanguine.core.ToolOutput {
+            blocks: [.Text { text: huge }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepStart,
+        })
+        let t2 = mcp_out.first_text()
+        assert t2.len() <= 4_096 && t2.contains("HEAD_") && !t2.contains("_TAIL")
+    }
+}

@@ -131,6 +131,74 @@ priv fn prepare_call_hooks(
     .None
 }
 
+/// Runs manual approval (if needed), executes an already-prepared tool request (hooks and
+/// `ToolCallStart` already ran), and finishes its output.
+priv fn run_prepared_tool_call(
+    mut sess: AgentSession,
+    move req: ToolRequest,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> sanguine.core.ContentBlock needs {
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    follow_live_mode(mut sess, live_mode)
+    if needs_manual_approval(sess, req) {
+        let bash_cmd = if req.name == "bash" { extract_bash_command(req.args_json) } else { "" }
+        let pre_script: Option<ApprovedScript> = if !bash_cmd.is_empty() { snapshot_simple_script(sess.cwd, bash_cmd) } else { .None }
+        match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
+            .AllowOnce => {
+                if pre_script is .Some(expected) && snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected) {
+                    return refuse_call(
+                        req,
+                        "script changed during approval prompt",
+                        "bash refused: script changed while manual approval prompt was open",
+                        out_events,
+                    )
+                }
+            }
+            .AllowSession => {
+                if req.name == "bash" {
+                    if !bash_cmd.is_empty() {
+                        if pre_script is .Some(expected) {
+                            if snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected.clone()) {
+                                return refuse_call(
+                                    req,
+                                    "script changed during approval prompt",
+                                    "bash refused: script changed while manual approval prompt was open",
+                                    out_events,
+                                )
+                            }
+                            sess.bash_approvals.record_snapshot(expected)
+                        } else {
+                            sess.bash_approvals.record(sess.cwd, bash_cmd)
+                        }
+                    }
+                } else {
+                    let _ = sess.session_approved_tools.insert(req.name.clone())
+                }
+            }
+            .Deny { reason } => return refuse_call(req, reason, reason, out_events)
+        }
+    }
+    if cancel.is_cancelled() {
+        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
+    }
+    let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
+    let tool_out = match move exec_res {
+        .Ok(o) => move o
+        .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
+    }
+    finish_tool_output(mut sess, req, move tool_out, inbox, out_events, cancel)
+}
+
 /// Runs one already-unwrapped tool call sequentially (barrier path).
 priv fn run_unwrapped_tool_call(
     mut sess: AgentSession,
@@ -152,36 +220,24 @@ priv fn run_unwrapped_tool_call(
     if prepare_call_hooks(mut req, out_events, cancel) is .Some(refused) {
         return refused
     }
-    if needs_manual_approval(sess, req) {
-        match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
-            .AllowOnce => {}
-            .AllowSession => {
-                if req.name == "bash" {
-                    let cmd = extract_bash_command(req.args_json)
-                    if !cmd.is_empty() {
-                        sess.bash_approvals.record(sess.cwd, cmd)
-                    }
-                } else {
-                    let _ = sess.session_approved_tools.insert(req.name.clone())
-                }
-            }
-            .Deny { reason } => return refuse_call(req, reason, reason, out_events)
-        }
-    }
-    if cancel.is_cancelled() {
-        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
-    }
-    let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
-    let tool_out = match move exec_res {
-        .Ok(o) => move o
-        .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
-    }
-    finish_tool_output(mut sess, req, move tool_out, inbox, out_events, cancel)
+    run_prepared_tool_call(mut sess, move req, inbox, out_events, cancel, live_mode)
+}
+
+priv enum WaveItemOutcome {
+    Executed { out: sanguine.core.ToolOutput }
+    SkippedCancelled
+    NeedsManualApproval
+}
+
+priv fn live_mode_is_manual(live_mode: std.sync.Shared<std.sync.Atomic<u8>>) -> bool {
+    let raw = std.sync.Shared.with(live_mode) { a => a.load(.Acquire) }
+    sanguine.core.ExecutionMode.from_u8(raw) == .Manual
 }
 
 /// Executes a wave of consecutive parallel-safe tool calls using up to `MAX_PARALLEL_TOOL_CALLS`
 /// concurrent workers, streaming `ToolCallEnd` as each finishes and returning `ToolResult`s in exact
-/// request order.
+/// request order. If `/mode manual` is toggled mid-wave, unapproved mutating calls are handed back
+/// to sequential `ApprovalGate` handling without executing unapproved.
 priv fn run_parallel_wave(
     mut sess: AgentSession,
     move wave: Vec<ToolRequest>,
@@ -193,6 +249,7 @@ priv fn run_parallel_wave(
     sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -200,8 +257,11 @@ priv fn run_parallel_wave(
     let wave_len = wave.len()
     let ordered: Vec<Option<sanguine.core.ContentBlock>> = []
     for _ in 0..wave_len { ordered.push(.None) }
-    let runnable: Vec<(u64, ToolRequest)> = []
+    let runnable: Vec<(u64, ToolRequest, bool)> = []
+    let deferred_unprepared: Vec<(u64, ToolRequest)> = []
+    let deferred_prepared: Vec<(u64, ToolRequest)> = []
 
+    let switched_manual = false
     for wi in 0..wave_len {
         let req = wave[wi].clone()
         follow_live_mode(mut sess, live_mode)
@@ -209,17 +269,31 @@ priv fn run_parallel_wave(
             ordered[wi] = .Some(tool_result(req.id, CANCELLED_CALL, true))
             continue
         }
+        if switched_manual || needs_manual_approval(sess, req) {
+            switched_manual = true
+            deferred_unprepared.push((wi, move req))
+            continue
+        }
         if prepare_call_hooks(mut req, out_events, cancel) is .Some(refused) {
             ordered[wi] = .Some(move refused)
             continue
         }
-        runnable.push((wi, move req))
+        // Recheck after tool_call hook in case live_mode changed while the hook ran.
+        follow_live_mode(mut sess, live_mode)
+        if needs_manual_approval(sess, req) {
+            switched_manual = true
+            deferred_prepared.push((wi, move req))
+            continue
+        }
+        let gate_if_manual = sanguine.core.ToolRunner.is_mutating(req.name)
+            && !sess.session_approved_tools.contains(req.name)
+        runnable.push((wi, move req, gate_if_manual))
     }
 
     if !runnable.is_empty() {
         let total_run = runnable.len()
         let worker_count = std.num.min<u64>(MAX_PARALLEL_TOOL_CALLS, total_run)
-        let work_ch = std.sync.Channel.unbounded<(u64, ToolRequest)>()
+        let work_ch = std.sync.Channel.unbounded<(u64, ToolRequest, bool)>()
         defer std.sync.Channel.release(move work_ch)
         let work_sink = work_ch.sink()
         defer std.sync.Sink.release(move work_sink)
@@ -228,7 +302,7 @@ priv fn run_parallel_wave(
         }
         std.sync.Sink.close(work_sink)
 
-        let res_ch = std.sync.Channel.unbounded<(u64, ToolRequest, sanguine.core.ToolOutput)>()
+        let res_ch = std.sync.Channel.unbounded<(u64, ToolRequest, WaveItemOutcome)>()
         defer std.sync.Channel.release(move res_ch)
         let res_sink = res_ch.sink()
         defer std.sync.Sink.release(move res_sink)
@@ -239,25 +313,52 @@ priv fn run_parallel_wave(
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             for _ in 0..worker_count {
                 workers.push(fork {
-                    while (try work_ch.recv()) is .Ok((wi, req)) {
-                        let out = if cancel.is_cancelled() {
-                            sanguine.core.ToolOutput.error(CANCELLED_CALL)
+                    while (try work_ch.recv()) is .Ok((wi, req, gate_if_manual)) {
+                        let outcome = if cancel.is_cancelled() {
+                            WaveItemOutcome.SkippedCancelled
+                        } else if gate_if_manual && live_mode_is_manual(live_mode) {
+                            WaveItemOutcome.NeedsManualApproval
                         } else {
-                            match (try sanguine.core.ToolRunner.execute(req.name, req.args_json, cwd, sess_id, cancel)) {
+                            let out = match (try sanguine.core.ToolRunner.execute(req.name, req.args_json, cwd, sess_id, cancel)) {
                                 .Ok(o) => move o
                                 .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
                             }
+                            WaveItemOutcome.Executed { out: move out }
                         }
-                        let _ = res_sink.send((wi, move req, move out))
+                        let _ = res_sink.send((wi, move req, move outcome))
                     }
                 })
             }
             for _ in 0..total_run {
-                let .Ok((wi, req, out)) = (try res_ch.recv()) else { break }
-                ordered[wi] = .Some(finish_tool_output(mut sess, req, move out, inbox, out_events, cancel))
+                let .Ok((wi, req, outcome)) = (try res_ch.recv()) else { break }
+                match move outcome {
+                    .Executed { out } => {
+                        ordered[wi] = .Some(finish_tool_output(mut sess, req, move out, inbox, out_events, cancel))
+                    }
+                    .SkippedCancelled => {
+                        ordered[wi] = .Some(refuse_call(req, "cancelled", CANCELLED_CALL, out_events))
+                    }
+                    .NeedsManualApproval => {
+                        deferred_prepared.push((wi, move req))
+                    }
+                }
             }
             for w in move workers {
                 let _ = std.tasks.Task.join(move w)
+            }
+        }
+    }
+
+    // Handle any calls deferred by a mid-wave switch to Manual mode in original request order.
+    for wi in 0..wave_len {
+        for item in deferred_prepared {
+            if item.0 == wi {
+                ordered[wi] = .Some(run_prepared_tool_call(mut sess, item.1.clone(), inbox, out_events, cancel, live_mode))
+            }
+        }
+        for item in deferred_unprepared {
+            if item.0 == wi {
+                ordered[wi] = .Some(run_unwrapped_tool_call(mut sess, item.1.clone(), inbox, out_events, cancel, live_mode))
             }
         }
     }

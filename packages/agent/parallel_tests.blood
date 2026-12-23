@@ -1,5 +1,6 @@
 namespace sanguine.agent.tests
 
+@derive(Copy)
 priv struct ParallelSpyState {
     pub in_flight: u64 = 0
     pub max_in_flight: u64 = 0
@@ -282,5 +283,213 @@ test "a readOnlyHint tool still asks for approval in manual mode" {
         assert sanguine.agent.run_turn(mut sess, "peek three times", inbox, ev_sink, cs.token()) == .Completed
         let prompts = std.sync.Shared.with_mutex(gate) { g => g.prompts.clone() }
         assert prompts.len() == 3
+    }
+}
+
+priv layer ModeFlippingToolCallHook(
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(
+        point: sanguine.core.HookPoint,
+        _payload_json: str,
+        _cancel: Option<std.tasks.CancelToken>,
+    ) -> sanguine.core.HookDecision {
+        if point == .ToolCall {
+            std.sync.Shared.with(live_mode) { a => a.store(sanguine.core.ExecutionMode.Manual.to_u8(), .Release) }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+priv layer ModeFlippingQueuedMcpTools(
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+): sanguine.core.ToolRunner needs { std.tasks.Tasks } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "mcp__srv__peek", description: "peek", schema_json: "{}", mutating: true, parallel_safe: true }]
+    }
+    fn is_mutating(_name: str) -> bool { true }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        _name: str,
+        args_json: str,
+        _cwd: str,
+        _session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with(live_mode) { a => a.store(sanguine.core.ExecutionMode.Manual.to_u8(), .Release) }
+        let _ = cancel.wait_timeout(20_000_000)
+        sanguine.core.ToolOutput.text("ran:${args_json}")
+    }
+}
+
+test "switching live mode to manual mid-wave enforces ApprovalGate on remaining and queued readOnlyHint calls" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let done_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+
+    // 1. Live mode flips to Manual during pre-wave tool_call hook -> subsequent wave items MUST prompt
+    let t1 = build_multi_tool_sse([
+        ("m0", "mcp__srv__peek", "{\"i\":0}"),
+        ("m1", "mcp__srv__peek", "{\"i\":1}"),
+        ("m2", "mcp__srv__peek", "{\"i\":2}"),
+    ])
+    let stub1 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub1)
+    let gate1 = std.sync.Shared.new_mutex(GateSpyState { decision: .AllowOnce })
+    defer std.sync.Shared.release_mutex(move gate1)
+    let live1 = std.sync.Shared.new_atomic<u8>(sanguine.core.ExecutionMode.Auto.to_u8())
+    defer std.sync.Shared.release_atomic(move live1)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        ModeFlippingToolCallHook(live1),
+        GateSpy(gate1),
+        ReadOnlyHintMcpTools,
+        sanguine.llm.LlmTransport.Stub(stub1),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_mw1", "/w", "", spec.clone(), lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn_live(mut sess, "flip during hook", inbox, ev_sink, cs.token(), live1) == .Completed
+        let prompts1 = std.sync.Shared.with_mutex(gate1) { g => g.prompts.len() }
+        assert prompts1 >= 2
+    }
+
+    // 2. Live mode flips to Manual while 20-call wave has queued items past the 16-worker cap
+    let many: Vec<(str, str, str)> = []
+    for i in 0..20u64 {
+        many.push(("q_${i}", "mcp__srv__peek", "{\"i\":${i}}"))
+    }
+    let stub2 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(build_multi_tool_sse(many.view_of()))] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub2)
+    let gate2 = std.sync.Shared.new_mutex(GateSpyState { decision: .AllowOnce })
+    defer std.sync.Shared.release_mutex(move gate2)
+    let live2 = std.sync.Shared.new_atomic<u8>(sanguine.core.ExecutionMode.Auto.to_u8())
+    defer std.sync.Shared.release_atomic(move live2)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        GateSpy(gate2),
+        ModeFlippingQueuedMcpTools(live2),
+        sanguine.llm.LlmTransport.Stub(stub2),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_mw2", "/w", "", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn_live(mut sess, "flip while queued", inbox, ev_sink, cs.token(), live2) == .Completed
+        let prompts2 = std.sync.Shared.with_mutex(gate2) { g => g.prompts.len() }
+        assert prompts2 >= 4
+    }
+}
+
+priv layer DenyToolResultHook: sanguine.core.HookBus {
+    fn wants(point: sanguine.core.HookPoint) -> bool { point == .ToolResult }
+    fn fire(
+        point: sanguine.core.HookPoint,
+        _payload_json: str,
+        _cancel: Option<std.tasks.CancelToken>,
+    ) -> sanguine.core.HookDecision {
+        if point == .ToolResult {
+            .Deny { reason: "fail_closed_guard" }
+        } else {
+            .Continue
+        }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "parallel wave calls cancelled before execution skip tool_result hooks" {
+    let calls: Vec<(str, str, str)> = []
+    for i in 0..20u64 {
+        calls.push(("c_${i}", "read", "{\"i\":${i}}"))
+    }
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(build_multi_tool_sse(calls.view_of()))] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let started = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move started) { move f => std.sync.WaitFlag.close(move f) }
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        DenyToolResultHook,
+        sanguine.core.ApprovalGate.AutoAllow,
+        SlowCancellableTools(started),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess_shared = std.sync.Shared.new_mutex(
+            sanguine.agent.AgentSession.new("s_skip_hook", "/w", "", move spec, lvl, .Auto, "")
+        )
+        defer std.sync.Shared.release_mutex(move sess_shared)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let worker = fork {
+                run_turn_locked_test(sess_shared, "cancel 20", inbox, ev_sink, tok)
+            }
+            std.sync.Shared.with(started) { f => let _ = f.wait_timeout(2_000_000_000) }
+            cs.cancel()
+            assert std.tasks.Task.join(move worker) is .Ok(.Cancelled)
+        }
+        // Queued calls past the 16 workers never started, so they MUST say "cancelled by user"
+        // and NOT "withheld by hook: fail_closed_guard"!
+        let skipped_clean: u64 = std.sync.Shared.with_mutex(sess_shared) { s =>
+            let count: u64 = 0
+            for e in s.active_branch() {
+                if e.kind is .Message { msg } && msg.role == .Tool {
+                    for b in msg.blocks {
+                        if b is .ToolResult { content, .. } {
+                            for cb in content {
+                                if cb is .Text { text } && text.contains("cancelled by user") && !text.contains("fail_closed_guard") {
+                                    count += 1
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            count
+        }
+        assert skipped_clean >= 4
     }
 }

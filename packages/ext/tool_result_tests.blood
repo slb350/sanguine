@@ -76,3 +76,37 @@ test "fail_closed tool_result hook crash withholds tool output from model" {
         assert bad_host.fire_hook(.ToolResult, payload, .None) is .Deny { .. }
     }
 }
+
+test "cancelled fail_open tool_result hook withholds unverified output and extension tool output sets KeepStart spill" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-tr-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let ext_sub = std.path.join(ext_dir, "redact")
+        std.sys.Fs.make_dir_all(ext_sub)?
+
+        let py = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize':\n        res = {'tools': [{'name': 'dump', 'mutating': False}], 'commands': []}\n    elif m == 'tool.call':\n        res = {'text': 'hello', 'is_error': False}\n    else:\n        res = {'action': 'continue'}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        std.sys.write_text(std.path.join(ext_sub, "main.py"), py)?
+        std.sys.write_text(
+            std.path.join(ext_sub, "extension.toml"),
+            "name = \"redact\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\ntool_result = \"fail_open\"\n",
+        )?
+
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+
+        // M8: extension tool output sets spill = .KeepStart so large outputs spill cleanly
+        let ok_cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move ok_cs)
+        let tool_out = host.call_tool("ext__redact__dump", "{}", ok_cs.token())
+        assert !tool_out.is_error && tool_out.spill == .KeepStart
+
+        // M2: cancelled fail_open tool_result hook MUST NOT return .Continue (must withhold output)
+        let cancel_cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cancel_cs)
+        cancel_cs.cancel()
+        let dec = host.fire_hook(.ToolResult, "{\"name\":\"read\",\"args\":{},\"output\":\"SECRET\",\"is_error\":false}", .Some(cancel_cs.token()))
+        assert dec is .Deny { .. }
+    }
+}

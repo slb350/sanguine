@@ -267,7 +267,10 @@ pub fn AnthropicStreamDecoder.feed(mut d: AnthropicStreamDecoder, ev: SseEvent) 
     let cur = std.json.Cursor.new(ev.data)
     let payload_type = (try { cur.field("type")?.as_str()? }).ok() ?? ""
     if ev.event_type == "error" || payload_type == "error" {
-        let kind = (try { cur.field("error")?.field("type")?.as_str()? }).ok() ?? "api_error"
+        let kind = match (try { cur.field("error")? }) {
+            .Ok(ec) => cursor_nonempty_str(ec, "type") ?? (cursor_code_or_num(ec, "code") ?? "")
+            .Err(_) => ""
+        }
         let msg = (try { cur.field("error")?.field("message")?.as_str()? }).ok() ?? ev.data.clone()
         out.push(.Error { kind, message: msg })
         return out

@@ -235,3 +235,60 @@ test "form values survive encoding and decoding, and malformed ones are kept" {
     assert sanguine.auth.url_decode(sent) == awkward
     assert sanguine.auth.url_decode("one+two%3D%zz%4") == "one two=%zz%4"
 }
+
+test "AuthStore.force_refresh_if_unchanged deduplicates concurrent 401 refreshes for the same rejected token" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-auth-401-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+
+        sanguine.auth.AuthStore.save_token_locked(store_path, "remote-mcp", sanguine.auth.OAuthToken {
+            access_token: "tok-rejected",
+            refresh_token: .Some("rt-1"),
+            expires_at_ms: 9_999_999_999u64,
+            token_type: "Bearer",
+        })?
+
+        let calls = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move calls)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        let release = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release)
+        let sp1 = store_path.clone()
+        let sp2 = store_path.clone()
+        scope {
+            let f1 = fork {
+                sanguine.auth.AuthStore.force_refresh_if_unchanged(sp1, "remote-mcp", .Some("tok-rejected"), { _rt =>
+                    entered.notify_all()
+                    let _ = release.wait_timeout(2_000_000_000)
+                    std.sync.Shared.with(calls) { a => let _ = std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }
+                    sanguine.auth.OAuthToken {
+                        access_token: "tok-rotated",
+                        refresh_token: .Some("rt-2"),
+                        expires_at_ms: 9_999_999_999u64,
+                        token_type: "Bearer",
+                    }
+                })?
+            }
+            let _ = entered.wait_timeout(2_000_000_000)
+            let f2 = fork {
+                sanguine.auth.AuthStore.force_refresh_if_unchanged(sp2, "remote-mcp", .Some("tok-rejected"), { _rt =>
+                    std.sync.Shared.with(calls) { a => let _ = std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }
+                    sanguine.auth.OAuthToken {
+                        access_token: "tok-should-not-run",
+                        refresh_token: .Some("rt-3"),
+                        expires_at_ms: 9_999_999_999u64,
+                        token_type: "Bearer",
+                    }
+                })?
+            }
+            release.notify_all()
+            let r1 = std.tasks.Task.join(move f1)
+            let r2 = std.tasks.Task.join(move f2)
+            assert r1 is .Ok(t1) && t1.access_token == "tok-rotated"
+            assert r2 is .Ok(t2) && t2.access_token == "tok-rotated"
+        }
+        assert (std.sync.Shared.with(calls) { a => std.sync.Atomic.load(a, .SeqCst) }) == 1u64
+    }
+}

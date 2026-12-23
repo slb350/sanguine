@@ -216,13 +216,16 @@ pub fn AuthStore.remove_token_locked(
 }
 
 /// Refreshes `provider`'s token under an exclusive lock on `<store_path>.lock`, so concurrent
-/// processes can't both spend a rotating refresh token. With `skip_if_fresh_at`, a token still valid
-/// at that time (less a 60 s leeway) is returned as it is. Keeps the old refresh token when the
-/// server sends no new one.
+/// processes or parallel HTTP workers can't both spend a rotating refresh token.
+/// - With `skip_if_fresh_at`, a token still valid at that time (less a 60 s leeway) is returned.
+/// - With `rejected_access_token`, if another concurrent caller already rotated the stored token
+///   to a different `access_token`, that fresh token is returned without another network refresh.
+/// Keeps the old refresh token when the server sends no new one.
 priv fn refresh_locked(
     store_path: str,
     provider: str,
     skip_if_fresh_at: Option<u64>,
+    rejected_access_token: Option<str>,
     refresh_fn: |str| -> OAuthToken fails E,
 ) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
     ensure_parent_dir(store_path)?
@@ -249,6 +252,9 @@ priv fn refresh_locked(
             return cur
         }
     }
+    if rejected_access_token is .Some(rejected) && !rejected.is_empty() && cur.access_token != rejected {
+        return cur
+    }
     let .Some(rt) = cur.refresh_token else {
         fail AuthError.OAuth { message: "OAuth token for `$provider` needs refreshing but has no refresh_token; run `sanguine auth login $provider`" }
     }
@@ -268,7 +274,7 @@ pub fn AuthStore.refresh_if_expired(
     now_ms: u64,
     refresh_fn: |str| -> OAuthToken fails E,
 ) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
-    refresh_locked(store_path, provider, .Some(now_ms), refresh_fn)?
+    refresh_locked(store_path, provider, .Some(now_ms), .None, refresh_fn)?
 }
 
 /// Refreshes the stored token whatever its expiry, for a server that answered 401.
@@ -277,5 +283,16 @@ pub fn AuthStore.force_refresh(
     provider: str,
     refresh_fn: |str| -> OAuthToken fails E,
 ) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
-    refresh_locked(store_path, provider, .None, refresh_fn)?
+    refresh_locked(store_path, provider, .None, .None, refresh_fn)?
+}
+
+/// Refreshes the stored token only if the stored `access_token` still equals `rejected_access_token`.
+/// Concurrent 401 retries that wait behind the first refresh immediately reuse the newly rotated token.
+pub fn AuthStore.force_refresh_if_unchanged(
+    store_path: str,
+    provider: str,
+    rejected_access_token: Option<str>,
+    refresh_fn: |str| -> OAuthToken fails E,
+) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
+    refresh_locked(store_path, provider, .None, rejected_access_token, refresh_fn)?
 }

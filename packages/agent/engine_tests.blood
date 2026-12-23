@@ -525,3 +525,52 @@ test "model step aborts retry backoff promptly when cancel token fires" {
         assert reqs == 1 && elapsed_ms < 2_000
     }
 }
+
+test "model step redacts api key echoed inside retry status notices" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let secret = "sk-super-secret-key-99999"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse {
+            error: .Some(.HttpStatus {
+                status: 429u16,
+                body: "{\"error\":{\"code\":\"rate_limit_${secret}\"}}",
+                retry_after: .Some("0"),
+                error_code: .Some("rate_limit_${secret}"),
+            }),
+        },
+        sanguine.llm.StubResponse { chunks: [bytes_of(ok_sse)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_redact", "/w", "/sessions/s_redact.jsonl", spec, lvl, .Auto, secret)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn(mut sess, "hi", inbox, ev_sink, cs.token()) == .Completed
+        let saw_notice = false
+        while ev_ch.try_recv() is .Ok(ev) {
+            if ev is .StatusNotice { text } {
+                saw_notice = true
+                assert !text.contains(secret) && text.contains("[REDACTED]")
+            }
+        }
+        assert saw_notice
+    }
+}

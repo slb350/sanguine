@@ -1,0 +1,318 @@
+namespace sanguine.llm
+
+priv const MAX_PARSE_SECS: u64 = 10_000_000_000
+
+priv fn cursor_nonempty_str(cur: std.json.Cursor, key: str) -> Option<str> {
+    if (try { cur.field(key)?.as_str()? }) is .Ok(s) {
+        let t = s.trim()
+        if !t.is_empty() {
+            return .Some(t)
+        }
+    }
+    .None
+}
+
+priv fn cursor_code_or_num(cur: std.json.Cursor, key: str) -> Option<str> {
+    if cursor_nonempty_str(cur, key) is .Some(s) {
+        return .Some(s)
+    }
+    if (try { cur.field(key)?.as_u64()? }) is .Ok(n) && n > 0u64 {
+        return .Some(std.text.show(n))
+    }
+    .None
+}
+
+priv fn is_structured_error_code(raw: str) -> bool {
+    let t = raw.trim()
+    if t.is_empty() || t.len() > 64 {
+        return false
+    }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+            || b == ':'
+            || b == '/'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_zai_quota_code_u64(n: u64) -> bool {
+    n == 1113u64
+        || (n >= 1308u64 && n <= 1310u64)
+        || (n >= 1316u64 && n <= 1321u64)
+}
+
+priv fn is_zai_quota_code(code: str) -> bool {
+    match parse_ascii_u64(code) {
+        .Some(n) => is_zai_quota_code_u64(n)
+        .None => false
+    }
+}
+
+/// Unwraps either a root JSON object `{...}` or Gemini's 1-element streaming error array `[{...}]`
+/// into an owned JSON object string.
+priv fn unwrap_json_error_str(body: str) -> Option<str> {
+    let trimmed = body.trim()
+    if trimmed.starts_with("{") {
+        return .Some(trimmed)
+    }
+    if trimmed.starts_with("[") {
+        let arr = std.json.Cursor.new(trimmed)
+        if (try { arr.next_elem()? }) is .Ok(.Some(elem)) {
+            if (try { std.text.from_utf8_lossy(elem.raw()?) }) is .Ok(raw) {
+                let t = raw.trim()
+                if t.starts_with("{") {
+                    return .Some(t)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Extracts a provider error code/type/status string from a JSON error body (object or Gemini
+/// streaming 1-element array). Numeric HTTP status codes like Gemini's `429` are skipped in favor
+/// of string fields (`error.type`, `error.status`), while Z.ai numeric quota codes (`1113`,
+/// `1308`-`1310`, `1316`-`1321`) are preserved. Free-form prose in `"error": "..."` is ignored.
+pub fn extract_provider_error_code(body: str) -> Option<str> {
+    let .Some(root) = unwrap_json_error_str(body) else {
+        return .None
+    }
+    let cur = std.json.Cursor.new(root)
+    if (try { cur.field("error")? }) is .Ok(err_cur) {
+        if cursor_nonempty_str(err_cur, "code") is .Some(c) { return .Some(c) }
+        if cursor_nonempty_str(err_cur, "type") is .Some(t) { return .Some(t) }
+        if cursor_nonempty_str(err_cur, "status") is .Some(st) { return .Some(st) }
+        if (try { err_cur.as_str()? }) is .Ok(s) {
+            let t = s.trim()
+            if is_structured_error_code(t) { return .Some(t) }
+        }
+        if (try { err_cur.field("code")?.as_u64()? }) is .Ok(n) && is_zai_quota_code_u64(n) {
+            return .Some(std.text.show(n))
+        }
+    }
+    if cursor_nonempty_str(cur, "code") is .Some(c) { return .Some(c) }
+    if cursor_nonempty_str(cur, "type") is .Some(t) { return .Some(t) }
+    if cursor_nonempty_str(cur, "status") is .Some(st) { return .Some(st) }
+    if (try { cur.field("code")?.as_u64()? }) is .Ok(n) && is_zai_quota_code_u64(n) {
+        return .Some(std.text.show(n))
+    }
+    .None
+}
+
+/// Detects Gemini hard-quota errors (daily `QuotaFailure` `quotaId` or `limit: 0`) that should
+/// stop immediately rather than burning retries.
+priv fn is_gemini_hard_quota_body(body: str) -> bool {
+    let .Some(root) = unwrap_json_error_str(body) else {
+        return false
+    }
+    let cur = std.json.Cursor.new(root)
+    let .Ok(err_cur) = (try { cur.field("error")? }) else {
+        return false
+    }
+    if (try { err_cur.field("message")?.as_str()? }) is .Ok(msg) {
+        if std.text.ascii_lower_str(msg).contains("limit: 0") {
+            return true
+        }
+    }
+    if (try { err_cur.field("details")? }) is .Ok(details) {
+        while (try { details.next_elem()? }) is .Ok(.Some(elem)) {
+            let ty = (try { elem.field("@type")?.as_str()? }).ok() ?? ""
+            if ty.contains("QuotaFailure") {
+                if (try { elem.field("violations")? }) is .Ok(viols) {
+                    while (try { viols.next_elem()? }) is .Ok(.Some(v)) {
+                        let qid = std.text.ascii_lower_str((try { v.field("quotaId")?.as_str()? }).ok() ?? "")
+                        if qid.contains("perday") || qid.contains("daily") {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn parse_ascii_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (MAX_PARSE_SECS - d) / 10u64 {
+            acc = MAX_PARSE_SECS
+        } else {
+            acc = acc * 10u64 + d
+        }
+    }
+    .Some(acc)
+}
+
+priv fn parse_protobuf_duration_ms(raw: str) -> Option<u64> {
+    let t = raw.trim()
+    if t.len() < 2 || !t.ends_with("s") {
+        return .None
+    }
+    let num = t[0..t.len() - 1]
+    let dot: Option<u64> = for i in 0..num.len() {
+        if num.byte(i) == '.' { break .Some(i) }
+    } else {
+        .None
+    }
+    let sec_str = match dot {
+        .Some(pos) => num[0..pos].clone()
+        .None => num.clone()
+    }
+    let frac_str = match dot {
+        .Some(pos) => if pos + 1 < num.len() { num[pos + 1..num.len()].clone() } else { "" }
+        .None => ""
+    }
+    let .Some(secs) = parse_ascii_u64(sec_str) else { return .None }
+    let frac_ms: u64 = 0
+    if !frac_str.is_empty() {
+        let scale: u64 = 100
+        let extra_nonzero = false
+        for i in 0..frac_str.len() {
+            let b = frac_str.byte(i)
+            if b < '0' || b > '9' { return .None }
+            let d = (b - '0').to_u64()
+            if scale > 0 {
+                frac_ms += d * scale
+                scale = scale / 10u64
+            } else if d > 0 {
+                extra_nonzero = true
+            }
+        }
+        if extra_nonzero {
+            frac_ms += 1u64
+        }
+    }
+    .Some(secs * 1000u64 + frac_ms)
+}
+
+/// Parses a Gemini `google.rpc.RetryInfo` `retryDelay` duration from a JSON error body (object or
+/// Gemini streaming 1-element array).
+pub fn body_retry_delay_ms(body: str) -> Option<u64> {
+    let .Some(root) = unwrap_json_error_str(body) else {
+        return .None
+    }
+    let cur = std.json.Cursor.new(root)
+    let .Ok(details) = (try { cur.field("error")?.field("details")? }) else {
+        return .None
+    }
+    while (try { details.next_elem()? }) is .Ok(.Some(elem)) {
+        let ty = (try { elem.field("@type")?.as_str()? }).ok() ?? ""
+        if ty.contains("RetryInfo") {
+            if (try { elem.field("retryDelay")?.as_str()? }) is .Ok(delay_raw) {
+                if parse_protobuf_duration_ms(delay_raw) is .Some(ms) {
+                    return .Some(ms)
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_month(mon: str) -> Option<u64> {
+    match mon {
+        "Jan" => .Some(1u64)
+        "Feb" => .Some(2u64)
+        "Mar" => .Some(3u64)
+        "Apr" => .Some(4u64)
+        "May" => .Some(5u64)
+        "Jun" => .Some(6u64)
+        "Jul" => .Some(7u64)
+        "Aug" => .Some(8u64)
+        "Sep" => .Some(9u64)
+        "Oct" => .Some(10u64)
+        "Nov" => .Some(11u64)
+        "Dec" => .Some(12u64)
+        _ => .None
+    }
+}
+
+priv fn is_valid_dow(dow: str) -> bool {
+    dow == "Mon," || dow == "Tue," || dow == "Wed," || dow == "Thu,"
+        || dow == "Fri," || dow == "Sat," || dow == "Sun,"
+}
+
+priv fn days_in_month(year: u64, month: u64) -> u64 {
+    match month {
+        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        2u64 => if (year % 4u64 == 0 && year % 100u64 != 0) || year % 400u64 == 0 { 29u64 } else { 28u64 }
+        _ => 0u64
+    }
+}
+
+/// Days since 1970-01-01 using Howard Hinnant's civil calendar algorithm (`year >= 1970`).
+priv fn unix_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
+    let y: i64 = year.to_i64() - (if month <= 2u64 { 1i64 } else { 0i64 })
+    let era: i64 = y / 400i64
+    let yoe: u64 = (y - era * 400i64).to_u64()
+    let mp: u64 = if month > 2u64 { month - 3u64 } else { month + 9u64 }
+    let doy: u64 = (153u64 * mp + 2u64) / 5u64 + day - 1u64
+    let doe: u64 = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
+    let total: i64 = era * 146097i64 + doe.to_i64() - 719468i64
+    if total <= 0i64 { 0u64 } else { total.to_u64() }
+}
+
+priv fn parse_imf_fixdate_ms(raw: str, now_wall_ms: u64) -> Option<u64> {
+    let parts: Vec<str> = []
+    for tok in raw.split(" ") {
+        if !tok.is_empty() {
+            parts.push(tok.clone())
+        }
+    }
+    if parts.len() != 6 || parts[5] != "GMT" || !is_valid_dow(parts[0]) {
+        return .None
+    }
+    if parts[1].len() != 2 || parts[3].len() != 4 || parts[4].len() != 8 {
+        return .None
+    }
+    let .Some(day) = parse_ascii_u64(parts[1]) else { return .None }
+    let .Some(month) = parse_month(parts[2]) else { return .None }
+    let .Some(year) = parse_ascii_u64(parts[3]) else { return .None }
+    if year < 1970u64 || day < 1u64 || day > days_in_month(year, month) {
+        return .None
+    }
+    let hms = parts[4]
+    if hms.byte(2) != ':' || hms.byte(5) != ':' {
+        return .None
+    }
+    let .Some(hh) = parse_ascii_u64(hms[0..2]) else { return .None }
+    let .Some(mm) = parse_ascii_u64(hms[3..5]) else { return .None }
+    let .Some(ss) = parse_ascii_u64(hms[6..8]) else { return .None }
+    if hh > 23u64 || mm > 59u64 || ss > 60u64 {
+        return .None
+    }
+    let days = unix_days_from_civil(year, month, day)
+    let target_secs = days * 86_400u64 + hh * 3_600u64 + mm * 60u64 + ss
+    let target_ms = target_secs * 1000u64
+    if target_ms <= now_wall_ms {
+        .Some(0u64)
+    } else {
+        .Some(target_ms - now_wall_ms)
+    }
+}
+
+/// Parses an HTTP `Retry-After` header value: integer delta-seconds or RFC 9110 IMF-fixdate.
+pub fn parse_retry_after_ms(raw: str, now_wall_ms: u64) -> Option<u64> {
+    let t = raw.trim()
+    if t.is_empty() {
+        return .None
+    }
+    if parse_ascii_u64(t) is .Some(secs) {
+        return .Some(secs * 1000u64)
+    }
+    parse_imf_fixdate_ms(t, now_wall_ms)
+}

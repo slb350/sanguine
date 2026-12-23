@@ -16,12 +16,92 @@ pub enum SpillPolicy {
     KeepEnd
 }
 
+/// Validated image bytes held in memory until `tool_result` hooks finish, so a `Deny` or
+/// `ReplaceOutput` hook prevents any unapproved image bytes from being written to `ArtifactStore`.
+@derive(Eq)
+pub struct PendingImage {
+    pub media_type: ImageMediaType
+    pub width: u32
+    pub height: u32
+    pub bytes: Vec<u8>
+    pub insert_at: u64 = 0u64
+}
+
+impl std.Show for PendingImage {
+    fn show(p: PendingImage, mut s: str) {
+        s.push("PendingImage { media_type: ")
+        s.push(p.media_type.mime())
+        s.push(", width: ")
+        s.push(std.text.show(p.width))
+        s.push(", height: ")
+        s.push(std.text.show(p.height))
+        s.push(", bytes: ")
+        s.push(std.text.show(p.bytes.len()))
+        s.push(" }")
+    }
+}
+
 @derive(Eq, Show)
 pub struct ToolOutput {
     pub blocks: Vec<ContentBlock>
     pub is_error: bool = false
     pub diff_preview: Option<str> = .None
     pub spill: SpillPolicy = .Never
+    pub pending_images: Vec<PendingImage> = []
+}
+
+/// Persists all `pending_images` to `ArtifactStore` and splices `.Image` blocks into `blocks` at
+/// their original positions. Called strictly AFTER `tool_result` hooks approve the output.
+pub fn ToolOutput.commit_pending_images(
+    move out: ToolOutput,
+    session_id: str,
+) -> ToolOutput needs { ArtifactStore } {
+    if out.pending_images.is_empty() {
+        return out
+    }
+    let ToolOutput { blocks, is_error, diff_preview, spill, pending_images } = move out
+    let merged: Vec<ContentBlock> = []
+    let next_img: u64 = 0
+    for bi in 0..blocks.len() {
+        while next_img < pending_images.len() && pending_images[next_img].insert_at <= bi {
+            let img = pending_images[next_img]
+            match (try ArtifactStore.put_bytes(session_id, img.media_type.ext(), img.bytes.view_of())) {
+                .Ok(artifact_id) => merged.push(.Image {
+                    media_type: img.media_type,
+                    artifact_id,
+                    width: img.width,
+                    height: img.height,
+                })
+                .Err(_) => merged.push(.Text {
+                    text: "[image ${img.media_type.mime()} ${img.width}x${img.height} omitted: failed to store artifact]",
+                })
+            }
+            next_img += 1
+        }
+        merged.push(blocks[bi].clone())
+    }
+    while next_img < pending_images.len() {
+        let img = pending_images[next_img]
+        match (try ArtifactStore.put_bytes(session_id, img.media_type.ext(), img.bytes.view_of())) {
+            .Ok(artifact_id) => merged.push(.Image {
+                media_type: img.media_type,
+                artifact_id,
+                width: img.width,
+                height: img.height,
+            })
+            .Err(_) => merged.push(.Text {
+                text: "[image ${img.media_type.mime()} ${img.width}x${img.height} omitted: failed to store artifact]",
+            })
+        }
+        next_img += 1
+    }
+    ToolOutput {
+        blocks: move merged,
+        is_error,
+        diff_preview,
+        spill,
+        pending_images: [],
+    }
 }
 
 pub fn ToolOutput.text(text: str) -> ToolOutput {

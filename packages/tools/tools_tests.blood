@@ -19,7 +19,9 @@ test "read slices line ranges, attaches PNG image via ArtifactStore, and refuses
         let r1 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":2}")
         assert !r1.is_error && r1.first_text() == "l2\nl3\n"
         std.sys.Fs.write("/w/img.png", minimal_1x1_png())?
-        let r2 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"img.png\"}")
+        let r2_raw = sanguine.tools.run_read("/w", "s1", "{\"path\":\"img.png\"}")
+        assert !r2_raw.is_error && r2_raw.blocks.is_empty() && r2_raw.pending_images.len() == 1
+        let r2 = r2_raw.commit_pending_images("s1")
         assert !r2.is_error && r2.blocks.len() == 1
         assert r2.blocks[0] is .Image { media_type: .Png, width: 1u32, height: 1u32, .. }
         std.sys.Fs.write("/w/bin.dat", [0x00u8, 0x01u8, 0x02u8, 0xffu8])?
@@ -227,7 +229,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0xffu8, 0xd9u8,
         ]
         std.sys.Fs.write("/img/sof1.jpg", jpg_sof1)?
-        let r_j1 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"sof1.jpg\"}")
+        let r_j1 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"sof1.jpg\"}").commit_pending_images("s1")
         assert !r_j1.is_error && r_j1.blocks.len() == 1
         assert r_j1.blocks[0] is .Image { media_type: .Jpeg, width: 640u32, height: 480u32, .. }
 
@@ -241,7 +243,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0xffu8, 0xd9u8,
         ]
         std.sys.Fs.write("/img/sof3.jpg", jpg_sof3)?
-        let r_j3 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"sof3.jpg\"}")
+        let r_j3 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"sof3.jpg\"}").commit_pending_images("s1")
         assert !r_j3.is_error && r_j3.blocks.len() == 1
         assert r_j3.blocks[0] is .Image { media_type: .Jpeg, width: 320u32, height: 240u32, .. }
 
@@ -258,7 +260,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0xc8u8, 0x40u8, // 0x40C8 & 0x3FFF = 0x00C8 = 200
         ]
         std.sys.Fs.write("/img/lossy.webp", webp_vp8)?
-        let r_w1 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"lossy.webp\"}")
+        let r_w1 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"lossy.webp\"}").commit_pending_images("s1")
         assert !r_w1.is_error && r_w1.blocks.len() == 1
         assert r_w1.blocks[0] is .Image { media_type: .Webp, width: 300u32, height: 200u32, .. }
 
@@ -274,7 +276,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0x63u8, 0x40u8, 0x0cu8, 0x00u8,
         ]
         std.sys.Fs.write("/img/lossless.webp", webp_vp8l)?
-        let r_w2 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"lossless.webp\"}")
+        let r_w2 = sanguine.tools.run_read("/img", "s1", "{\"path\":\"lossless.webp\"}").commit_pending_images("s1")
         assert !r_w2.is_error && r_w2.blocks.len() == 1
         assert r_w2.blocks[0] is .Image { media_type: .Webp, width: 100u32, height: 50u32, .. }
 
@@ -285,7 +287,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0x00u8, 0x00u8, 0x00u8, 0x99u8, 0x00u8, 0x00u8, 0x00u8, 0x88u8,
         ]
         std.sys.Fs.write("/img/badchunk.png", bad_png_chunk)?
-        let r_bp = sanguine.tools.run_read("/img", "s1", "{\"path\":\"badchunk.png\"}")
+        let r_bp = sanguine.tools.run_read("/img", "s1", "{\"path\":\"badchunk.png\"}").commit_pending_images("s1")
         assert !r_bp.is_error && r_bp.blocks[0] is .Image { media_type: .Png, width: 0u32, height: 0u32, .. }
 
         // 7. WebP VP8 interframe (bit 0 of byte 20 == 1) must NOT parse keyframe dimensions
@@ -301,7 +303,7 @@ test "read validates full 8-byte PNG signature, JPEG fill bytes and SOF1-3, and 
             0xc8u8, 0x40u8,
         ]
         std.sys.Fs.write("/img/inter.webp", webp_inter)?
-        let r_wi = sanguine.tools.run_read("/img", "s1", "{\"path\":\"inter.webp\"}")
+        let r_wi = sanguine.tools.run_read("/img", "s1", "{\"path\":\"inter.webp\"}").commit_pending_images("s1")
         assert !r_wi.is_error && r_wi.blocks[0] is .Image { media_type: .Webp, width: 0u32, height: 0u32, .. }
     }
 }
@@ -452,5 +454,41 @@ test "run_read_artifact reloads image artifact as ContentBlock.Image and rejects
         assert trav.is_error
         let miss = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":\"does_not_exist.txt\"}")
         assert miss.is_error
+    }
+}
+
+priv layer RefusingArtifacts: sanguine.core.ArtifactStore {
+    fn put_bytes(_session_id: str, _ext: str, _data: [u8]) -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: .Other { code: 13i32 }, path: "/artifacts" }
+    }
+    fn get_bytes(_session_id: str, _artifact_id: str) -> Vec<u8> fails { std.sys.IoError, NotFound } {
+        fail NotFound {}
+    }
+}
+
+test "run_read preserves missing final newline, defers image artifact persistence, and run_read_artifact strips artifact prefix" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        std.sys.Fs.make_dir_all("/w")?
+        // M7: File without trailing newline must NOT gain a synthetic '\n' at EOF
+        std.sys.write_text("/w/no_eof_nl.txt", "first\nsecond")?
+        let r_no_nl = sanguine.tools.run_read("/w", "s1", "{\"path\":\"no_eof_nl.txt\"}")
+        assert !r_no_nl.is_error && r_no_nl.first_text() == "first\nsecond"
+        let r_slice1 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"no_eof_nl.txt\",\"offset\":1,\"limit\":1}")
+        assert !r_slice1.is_error && r_slice1.first_text() == "first\n"
+        let r_slice2 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"no_eof_nl.txt\",\"offset\":2,\"limit\":1}")
+        assert !r_slice2.is_error && r_slice2.first_text() == "second"
+
+        // Carbon #7: run_read_artifact strips optional "artifact:" prefix
+        let aid = sanguine.core.ArtifactStore.put_bytes("s1", "txt", b"hello\nworld\n")?
+        let prefixed = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":${std.json.encode("artifact:${aid}")}}")
+        assert !prefixed.is_error && prefixed.first_text() == "hello\nworld\n"
+    }
+
+    // I3: run_read on a PNG MUST NOT persist to ArtifactStore before tool_result hooks run
+    provide { std.sys.MemFs, RefusingArtifacts } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/img.png", minimal_1x1_png())?
+        let r_img = sanguine.tools.run_read("/w", "s1", "{\"path\":\"img.png\"}")
+        assert !r_img.is_error
     }
 }

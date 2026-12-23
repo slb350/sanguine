@@ -248,9 +248,18 @@ pub fn OpenAiResponsesStreamDecoder.feed(
             _ => .Error { kind: typ, message: "the server ended the response early ($why)" }
         })
     } else if typ == "error" || typ == "response.failed" {
+        let kind = if (try { cur.field("error")? }) is .Ok(ec) {
+            cursor_code_or_num(ec, "code")
+                ?? (cursor_nonempty_str(ec, "type") ?? (cursor_nonempty_str(ec, "status") ?? ""))
+        } else if (try { cur.field("response")?.field("error")? }) is .Ok(ec) {
+            cursor_code_or_num(ec, "code")
+                ?? (cursor_nonempty_str(ec, "type") ?? (cursor_nonempty_str(ec, "status") ?? ""))
+        } else {
+            ""
+        }
         let emsg = (try { cur.field("error")?.field("message")?.as_str()? }).ok()
             ?? ((try { cur.field("response")?.field("error")?.field("message")?.as_str()? }).ok() ?? "Responses stream error")
-        out.push(.Error { kind: typ, message: emsg })
+        out.push(.Error { kind, message: emsg })
     }
     out
 }

@@ -11,7 +11,6 @@ priv fn call_mcp(
     std.sys.Clock,
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
-    sanguine.core.ArtifactStore,
 } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
@@ -68,8 +67,10 @@ test "mcp stdio client connects lazily and decodes CUA base64 PNG image tool out
             assert specs.len() == 3 && specs[0].name == "mcp__cua__screenshot"
             assert mgr.enabled_tool_specs().len() == 3
 
-            // CUA screenshot tool call returns text + Image hydrated into ArtifactStore
-            let out = call_mcp(mut mgr, "s_cua", "mcp__cua__screenshot", "{}")
+            // CUA screenshot tool call returns text + deferred PendingImage (persisted only on commit!)
+            let out_raw = call_mcp(mut mgr, "s_cua", "mcp__cua__screenshot", "{}")
+            assert !out_raw.is_error && out_raw.blocks.len() == 1 && out_raw.pending_images.len() == 1
+            let out = out_raw.commit_pending_images("s_cua")
             assert !out.is_error && out.blocks.len() == 2
             assert out.blocks[0] is .Text { text } && text.contains("16x16")
             match out.blocks[1] {
@@ -210,7 +211,7 @@ test "mcp handles >4 MiB base64 CUA screenshot, rejects corrupt/0x0 images, spil
             assert ewarns.is_empty() && mgr.enabled_tool_specs().len() == 4
 
             // 3.5 MiB PNG (~4.5 MiB base64) MUST succeed without hitting 4 MiB frame cap!
-            let shot = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_shot", "{}")
+            let shot = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_shot", "{}").commit_pending_images("s_adv")
             assert !shot.is_error && shot.blocks.len() == 1
             assert shot.blocks[0] is .Image { width: 1024u32, height: 768u32, .. }
 

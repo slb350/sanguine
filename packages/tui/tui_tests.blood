@@ -541,3 +541,15 @@ test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput b
     )
     assert esc_out == .DismissExtModal { exts: ["demo"] }
 }
+
+test "bash manual approval overlay clarifies script approval covers any arguments while unchanged" {
+    let st = sample_state()
+    st.approval = .Some(sanguine.tui.ApprovalQuestion {
+        id: 1u64,
+        tool: "bash",
+        args: "{\"command\":\"./scripts/check.sh --fast\"}",
+    })
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    assert app.text().contains("any args")
+}

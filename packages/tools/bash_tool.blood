@@ -89,7 +89,6 @@ pub fn run_bash_with_env(
     std.os.Libc,
     std.sys.Clock,
     std.tasks.Tasks,
-    sanguine.core.ArtifactStore,
 } {
     let cur = std.json.Cursor.new(args_json)
     let command = (try { cur.field("command")?.as_str()? }).ok() ?? ""
@@ -226,7 +225,6 @@ pub fn run_bash(
     std.os.Libc,
     std.sys.Clock,
     std.tasks.Tasks,
-    sanguine.core.ArtifactStore,
 } {
     let clean_env = capture_sanitized_env()
     run_bash_with_env(cwd, session_id, args_json, cancel, clean_env, DEFAULT_TERM_GRACE_MS)

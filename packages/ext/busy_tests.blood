@@ -224,3 +224,19 @@ test "Esc while extensions start gives up on the slow ones" {
         assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) is .Deny { .. }
     }
 }
+
+test "an awaited tool_result hook queued behind a cancelled call finishes or fails cleanly without breaking later calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-tr-behind-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 2500\n\n[hooks]\ntool_result = \"fail_closed\"\n", BUSY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
+        // Awaited tool_result hook queued behind cancelled 1s `nap` succeeds once `nap` yields!
+        let dec = host.fire_hook(.ToolResult, "{\"name\":\"read\",\"args\":{},\"output\":\"ok\",\"is_error\":false}", .None)
+        assert dec == .Continue
+        assert call(mut host, "ext__demo__mark", "{}").first_text() == "done"
+    }
+}

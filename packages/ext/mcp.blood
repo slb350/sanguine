@@ -294,7 +294,6 @@ pub fn McpManager.call_tool(
     std.sys.Clock,
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
-    sanguine.core.ArtifactStore,
 } {
     match m.prepare_tool_call(qualified_tool) {
         .Ok(plan) => execute_prepared_mcp_call(move plan, session_id, args_json, cancel)

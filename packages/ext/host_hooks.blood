@@ -1,0 +1,304 @@
+namespace sanguine.ext
+
+priv const HOOK_LOCK_POLL_NS: u64 = 10_000_000
+
+priv struct PreparedHookTarget {
+    priv ext_name: str
+    priv policy: FailurePolicy
+    priv timeout_ms: u64
+    priv conn: std.sync.Shared<std.sync.Mutex<LiveExtConn>>
+}
+
+pub struct PreparedHook {
+    priv blocked_reason: Option<str>
+    priv tool_owner: Option<str>
+    priv targets: Vec<PreparedHookTarget>
+    priv outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>
+}
+
+priv fn release_prepared_hook(move plan: PreparedHook) needs { std.sys.Process } {
+    let PreparedHook { targets, outbox, .. } = move plan
+    for t in move targets {
+        let PreparedHookTarget { conn, .. } = move t
+        release_ext_conn(move conn)
+    }
+    release_outbox(move outbox)
+}
+
+priv fn wait_hook_slice(cancel: Option<std.tasks.CancelToken>, ns: u64) needs { std.tasks.Tasks } {
+    match cancel {
+        .Some(tok) => { let _ = tok.wait_timeout(ns) }
+        .None => {
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let _ = cs.token().wait_timeout(ns)
+        }
+    }
+}
+
+priv enum HookCallOutcome {
+    AlreadyDead
+    Replied { raw: str }
+    Failed { err: RpcTransportError }
+}
+
+/// Acquires `conn` with `try_with_mutex` within `timeout_ms` (counting wait time against
+/// `timeout_ms` and honoring `cancel`), then executes `call_rpc` with the remaining budget.
+priv fn call_prepared_hook_target(
+    target: PreparedHookTarget,
+    params_json: str,
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
+    cancel: Option<std.tasks.CancelToken>,
+) -> HookCallOutcome needs { std.sys.Clock, std.tasks.Tasks } {
+    if call_cancelled(cancel) {
+        return .Failed { err: .Cancelled { message: "`${target.ext_name}` `hook.fire` cancelled: $NEVER_STARTED" } }
+    }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + target.timeout_ms * 1_000_000u64
+    loop {
+        if call_cancelled(cancel) {
+            return .Failed { err: .Cancelled { message: "`${target.ext_name}` `hook.fire` cancelled: $NEVER_STARTED" } }
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns {
+            return .Failed {
+                err: .Timeout {
+                    message: "extension `${target.ext_name}` stayed busy past its ${target.timeout_ms}ms hook timeout",
+                },
+            }
+        }
+        let rem_ms = (deadline_ns - now + 999_999u64) / 1_000_000u64
+        let locked: Option<HookCallOutcome> = std.sync.Shared.try_with_mutex(target.conn) { mut c =>
+            if !c.proc.alive {
+                HookCallOutcome.AlreadyDead
+            } else {
+                match (try call_rpc(mut c.proc, "hook.fire", params_json, rem_ms, outbox, cancel)) {
+                    .Ok(raw) => HookCallOutcome.Replied { raw }
+                    .Err(err) => HookCallOutcome.Failed { err }
+                }
+            }
+        }
+        if locked is .Some(res) {
+            return move res
+        }
+        let rem_ns = if deadline_ns > now { deadline_ns - now } else { 0u64 }
+        wait_hook_slice(cancel, std.num.min<u64>(rem_ns, HOOK_LOCK_POLL_NS))
+    }
+}
+
+/// Snapshots the hook targets and shared connection handles under the outer `ExtensionHost` lock
+/// so `execute_prepared_hook` can run completely outside the outer host mutex.
+pub fn ExtensionHost.prepare_hook(
+    h: ExtensionHost,
+    point: sanguine.core.HookPoint,
+    payload_json: str,
+) -> PreparedHook {
+    let hook = hook_point_name(point)
+    let blocked_reason: Option<str> = .None
+    if point == .ToolCall || point == .PreRequest || point == .ToolResult {
+        for fg in h.failed_guards {
+            if failed_guard_blocks(fg, hook) {
+                blocked_reason = .Some("fail-closed guard `${fg.name}` did not start cleanly (${fg.reason})")
+                break
+            }
+        }
+    }
+    let tool_owner: Option<str> = if point == .ToolResult {
+        let tname = (try { std.json.Cursor.new(payload_json).field("name")?.as_str()? }).ok() ?? ""
+        if tname.is_empty() {
+            .None
+        } else {
+            for e in h.exts {
+                if find_route(e.tool_routes.view_of(), tname) is .Some(_) {
+                    break .Some(e.manifest.name.clone())
+                }
+            } else {
+                .None
+            }
+        }
+    } else {
+        .None
+    }
+    let targets: Vec<PreparedHookTarget> = []
+    for e in h.exts {
+        if manifest_hook_policy(e.manifest, hook) is .Some(policy) {
+            targets.push(PreparedHookTarget {
+                ext_name: e.manifest.name.clone(),
+                policy,
+                timeout_ms: e.manifest.timeout_ms,
+                conn: e.conn.share(),
+            })
+        }
+    }
+    PreparedHook {
+        blocked_reason,
+        tool_owner,
+        targets: move targets,
+        outbox: h.outbox.share(),
+    }
+}
+
+priv fn await_prepared_group(
+    targets: [PreparedHookTarget],
+    move calls: Vec<Option<RpcCall>>,
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<Option<Result<str, RpcTransportError>>> needs { std.sys.Clock, std.tasks.Tasks } {
+    let results: Vec<Option<Result<str, RpcTransportError>>> = []
+    let open: u64 = 0
+    for c in calls {
+        results.push(.None)
+        if c is .Some(_) { open += 1 }
+    }
+    while open > 0 {
+        let wait_ns = if open == 1 { CANCEL_POLL_NS } else { GROUP_POLL_NS }
+        for i in 0..targets.len() {
+            let .Some(call) = calls[i].clone() else { continue }
+            let got = std.sync.Shared.with_mutex(targets[i].conn) { mut c =>
+                let g = attend(mut c.proc, mut call, outbox, cancel, wait_ns)
+                match g {
+                    .Some(.Err(.Cancelled { .. })) => c.proc.leave(call, true)
+                    .Some(.Err(.Timeout { .. })) => c.proc.leave(call, false)
+                    _ => {}
+                }
+                g
+            }
+            if got is .None {
+                calls[i] = .Some(call)
+                continue
+            }
+            calls[i] = .None
+            results[i] = move got
+            open -= 1
+        }
+    }
+    results
+}
+
+priv fn tell_prepared_hooks(
+    targets: [PreparedHookTarget],
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
+    point: sanguine.core.HookPoint,
+    payload_json: str,
+    cancel: Option<std.tasks.CancelToken>,
+) needs { std.sys.Clock, std.tasks.Tasks } {
+    let hook = hook_point_name(point)
+    let params = hook_params(hook, payload_json)
+    let calls: Vec<Option<RpcCall>> = []
+    for t in targets {
+        let name = t.ext_name.clone()
+        let limit_ms = if point == .SessionEnd { std.num.min<u64>(t.timeout_ms, SESSION_END_MS) } else { t.timeout_ms }
+        let queued: Option<RpcCall> = std.sync.Shared.with_mutex(t.conn) { mut c =>
+            if !c.proc.alive {
+                .None
+            } else {
+                if !c.proc.unanswered.is_empty() {
+                    let _ = hear_proc(name, mut c.proc, outbox)
+                }
+                let waits = point == .SessionEnd || c.proc.unanswered.is_empty()
+                let call = (try c.proc.start_call("hook.fire", params, limit_ms)).ok()
+                if !waits && call is .Some(leaving) {
+                    c.proc.leave(leaving, call_cancelled(cancel))
+                }
+                if waits { call } else { .None }
+            }
+        }
+        calls.push(queued)
+    }
+    let results = await_prepared_group(targets, move calls, outbox, cancel)
+    for i in 0..results.len() {
+        if results[i] is .Some(.Err(err)) && !(err is .Cancelled { .. }) {
+            outbox_push_ui(outbox, .Toast { ext: targets[i].ext_name.clone(), text: "hook `$hook` failed: ${rpc_error_text(err)}" })
+        }
+    }
+}
+
+priv fn ask_prepared_hooks(
+    blocked_reason: Option<str>,
+    targets: [PreparedHookTarget],
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
+    point: sanguine.core.HookPoint,
+    payload_json: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> sanguine.core.HookDecision needs { std.sys.Clock, std.tasks.Tasks } {
+    if blocked_reason is .Some(why) {
+        return .Deny { reason: why.clone() }
+    }
+    let hook = hook_point_name(point)
+    let init_cur = std.json.Cursor.new(payload_json)
+    let tool = (try { init_cur.field("name")?.as_str()? }).ok()
+    let tr_args_raw = (try { std.text.from_utf8_lossy(init_cur.field("args")?.raw()?) }).ok() ?? "{}"
+    let tr_is_error = (try { init_cur.field("is_error")?.as_bool()? }).ok() ?? false
+    let payload = payload_json.clone()
+    let decision = sanguine.core.HookDecision.Continue
+    for t in targets {
+        let ext_name = t.ext_name.clone()
+        let policy = t.policy
+        let call_res = call_prepared_hook_target(t, hook_params(hook, payload), outbox, cancel)
+        let problem: str = match call_res {
+            .AlreadyDead => {
+                if policy == .FailOpen { continue }
+                "it is quarantined or stopped"
+            }
+            .Replied { raw } => match parse_hook_reply(point, raw) {
+                .Ok(.Continue) => continue
+                .Ok(.Deny { reason }) => return .Deny { reason: if reason.is_empty() { "denied by extension `$ext_name`" } else { reason } }
+                .Ok(.RewriteArgs { args_json }) => {
+                    payload = match tool {
+                        .Some(name) => "{\"name\":${std.json.encode(name)},\"args\":${args_json}}"
+                        .None => args_json.clone()
+                    }
+                    decision = .RewriteArgs { args_json }
+                    continue
+                }
+                .Ok(.ReplaceOutput { text }) => {
+                    let err_s = if tr_is_error { "true" } else { "false" }
+                    payload = "{\"name\":${std.json.encode(tool ?? "")},\"args\":${tr_args_raw},\"output\":${std.json.encode(text)},\"is_error\":${err_s}}"
+                    decision = .ReplaceOutput { text }
+                    continue
+                }
+                .Err(why) => why
+            }
+            .Failed { err: .Cancelled { .. } } => {
+                // Withhold unverified tool output when a tool_result hook is cancelled, even for fail_open.
+                if point == .ToolResult {
+                    return .Deny { reason: "tool_result hook `$ext_name` cancelled before verifying output" }
+                }
+                if policy == .FailOpen { continue }
+                "cancelled"
+            }
+            .Failed { err } => rpc_error_text(err)
+        }
+        if policy == .FailClosed {
+            return .Deny { reason: "extension `$ext_name` failed closed on `$hook`: $problem" }
+        }
+        outbox_push_ui(outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem" })
+    }
+    decision
+}
+
+/// Executes a prepared hook plan completely outside the outer `ExtensionHost` lock.
+pub fn execute_prepared_hook(
+    move plan: PreparedHook,
+    point: sanguine.core.HookPoint,
+    payload_json: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> sanguine.core.HookDecision needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    defer release_prepared_hook(move plan)
+    if point == .ToolCall || point == .PreRequest || point == .ToolResult {
+        let dec = ask_prepared_hooks(
+            plan.blocked_reason,
+            plan.targets.view_of(),
+            plan.outbox,
+            point,
+            payload_json,
+            cancel,
+        )
+        if point == .ToolResult {
+            clear_renderers_for(plan.outbox, plan.tool_owner)
+        }
+        return dec
+    }
+    tell_prepared_hooks(plan.targets.view_of(), plan.outbox, point, payload_json, cancel)
+    .Continue
+}

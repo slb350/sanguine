@@ -16,43 +16,66 @@ priv fn utf8_ceil_boundary_bytes(b: [u8], start: u64) -> u64 {
     idx
 }
 
-/// Spills oversized `.Text` blocks to `ArtifactStore` according to `out.spill`, keeping either the
-/// tail (`KeepEnd`, e.g. `bash`) or the start (`KeepStart`, e.g. MCP). Runs only AFTER `tool_result`
-/// hooks so no artifact ever holds output that a redaction or `fail_closed` hook rejected.
+priv fn bounded_spill_preview(
+    text: str,
+    bytes: [u8],
+    spill: sanguine.core.SpillPolicy,
+    store_failed: bool,
+) -> str {
+    match spill {
+        .KeepEnd => {
+            let raw_start = bytes.len() - MAX_VISIBLE_TOOL_BYTES
+            let safe_start = utf8_ceil_boundary_bytes(bytes, raw_start)
+            let tail = std.text.from_utf8_lossy(bytes[safe_start..bytes.len()])
+            if store_failed {
+                "[earlier ${safe_start} bytes truncated; artifact write failed]\n${tail}"
+            } else {
+                tail
+            }
+        }
+        _ => {
+            let cut = text.floor_char_boundary(std.num.min<u64>(text.len(), KEEP_START_PREVIEW_BYTES))
+            if store_failed {
+                "${text[0..cut]}\n...[truncated ${text.len()} bytes; artifact write failed]"
+            } else {
+                "${text[0..cut]}\n...[truncated ${text.len()} bytes; full output stored in artifact]"
+            }
+        }
+    }
+}
+
+/// Commits any pending images and spills oversized `.Text` blocks to `ArtifactStore` according to
+/// `out.spill`, keeping either the tail (`KeepEnd`, e.g. `bash`) or the start (`KeepStart`, e.g.
+/// MCP/extensions). Runs strictly AFTER `tool_result` hooks so no artifact ever holds output that
+/// a redaction or `fail_closed` hook rejected. Falls back to a bounded preview on store failure.
 pub fn spill_oversized(
     session_id: str,
     move out: sanguine.core.ToolOutput,
 ) -> sanguine.core.ToolOutput needs { sanguine.core.ArtifactStore } {
-    if out.spill == .Never {
-        return out
+    let committed = out.commit_pending_images(session_id)
+    if committed.spill == .Never {
+        return committed
     }
-    let spill = out.spill
+    let spill = committed.spill
     let new_blocks: Vec<sanguine.core.ContentBlock> = []
-    for block in move out.blocks {
+    for block in move committed.blocks {
         match move block {
             .Text { text } if text.len() > MAX_VISIBLE_TOOL_BYTES => {
                 let bytes = std.bytes.of_str(text)
                 let art_res = try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", bytes.view_of())
                 match move art_res {
                     .Ok(art_id) => {
-                        let preview = match spill {
-                            .KeepEnd => {
-                                let raw_start = bytes.len() - MAX_VISIBLE_TOOL_BYTES
-                                let safe_start = utf8_ceil_boundary_bytes(bytes.view_of(), raw_start)
-                                std.text.from_utf8_lossy(bytes.view_of()[safe_start..bytes.len()])
-                            }
-                            _ => {
-                                let cut = text.floor_char_boundary(std.num.min<u64>(text.len(), KEEP_START_PREVIEW_BYTES))
-                                "${text[0..cut]}\n...[truncated ${text.len()} bytes; full output stored in artifact]"
-                            }
-                        }
+                        let preview = bounded_spill_preview(text, bytes.view_of(), spill, false)
                         new_blocks.push(.ArtifactRef {
                             artifact_id: art_id,
                             preview,
                             byte_len: text.len(),
                         })
                     }
-                    .Err(_) => new_blocks.push(.Text { text }),
+                    .Err(_) => {
+                        let preview = bounded_spill_preview(text, bytes.view_of(), spill, true)
+                        new_blocks.push(.Text { text: preview })
+                    }
                 }
             }
             other => new_blocks.push(move other),
@@ -60,9 +83,10 @@ pub fn spill_oversized(
     }
     sanguine.core.ToolOutput {
         blocks: move new_blocks,
-        is_error: out.is_error,
-        diff_preview: out.diff_preview,
+        is_error: committed.is_error,
+        diff_preview: committed.diff_preview,
         spill,
+        pending_images: [],
     }
 }
 
@@ -72,6 +96,48 @@ priv fn collect_text_blocks(blocks: [sanguine.core.ContentBlock]) -> str {
         if b is .Text { text } {
             acc.push_str(text)
         }
+    }
+    acc.to_str() ?? ""
+}
+
+priv fn push_hook_piece(mut acc: std.bytes.Bytes, piece: str) {
+    if piece.is_empty() { return }
+    if !acc.is_empty() && acc.view_of()[acc.len() - 1] != '\n' {
+        acc.push_byte('\n')
+    }
+    acc.push_str(piece)
+}
+
+priv fn describe_output_for_hook(out: sanguine.core.ToolOutput, text_override: Option<str>) -> str {
+    let acc = std.bytes.Bytes.new()
+    let text_emitted = false
+    let next_img: u64 = 0
+    for bi in 0..out.blocks.len() {
+        while next_img < out.pending_images.len() && out.pending_images[next_img].insert_at <= bi {
+            let img = out.pending_images[next_img]
+            push_hook_piece(mut acc, "[image ${img.media_type.mime()} ${img.width}x${img.height}]")
+            next_img += 1
+        }
+        match out.blocks[bi] {
+            .Text { text } => {
+                match text_override {
+                    .Some(ov) => if !text_emitted {
+                        push_hook_piece(mut acc, ov)
+                        text_emitted = true
+                    }
+                    .None => push_hook_piece(mut acc, text)
+                }
+            }
+            .Image { media_type, width, height, .. } => {
+                push_hook_piece(mut acc, "[image ${media_type.mime()} ${width}x${height}]")
+            }
+            _ => {}
+        }
+    }
+    while next_img < out.pending_images.len() {
+        let img = out.pending_images[next_img]
+        push_hook_piece(mut acc, "[image ${img.media_type.mime()} ${img.width}x${img.height}]")
+        next_img += 1
     }
     acc.to_str() ?? ""
 }
@@ -118,8 +184,8 @@ priv fn replace_text_blocks(move blocks: Vec<sanguine.core.ContentBlock>, text: 
 }
 
 /// Runs `tool_result` hooks on raw tool output (truncating unchecked bytes when a hook subscribes),
-/// applies `ReplaceOutput` / `Deny`, spills oversized text to `ArtifactStore`, emits UI events, and
-/// returns the model-visible `ToolResult` block.
+/// applies `ReplaceOutput` / `Deny`, commits pending images and spills oversized text to
+/// `ArtifactStore`, emits UI events, and returns the model-visible `ToolResult` block.
 priv fn finish_tool_output(
     mut sess: AgentSession,
     req: ToolRequest,
@@ -137,18 +203,25 @@ priv fn finish_tool_output(
     let tool_out = move raw_out
     if sanguine.core.HookBus.wants(.ToolResult) {
         let full_text = collect_text_blocks(tool_out.blocks.view_of())
-        let hook_text = if full_text.len() > MAX_HOOK_OUTPUT_BYTES {
+        let text_override: Option<str> = if full_text.len() > MAX_HOOK_OUTPUT_BYTES {
             let cut = truncate_for_hook(full_text, tool_out.spill)
             tool_out.blocks = replace_text_blocks(move tool_out.blocks, cut)
-            cut
+            .Some(cut)
         } else {
-            full_text
+            .None
+        }
+        let hook_text = describe_output_for_hook(tool_out, text_override)
+        let hook_out = if hook_text.len() > MAX_HOOK_OUTPUT_BYTES {
+            truncate_for_hook(hook_text, tool_out.spill)
+        } else {
+            hook_text
         }
         let err_s = if tool_out.is_error { "true" } else { "false" }
-        let payload = "{\"name\":${std.json.encode(req.name)},\"args\":${req.args_json},\"output\":${std.json.encode(hook_text)},\"is_error\":${err_s}}"
+        let payload = "{\"name\":${std.json.encode(req.name)},\"args\":${req.args_json},\"output\":${std.json.encode(hook_out)},\"is_error\":${err_s}}"
         match sanguine.core.HookBus.fire(.ToolResult, payload, .Some(cancel)) {
             .ReplaceOutput { text } => {
                 tool_out.blocks = [.Text { text }]
+                tool_out.pending_images = []
                 tool_out.diff_preview = .None
             }
             .Deny { reason } => {

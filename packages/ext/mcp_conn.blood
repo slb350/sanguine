@@ -320,7 +320,6 @@ pub fn execute_prepared_mcp_call(
     std.sys.Clock,
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
-    sanguine.core.ArtifactStore,
 } {
     let PreparedMcpCall { qualified_tool, raw_tool, timeout_ms, spec, resolved_bearer, conn, ctx } = move plan
     defer release_mcp_conn(move conn)

@@ -20,6 +20,8 @@ pub enum HostCallback {
 priv struct HostOutbox {
     /// Extensions with a `tool_renderer` widget up.
     priv renderers: Vec<str>
+    /// Count of in-flight `tool.call` executions per extension name.
+    priv active_ext_tools: Map<str, u64>
     priv callbacks: Vec<HostCallback>
     priv signals: Vec<QueuedSignal>
     priv ui: Vec<std.sync.Sink<HostCallback>>
@@ -33,7 +35,31 @@ priv struct QueuedSignal {
 }
 
 priv fn new_shared_outbox() -> std.sync.Shared<std.sync.Mutex<HostOutbox>> {
-    std.sync.Shared.new_mutex(HostOutbox { renderers: [], callbacks: [], signals: [], ui: [] })
+    std.sync.Shared.new_mutex(HostOutbox {
+        renderers: [],
+        active_ext_tools: Map.new(),
+        callbacks: [],
+        signals: [],
+        ui: [],
+    })
+}
+
+priv fn outbox_begin_tool(outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>, ext_name: str) {
+    std.sync.Shared.with_mutex(outbox) { mut out =>
+        let cur = out.active_ext_tools.get_cloned(ext_name) ?? 0u64
+        out.active_ext_tools.insert(ext_name.clone(), cur + 1u64)
+    }
+}
+
+priv fn outbox_end_tool(outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>, ext_name: str) {
+    std.sync.Shared.with_mutex(outbox) { mut out =>
+        let cur = out.active_ext_tools.get_cloned(ext_name) ?? 0u64
+        if cur <= 1u64 {
+            let _ = out.active_ext_tools.remove(ext_name)
+        } else {
+            out.active_ext_tools.insert(ext_name.clone(), cur - 1u64)
+        }
+    }
 }
 
 priv fn release_outbox(move outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>) {
@@ -109,13 +135,24 @@ priv fn hear_proc(
     got.moved
 }
 
-/// Takes down `tool_renderer` widgets once their tool is done. Sent the same way as the widgets
-/// themselves, so an update that is still on its way can't end up under the next tool.
-priv fn clear_renderers(outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>) {
+/// Takes down `tool_renderer` widgets for idle extensions once their tool is done, without
+/// clearing renderers belonging to sibling extensions that still have tools in flight.
+priv fn clear_renderers_for(outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>, owner_opt: Option<str>) {
     std.sync.Shared.with_mutex(outbox) { mut out =>
+        let keep: Vec<str> = []
         for ext in std.mem.replace(mut out.renderers, []) {
-            push_ui(mut out, .SetWidget { update: WidgetUpdate { ext: ext.clone(), slot: .ToolRenderer, node: .None } })
+            let in_flight = (out.active_ext_tools.get_cloned(ext) ?? 0u64) > 0u64
+            let matches_owner = match owner_opt {
+                .Some(owner) => ext == owner
+                .None => true
+            }
+            if matches_owner && !in_flight {
+                push_ui(mut out, .SetWidget { update: WidgetUpdate { ext: ext.clone(), slot: .ToolRenderer, node: .None } })
+            } else {
+                keep.push(ext.clone())
+            }
         }
+        out.renderers = move keep
     }
 }
 

@@ -133,3 +133,56 @@ test "is_retryable_sse_error and is_context_overflow classify provider errors ac
     assert sanguine.llm.is_context_overflow(oai_overflow)
     assert !sanguine.llm.is_context_overflow(normal_400)
 }
+
+test "classify_retry unwraps Gemini streaming array errors, fails fast on daily/zero quota and Kimi/Codex/Z.ai quota codes, and ignores prose error strings" {
+    let now_ms: u64 = 1_700_000_000_000
+
+    // I5: Gemini streaming endpoints wrap error payloads in a 1-element JSON array: [{"error": ...}]
+    let gem_arr_short = "[{\"error\":{\"code\":429,\"message\":\"Quota exceeded; check billing.\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"14s\"}]}}]"
+    assert sanguine.llm.extract_provider_error_code(gem_arr_short) == .Some("RESOURCE_EXHAUSTED")
+    assert sanguine.llm.body_retry_delay_ms(gem_arr_short) == .Some(14_000u64)
+    let err_arr_short = sanguine.llm.TransportError.HttpStatus { status: 429u16, body: gem_arr_short }
+    match sanguine.llm.classify_retry(err_arr_short, 1u64, now_ms, 0u16) {
+        .Retry { delay_ms, .. } => assert delay_ms >= 14_000u64 && delay_ms <= sanguine.llm.MAX_RETRY_WAIT_MS
+        .Stop { .. } => assert false
+    }
+
+    let gem_arr_long = "[{\"error\":{\"code\":429,\"message\":\"Quota exceeded\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"39048s\"}]}}]"
+    let err_arr_long = sanguine.llm.TransportError.HttpStatus { status: 429u16, body: gem_arr_long }
+    match sanguine.llm.classify_retry(err_arr_long, 1u64, now_ms, 0u16) {
+        .Stop { message } => assert message.contains("39048")
+        .Retry { .. } => assert false
+    }
+
+    // Carbon #3: Gemini QuotaFailure daily / zero-limit violations fail fast on attempt 1
+    let gem_daily = "[{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.QuotaFailure\",\"violations\":[{\"quotaId\":\"GenerateRequestsPerDayPerProjectPerModel-FreeTier\"}]}]}}]"
+    assert sanguine.llm.classify_retry(.HttpStatus { status: 429u16, body: gem_daily }, 1u64, now_ms, 0u16) is .Stop { .. }
+    let gem_zero = "[{\"error\":{\"code\":429,\"status\":\"RESOURCE_EXHAUSTED\",\"message\":\"Quota exceeded for metric, limit: 0\"}}]"
+    assert sanguine.llm.classify_retry(.HttpStatus { status: 429u16, body: gem_zero }, 1u64, now_ms, 0u16) is .Stop { .. }
+
+    // I6: Kimi, Codex, and Z.ai non-retryable quota/plan codes fail fast on attempt 1
+    for body in [
+        "{\"error\":{\"type\":\"exceeded_current_quota_error\",\"message\":\"Kimi quota exhausted\"}}",
+        "{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"Codex plan cap reached\"}}",
+        "{\"error\":{\"code\":\"usage_not_included\",\"message\":\"Not included in plan\"}}",
+        "{\"error\":{\"code\":\"1113\",\"message\":\"Insufficient balance\"}}",
+        "{\"error\":{\"code\":1113,\"message\":\"Insufficient balance\"}}",
+        "{\"error\":{\"code\":\"1308\",\"message\":\"Usage limit reached\"}}",
+        "{\"error\":{\"code\":\"1310\",\"message\":\"Weekly limit reached\"}}",
+        "{\"error\":{\"code\":\"1321\",\"message\":\"Plan limit reached\"}}",
+    ] {
+        assert sanguine.llm.classify_retry(.HttpStatus { status: 429u16, body: body.clone() }, 1u64, now_ms, 0u16) is .Stop { .. }
+    }
+
+    // I8: Free-form prose in `"error": "..."` must NOT be treated as an error code (so "billing" prose still retries)
+    let prose_429 = "{\"error\":\"rate limited, check billing\"}"
+    assert sanguine.llm.extract_provider_error_code(prose_429) is .None
+    assert sanguine.llm.classify_retry(.HttpStatus { status: 429u16, body: prose_429 }, 1u64, now_ms, 0u16) is .Retry { .. }
+
+    // I7: SSE classification handles numeric codes and checks body on generic api_error
+    assert !sanguine.llm.is_retryable_sse_error("402", "insufficient credits")
+    assert !sanguine.llm.is_retryable_sse_error("401", "unauthorized")
+    assert sanguine.llm.is_retryable_sse_error("503", "backend unavailable")
+    assert !sanguine.llm.is_retryable_sse_error("api_error", "insufficient_quota on account")
+    assert sanguine.llm.is_retryable_sse_error("rate_limit_exceeded", "slow down")
+}

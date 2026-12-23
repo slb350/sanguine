@@ -232,3 +232,46 @@ test "a reply cut off by the context window is reported as cut off, and reasonin
     }
     assert sanguine.llm.openai_responses_encode_request(spec, lvl, req).count("rs_1") == 1
 }
+
+test "stream decoders preserve provider error codes without fabricating api_error or response.failed" {
+    // OpenAI Responses: response.failed carries response.error.code
+    let rdec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
+    let rev1 = rdec.feed(sse(
+        "response.failed",
+        "{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"too many requests\"}}}",
+    ))
+    assert rev1.len() == 1
+    assert rev1[0] is .Error { kind: "rate_limit_exceeded", .. }
+
+    let rev2 = rdec.feed(sse(
+        "error",
+        "{\"type\":\"error\",\"error\":{\"code\":\"server_error\",\"message\":\"try again\"}}",
+    ))
+    assert rev2.len() == 1
+    assert rev2[0] is .Error { kind: "server_error", .. }
+
+    // OpenAI Chat: numeric error.code (OpenRouter 402) and typeless error do NOT become "api_error"
+    let odec = sanguine.llm.OpenAiStreamDecoder.new()
+    let oev1 = odec.feed(sse(
+        "message",
+        "{\"error\":{\"code\":402,\"message\":\"Insufficient credits\"}}",
+    ))
+    assert oev1.len() == 1
+    assert oev1[0] is .Error { kind: "402", .. }
+
+    let oev2 = odec.feed(sse(
+        "message",
+        "{\"error\":{\"message\":\"insufficient_quota\"}}",
+    ))
+    assert oev2.len() == 1
+    assert oev2[0] is .Error { kind: "", .. }
+
+    // Anthropic: typeless error does NOT become fabricated "api_error"
+    let adec = sanguine.llm.AnthropicStreamDecoder.new()
+    let aev = adec.feed(sse(
+        "error",
+        "{\"type\":\"error\",\"error\":{\"message\":\"something failed\"}}",
+    ))
+    assert aev.len() == 1
+    assert aev[0] is .Error { kind: "", .. }
+}

@@ -54,8 +54,9 @@ priv fn slice_utf8_text_lines(
     offset: u64,
     limit: u64,
 ) -> sanguine.core.ToolOutput {
+    let had_trailing_nl = text.ends_with("\n")
     let lines = text.split("\n")
-    let total = if !lines.is_empty() && lines[lines.len() - 1].is_empty() && text.ends_with("\n") {
+    let total = if !lines.is_empty() && lines[lines.len() - 1].is_empty() && had_trailing_nl {
         lines.len() - 1
     } else {
         lines.len()
@@ -86,7 +87,9 @@ priv fn slice_utf8_text_lines(
             break
         }
         out.push_str(line)
-        out.push_byte('\n')
+        if i + 1 < total || had_trailing_nl {
+            out.push_byte('\n')
+        }
         if i + 1 < end_idx && out.len() >= MAX_TEXT_READ_BYTES {
             out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
             break
@@ -99,7 +102,7 @@ pub fn run_read(
     cwd: str,
     session_id: str,
     args_json: str,
-) -> sanguine.core.ToolOutput needs { std.sys.Fs, sanguine.core.ArtifactStore } {
+) -> sanguine.core.ToolOutput needs { std.sys.Fs } {
     let cur = std.json.Cursor.new(args_json)
     let raw_path = (try { cur.field("path")?.as_str()? }).ok() ?? ""
     if raw_path.trim().is_empty() {
@@ -131,14 +134,19 @@ pub fn run_read(
         if data.len() > MAX_IMAGE_BYTES {
             return sanguine.core.ToolOutput.error("read: image `$full` exceeds 10 MiB limit (${data.len()} bytes)")
         }
-        let art_res = try sanguine.core.ArtifactStore.put_bytes(session_id, media_type.ext(), data.view_of())
-        let .Ok(artifact_id) = move art_res else {
-            return sanguine.core.ToolOutput.error("read: failed to store image artifact for `$full`")
-        }
+        let _ = session_id
         return sanguine.core.ToolOutput {
-            blocks: [.Image { media_type, artifact_id, width, height }],
+            blocks: [],
             is_error: false,
             diff_preview: .None,
+            spill: .Never,
+            pending_images: [sanguine.core.PendingImage {
+                media_type,
+                width,
+                height,
+                bytes: move data,
+                insert_at: 0u64,
+            }],
         }
     }
 
@@ -158,8 +166,14 @@ pub fn run_read_artifact(
     args_json: str,
 ) -> sanguine.core.ToolOutput needs { sanguine.core.ArtifactStore } {
     let cur = std.json.Cursor.new(args_json)
-    let artifact_id = (try { cur.field("artifact_id")?.as_str()? }).ok() ?? ""
-    if artifact_id.trim().is_empty() {
+    let raw_id = (try { cur.field("artifact_id")?.as_str()? }).ok() ?? ""
+    let trimmed_id = raw_id.trim()
+    let artifact_id = if trimmed_id.starts_with("artifact:") {
+        trimmed_id[9..trimmed_id.len()].clone()
+    } else {
+        trimmed_id
+    }
+    if artifact_id.is_empty() {
         return sanguine.core.ToolOutput.error("read_artifact: missing required field `artifact_id`")
     }
     if !sanguine.core.is_safe_session_id(artifact_id) {

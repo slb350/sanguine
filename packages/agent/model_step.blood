@@ -313,7 +313,7 @@ priv fn run_model_step(
         sreq,
         kind,
         cancel,
-        { notice => emit(out_events, .StatusNotice { text: notice.clone() }) },
+        { notice => emit(out_events, .StatusNotice { text: redact_secret(notice, sess.api_key) }) },
         { ev => apply_stream_event(mut draft, ev.clone(), out_events) },
     )
     match outcome {

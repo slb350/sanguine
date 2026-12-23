@@ -65,24 +65,23 @@ priv fn check_http_credentials(spec: sanguine.core.McpServerSpec, ctx: McpContex
 }
 
 /// How far to go for a valid OAuth token.
-@derive(Copy)
 priv enum TokenUse {
     /// Whatever is stored, without a network round trip.
     Stored
     RefreshIfExpired
-    /// The server has just refused the stored one, so only a new one will do.
-    ForceRefresh
+    /// The server has just refused `rejected_access_token`; rotate only if the stored token is still that one.
+    ForceRefresh { rejected_access_token: Option<str> }
 }
 
-/// The `Authorization` header for `spec`, if it needs one and there is one.
-priv fn mcp_authorization(
+/// Returns `(Authorization header value, optional raw OAuth access_token)` for `spec`.
+priv fn mcp_authorization_with_token(
     spec: sanguine.core.McpServerSpec,
     resolved_bearer: str,
     ctx: McpContext,
     token_use: TokenUse,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } {
+) -> Option<(str, Option<str>)> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } {
     if !resolved_bearer.is_empty() {
-        return if token_use is .ForceRefresh { .None } else { .Some("Bearer ${resolved_bearer}") }
+        return if token_use is .ForceRefresh { .. } { .None } else { .Some(("Bearer ${resolved_bearer}", .None)) }
     }
     let .StreamableHttp { oauth_provider: .Some(prov), .. } = spec.transport else { return .None }
     let store = ctx.auth_store_path
@@ -91,17 +90,36 @@ priv fn mcp_authorization(
         token = match token_use {
             .Stored => .None
             .RefreshIfExpired => (try refresh_oauth_token_if_expired(store, oc)).ok()
-            .ForceRefresh => (try sanguine.auth.AuthStore.force_refresh(store, prov, { rt =>
-                refresh_oauth_token_http(oc, rt)?
-            })).ok()
+            .ForceRefresh { rejected_access_token } => (try sanguine.auth.AuthStore.force_refresh_if_unchanged(
+                store,
+                prov,
+                rejected_access_token,
+                { rt => refresh_oauth_token_http(oc, rt)? },
+            )).ok()
         }
     }
-    if token is .None && !(token_use is .ForceRefresh) {
+    if token is .None && !(token_use is .ForceRefresh { .. }) {
         // One that expired a moment ago may still do.
         token = (try sanguine.auth.AuthStore.load_token(store, prov)).ok() ?? .None
     }
     match token {
-        .Some(t) => if t.access_token.is_empty() { .None } else { .Some("${t.token_type} ${t.access_token}") }
+        .Some(t) => if t.access_token.is_empty() {
+            .None
+        } else {
+            .Some(("${t.token_type} ${t.access_token}", .Some(t.access_token.clone())))
+        }
+        .None => .None
+    }
+}
+
+priv fn mcp_authorization(
+    spec: sanguine.core.McpServerSpec,
+    resolved_bearer: str,
+    ctx: McpContext,
+    token_use: TokenUse,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } {
+    match mcp_authorization_with_token(spec, resolved_bearer, ctx, token_use) {
+        .Some((hdr, _)) => .Some(hdr)
         .None => .None
     }
 }
@@ -181,9 +199,20 @@ priv fn mcp_http_rpc(
     let .Ok(wire) = move encoded else {
         fail McpError.Protocol { message: "failed to encode an MCP request for `$name`" }
     }
-    let headers = mcp_request_headers(spec, snap_sid, mcp_authorization(spec, resolved_bearer, ctx, .RefreshIfExpired))
+    let initial_auth = mcp_authorization_with_token(spec, resolved_bearer, ctx, .RefreshIfExpired)
+    let initial_hdr: Option<str> = match initial_auth {
+        .Some((h, _)) => .Some(h.clone())
+        .None => .None
+    }
+    let initial_tok: Option<str> = match initial_auth {
+        .Some((_, t)) => t.clone()
+        .None => .None
+    }
+    let headers = mcp_request_headers(spec, snap_sid, initial_hdr)
     let res = try sanguine.curl.post(url, headers, wire, timeout_ms, .Some(cancel))
-    if res is .Ok(first) && first.status == 401u16 && mcp_authorization(spec, resolved_bearer, ctx, .ForceRefresh) is .Some(fresh) {
+    if res is .Ok(first) && first.status == 401u16
+        && mcp_authorization(spec, resolved_bearer, ctx, .ForceRefresh { rejected_access_token: initial_tok }) is .Some(fresh)
+    {
         res = try sanguine.curl.post(url, mcp_request_headers(spec, snap_sid, .Some(fresh)), wire, timeout_ms, .Some(cancel))
     }
     if res is .Err(.Cancelled) {

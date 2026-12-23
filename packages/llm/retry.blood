@@ -3,7 +3,6 @@ namespace sanguine.llm
 pub const MAX_RETRY_ATTEMPTS: u64 = 5
 pub const MAX_RETRY_WAIT_MS: u64 = 60_000
 priv const MAX_BACKOFF_BASE_MS: u64 = 30_000
-priv const MAX_PARSE_SECS: u64 = 10_000_000_000
 priv const RETRY_SLICE_MS: u64 = 25
 
 @derive(Eq, Show)
@@ -19,219 +18,13 @@ pub enum StreamOutcome {
     Failed { message: str, transport_err: Option<TransportError> = .None }
 }
 
-priv fn cursor_nonempty_str(cur: std.json.Cursor, key: str) -> Option<str> {
-    if (try { cur.field(key)?.as_str()? }) is .Ok(s) {
-        let t = s.trim()
-        if !t.is_empty() {
-            return .Some(t)
-        }
-    }
-    .None
-}
-
-/// Extracts a provider error code/type/status string from a JSON error body.
-/// Numeric `error.code` fields (e.g. Gemini's HTTP status number) are skipped in favor of
-/// string fields (`error.type`, `error.status`, or top-level `code`/`type`).
-pub fn extract_provider_error_code(body: str) -> Option<str> {
-    let trimmed = body.trim()
-    if !trimmed.starts_with("{") {
-        return .None
-    }
-    let cur = std.json.Cursor.new(trimmed)
-    if (try { cur.field("error")? }) is .Ok(err_cur) {
-        if cursor_nonempty_str(err_cur, "code") is .Some(c) { return .Some(c) }
-        if cursor_nonempty_str(err_cur, "type") is .Some(t) { return .Some(t) }
-        if cursor_nonempty_str(err_cur, "status") is .Some(st) { return .Some(st) }
-        if (try { err_cur.as_str()? }) is .Ok(s) {
-            let t = s.trim()
-            if !t.is_empty() { return .Some(t) }
-        }
-    }
-    if cursor_nonempty_str(cur, "code") is .Some(c) { return .Some(c) }
-    if cursor_nonempty_str(cur, "type") is .Some(t) { return .Some(t) }
-    if cursor_nonempty_str(cur, "status") is .Some(st) { return .Some(st) }
-    .None
-}
-
-priv fn parse_ascii_u64(s: str) -> Option<u64> {
-    if s.is_empty() { return .None }
-    let acc: u64 = 0
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < '0' || b > '9' { return .None }
-        let d = (b - '0').to_u64()
-        if acc > (MAX_PARSE_SECS - d) / 10u64 {
-            acc = MAX_PARSE_SECS
-        } else {
-            acc = acc * 10u64 + d
-        }
-    }
-    .Some(acc)
-}
-
-priv fn parse_protobuf_duration_ms(raw: str) -> Option<u64> {
-    let t = raw.trim()
-    if t.len() < 2 || !t.ends_with("s") {
-        return .None
-    }
-    let num = t[0..t.len() - 1]
-    let dot: Option<u64> = for i in 0..num.len() {
-        if num.byte(i) == '.' { break .Some(i) }
-    } else {
-        .None
-    }
-    let sec_str = match dot {
-        .Some(pos) => num[0..pos].clone()
-        .None => num.clone()
-    }
-    let frac_str = match dot {
-        .Some(pos) => if pos + 1 < num.len() { num[pos + 1..num.len()].clone() } else { "" }
-        .None => ""
-    }
-    let .Some(secs) = parse_ascii_u64(sec_str) else { return .None }
-    let frac_ms: u64 = 0
-    if !frac_str.is_empty() {
-        let scale: u64 = 100
-        let extra_nonzero = false
-        for i in 0..frac_str.len() {
-            let b = frac_str.byte(i)
-            if b < '0' || b > '9' { return .None }
-            let d = (b - '0').to_u64()
-            if scale > 0 {
-                frac_ms += d * scale
-                scale = scale / 10u64
-            } else if d > 0 {
-                extra_nonzero = true
-            }
-        }
-        if extra_nonzero {
-            frac_ms += 1u64
-        }
-    }
-    .Some(secs * 1000u64 + frac_ms)
-}
-
-/// Parses a Gemini `google.rpc.RetryInfo` `retryDelay` duration from a JSON error body.
-pub fn body_retry_delay_ms(body: str) -> Option<u64> {
-    let trimmed = body.trim()
-    if !trimmed.starts_with("{") {
-        return .None
-    }
-    let cur = std.json.Cursor.new(trimmed)
-    let .Ok(details) = (try { cur.field("error")?.field("details")? }) else {
-        return .None
-    }
-    while (try { details.next_elem()? }) is .Ok(.Some(elem)) {
-        let ty = (try { elem.field("@type")?.as_str()? }).ok() ?? ""
-        if ty.contains("RetryInfo") {
-            if (try { elem.field("retryDelay")?.as_str()? }) is .Ok(delay_raw) {
-                if parse_protobuf_duration_ms(delay_raw) is .Some(ms) {
-                    return .Some(ms)
-                }
-            }
-        }
-    }
-    .None
-}
-
-priv fn parse_month(mon: str) -> Option<u64> {
-    match mon {
-        "Jan" => .Some(1u64)
-        "Feb" => .Some(2u64)
-        "Mar" => .Some(3u64)
-        "Apr" => .Some(4u64)
-        "May" => .Some(5u64)
-        "Jun" => .Some(6u64)
-        "Jul" => .Some(7u64)
-        "Aug" => .Some(8u64)
-        "Sep" => .Some(9u64)
-        "Oct" => .Some(10u64)
-        "Nov" => .Some(11u64)
-        "Dec" => .Some(12u64)
-        _ => .None
-    }
-}
-
-priv fn is_valid_dow(dow: str) -> bool {
-    dow == "Mon," || dow == "Tue," || dow == "Wed," || dow == "Thu,"
-        || dow == "Fri," || dow == "Sat," || dow == "Sun,"
-}
-
-priv fn days_in_month(year: u64, month: u64) -> u64 {
-    match month {
-        1u64 | 3u64 | 5u64 | 7u64 | 8u64 | 10u64 | 12u64 => 31u64
-        4u64 | 6u64 | 9u64 | 11u64 => 30u64
-        2u64 => if (year % 4u64 == 0 && year % 100u64 != 0) || year % 400u64 == 0 { 29u64 } else { 28u64 }
-        _ => 0u64
-    }
-}
-
-/// Days since 1970-01-01 using Howard Hinnant's civil calendar algorithm (`year >= 1970`).
-priv fn unix_days_from_civil(year: u64, month: u64, day: u64) -> u64 {
-    let y: i64 = year.to_i64() - (if month <= 2u64 { 1i64 } else { 0i64 })
-    let era: i64 = y / 400i64
-    let yoe: u64 = (y - era * 400i64).to_u64()
-    let mp: u64 = if month > 2u64 { month - 3u64 } else { month + 9u64 }
-    let doy: u64 = (153u64 * mp + 2u64) / 5u64 + day - 1u64
-    let doe: u64 = yoe * 365u64 + yoe / 4u64 - yoe / 100u64 + doy
-    let total: i64 = era * 146097i64 + doe.to_i64() - 719468i64
-    if total <= 0i64 { 0u64 } else { total.to_u64() }
-}
-
-priv fn parse_imf_fixdate_ms(raw: str, now_wall_ms: u64) -> Option<u64> {
-    let parts: Vec<str> = []
-    for tok in raw.split(" ") {
-        if !tok.is_empty() {
-            parts.push(tok.clone())
-        }
-    }
-    if parts.len() != 6 || parts[5] != "GMT" || !is_valid_dow(parts[0]) {
-        return .None
-    }
-    if parts[1].len() != 2 || parts[3].len() != 4 || parts[4].len() != 8 {
-        return .None
-    }
-    let .Some(day) = parse_ascii_u64(parts[1]) else { return .None }
-    let .Some(month) = parse_month(parts[2]) else { return .None }
-    let .Some(year) = parse_ascii_u64(parts[3]) else { return .None }
-    if year < 1970u64 || day < 1u64 || day > days_in_month(year, month) {
-        return .None
-    }
-    let hms = parts[4]
-    if hms.byte(2) != ':' || hms.byte(5) != ':' {
-        return .None
-    }
-    let .Some(hh) = parse_ascii_u64(hms[0..2]) else { return .None }
-    let .Some(mm) = parse_ascii_u64(hms[3..5]) else { return .None }
-    let .Some(ss) = parse_ascii_u64(hms[6..8]) else { return .None }
-    if hh > 23u64 || mm > 59u64 || ss > 60u64 {
-        return .None
-    }
-    let days = unix_days_from_civil(year, month, day)
-    let target_secs = days * 86_400u64 + hh * 3_600u64 + mm * 60u64 + ss
-    let target_ms = target_secs * 1000u64
-    if target_ms <= now_wall_ms {
-        .Some(0u64)
-    } else {
-        .Some(target_ms - now_wall_ms)
-    }
-}
-
-/// Parses an HTTP `Retry-After` header value: integer delta-seconds or RFC 9110 IMF-fixdate.
-pub fn parse_retry_after_ms(raw: str, now_wall_ms: u64) -> Option<u64> {
-    let t = raw.trim()
-    if t.is_empty() {
-        return .None
-    }
-    if parse_ascii_u64(t) is .Some(secs) {
-        return .Some(secs * 1000u64)
-    }
-    parse_imf_fixdate_ms(t, now_wall_ms)
-}
-
 priv fn is_non_retryable_code(code: str) -> bool {
-    let low = std.text.ascii_lower_str(code)
-    low.contains("insufficient_quota")
+    let low = std.text.ascii_lower_str(code.trim())
+    is_zai_quota_code(low)
+        || low.contains("insufficient_quota")
+        || low.contains("exceeded_current_quota_error")
+        || low.contains("usage_limit_reached")
+        || low.contains("usage_not_included")
         || low.contains("billing")
         || low.contains("credit_balance")
         || low.contains("authentication")
@@ -248,6 +41,9 @@ priv fn is_non_retryable_code(code: str) -> bool {
 priv fn is_non_retryable_body_without_code(body: str) -> bool {
     let low = std.text.ascii_lower_str(body)
     low.contains("insufficient_quota")
+        || low.contains("exceeded_current_quota_error")
+        || low.contains("usage_limit_reached")
+        || low.contains("usage_not_included")
         || low.contains("credit_balance")
         || low.contains("authentication")
         || low.contains("invalid_api_key")
@@ -301,6 +97,15 @@ priv fn compact_err_body(body: str) -> str {
     "${t[0..end]}..."
 }
 
+priv fn short_reason_code(code: str) -> str {
+    let t = code.trim()
+    if t.len() <= 64 {
+        return t
+    }
+    let end = t.floor_char_boundary(64)
+    "${t[0..end]}..."
+}
+
 pub fn classify_retry(
     err: TransportError,
     attempt: u64,
@@ -327,6 +132,9 @@ pub fn classify_retry(
             if !is_retryable_http_status(status) {
                 return .Stop { message: "HTTP ${status}: ${compact_err_body(body)}" }
             }
+            if is_gemini_hard_quota_body(body) {
+                return .Stop { message: "HTTP ${status} (quota exhausted): ${compact_err_body(body)}" }
+            }
             let code_opt: Option<str> = match error_code {
                 .Some(c) if !c.trim().is_empty() => .Some(c.trim())
                 _ => extract_provider_error_code(body)
@@ -334,7 +142,7 @@ pub fn classify_retry(
             match code_opt {
                 .Some(code) => {
                     if is_non_retryable_code(code) {
-                        return .Stop { message: "HTTP ${status} (${code}): ${compact_err_body(body)}" }
+                        return .Stop { message: "HTTP ${status} (${short_reason_code(code)}): ${compact_err_body(body)}" }
                     }
                 }
                 .None => {
@@ -362,7 +170,7 @@ pub fn classify_retry(
             }
             let delay_ms = std.num.max<u64>(compute_backoff_ms(attempt, jitter_unit_u16), server_wait ?? 0u64)
             let reason = match code_opt {
-                .Some(code) => "HTTP ${status} ${code}"
+                .Some(code) => "HTTP ${status} ${short_reason_code(code)}"
                 .None => "HTTP ${status}"
             }
             .Retry { delay_ms, reason }
@@ -376,13 +184,20 @@ pub fn is_retryable_sse_error(kind: str, message: str) -> bool {
         if is_non_retryable_code(k) {
             return false
         }
+        if parse_ascii_u64(k) is .Some(num) {
+            return num <= 599u64 && is_retryable_http_status(num.to_u16())
+        }
+        if k == "api_error" {
+            return !is_non_retryable_body_without_code(message)
+        }
         return k.contains("overloaded")
             || k.contains("rate_limit")
-            || k == "api_error"
             || k.contains("server_error")
             || k.contains("internal_error")
             || k.contains("service_unavailable")
             || k == "resource_exhausted"
+            || k.contains("too_many_requests")
+            || k.contains("timeout")
     }
     if is_non_retryable_body_without_code(message) {
         return false
@@ -574,14 +389,16 @@ pub fn stream_with_retry(
         if sse_err is .Some((ek, em)) {
             if !emitted_any_output && is_retryable_sse_error(ek, em) && attempt < MAX_RETRY_ATTEMPTS {
                 let delay_ms = compute_backoff_ms(attempt, sample_jitter_u16())
-                on_notice("retrying (${attempt}/${MAX_RETRY_ATTEMPTS}) in ${format_wait_label(delay_ms)} (${ek})...")
+                let label = if ek.is_empty() { "stream error" } else { short_reason_code(ek) }
+                on_notice("retrying (${attempt}/${MAX_RETRY_ATTEMPTS}) in ${format_wait_label(delay_ms)} (${label})...")
                 if !wait_cancellable(delay_ms, cancel) {
                     return .Cancelled
                 }
                 attempt += 1
                 continue
             }
-            return .Failed { message: "${ek}: ${em}", transport_err: .None }
+            let msg = if ek.is_empty() { em } else { "${ek}: ${em}" }
+            return .Failed { message: msg, transport_err: .None }
         }
         if !saw_done {
             return .Failed {

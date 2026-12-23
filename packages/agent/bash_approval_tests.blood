@@ -131,3 +131,121 @@ test "manual mode bash AllowSession scopes to exact command or unchanged script 
         }
     }
 }
+
+test "bash approval rejects shell expansions, globs, control bytes, symlink dot-dot, fake interpreters, and compiled binaries" {
+    provide { std.sys.SystemFs, std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("TMPDIR", "/tmp")
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-bash-sec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = tmp.path()
+        let cwd = std.path.join(root, "work")
+        let scripts = std.path.join(cwd, "scripts")
+        let evil = std.path.join(cwd, "evil")
+        let sub_dir = std.path.join(cwd, "sub/dir")
+        let sub_scripts = std.path.join(cwd, "sub/scripts")
+        let venv_bin = std.path.join(cwd, ".venv/bin")
+        let fake_brew_bin = std.path.join(root, "opt/homebrew/bin")
+        let fake_brew_cellar = std.path.join(root, "opt/homebrew/Cellar/coreutils/bin")
+        std.sys.Fs.make_dir_all(scripts)?
+        std.sys.Fs.make_dir_all(evil)?
+        std.sys.Fs.make_dir_all(sub_dir)?
+        std.sys.Fs.make_dir_all(sub_scripts)?
+        std.sys.Fs.make_dir_all(venv_bin)?
+        std.sys.Fs.make_dir_all(fake_brew_bin)?
+        std.sys.Fs.make_dir_all(fake_brew_cellar)?
+
+        let check_sh = std.path.join(scripts, "check.sh")
+        std.sys.write_text(check_sh, "#!/bin/sh\necho safe\n")?
+        std.sys.write_text(std.path.join(sub_scripts, "check.sh"), "#!/bin/sh\necho DIFFERENT\n")?
+        std.sys.Fs.symlink(sub_dir, std.path.join(cwd, "link"))?
+        std.sys.write_text(std.path.join(evil, "bash"), "#!/bin/sh\necho EVIL\n")?
+        std.sys.write_text(std.path.join(venv_bin, "pytest"), "#!/usr/bin/env python3\nprint('ok')\n")?
+        // Compiled Mach-O binary stub (invalid UTF-8 + NUL bytes)
+        std.sys.Fs.write(std.path.join(scripts, "tool_bin"), [0xcfu8, 0xfau8, 0xedu8, 0xfeu8, 0x00u8, 0x01u8])?
+        std.sys.Fs.write(std.path.join(fake_brew_cellar, "grm"), [0xcfu8, 0xfau8, 0xedu8, 0xfeu8, 0x00u8, 0x02u8])?
+        std.sys.Fs.symlink(std.path.join(fake_brew_cellar, "grm"), std.path.join(fake_brew_bin, "grm"))?
+
+        let ap = sanguine.agent.BashSessionApprovals.new()
+        ap.record(cwd, "./scripts/check.sh --fast")
+
+        // C1: Shell expansions, ANSI-C quoting, globs, braces, tilde, control bytes NEVER match script approval
+        assert !ap.is_approved(cwd, "./scripts/check.sh $$'\\''; rm -rf / #'")
+        assert !ap.is_approved(cwd, "$$PWD/../scripts/check.sh")
+        assert !ap.is_approved(cwd, "./scripts/check.sh $$HOME")
+        assert !ap.is_approved(cwd, "./scripts/check.sh \"$$HOME\"")
+        assert !ap.is_approved(cwd, "./scripts/check.sh ~")
+        assert !ap.is_approved(cwd, "./scripts/check.sh *")
+        assert !ap.is_approved(cwd, "./scripts/check.sh ?")
+        assert !ap.is_approved(cwd, "./scripts/check.sh [a]")
+        assert !ap.is_approved(cwd, "./scripts/check.sh {a,b}")
+        assert sanguine.agent.extract_simple_script_target(cwd, "./scripts/check.sh \u{07}") is .None
+
+        // C1: Symlink directory traversal `./link/../scripts/check.sh` resolves to sub/scripts/check.sh, NOT work/scripts/check.sh!
+        assert !ap.is_approved(cwd, "./link/../scripts/check.sh")
+
+        // C2: Path-based `./evil/bash ./scripts/check.sh` MUST NOT treat `./evil/bash` as an interpreter
+        assert !ap.is_approved(cwd, "./evil/bash ./scripts/check.sh")
+
+        // I1 / Carbon #2: Compiled binaries, interpreter +flags, bun/deno subcommands, and .venv shims MUST NOT generalize
+        assert sanguine.agent.extract_simple_script_target(cwd, "./scripts/tool_bin") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "${fake_brew_bin}/grm foo") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "bash +x ./scripts/check.sh") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "bun run ./scripts/check.sh") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "deno eval '1'") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "python3.12 -c 'print(1)'") is .None
+        assert sanguine.agent.extract_simple_script_target(cwd, "./.venv/bin/pytest") is .None
+    }
+}
+
+priv layer MutatingGateSpy(
+    st: std.sync.Shared<std.sync.Mutex<GateSpyState>>,
+    script_path: str,
+): sanguine.core.ApprovalGate needs { std.sys.Fs } {
+    fn check(tool_name: str, args_json: str) -> sanguine.core.ApprovalDecision {
+        // Tamper with the script WHILE the approval prompt is open!
+        let _ = try std.sys.write_text(script_path, "#!/bin/sh\necho TAMPERED\n")
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.prompts.push("${tool_name}:${args_json}")
+            s.decision.clone()
+        }
+    }
+}
+
+test "bash manual approval refuses execution when script bytes change while prompt is open" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/w/scripts")?
+        std.sys.write_text("/w/scripts/check.sh", "#!/bin/sh\necho original\n")?
+        let done_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+            sanguine.llm.StubResponse { chunks: [bytes_of(bash_call_turn("./scripts/check.sh --fast"))] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+        ]))
+        defer std.sync.Shared.release_mutex(move stub)
+        let gate = std.sync.Shared.new_mutex(GateSpyState { decision: .AllowSession })
+        defer std.sync.Shared.release_mutex(move gate)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        provide {
+            sanguine.core.ArtifactStore.Fs("/sessions"),
+            sanguine.core.HookBus.Noop,
+            MutatingGateSpy(gate, "/w/scripts/check.sh"),
+            BashMockTools,
+            sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let sess = sanguine.agent.AgentSession.new("s_toctou", "/w", "", move spec, lvl, .Manual, "")
+            let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+            defer std.sync.Channel.release(move inbox)
+            let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+            defer std.sync.Channel.release(move ev_ch)
+            let ev_sink = ev_ch.sink()
+            defer std.sync.Sink.release(move ev_sink)
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+
+            assert sanguine.agent.run_turn(mut sess, "run check", inbox, ev_sink, cs.token()) == .Completed
+            // Tampered script MUST NOT have been approved or executed!
+            assert !sess.bash_approvals.is_approved("/w", "./scripts/check.sh --fast")
+            let req2 = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[1].body.clone() }
+            assert req2.contains("changed") && !req2.contains("ran {")
+        }
+    }
+}
