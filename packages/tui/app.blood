@@ -16,6 +16,41 @@ pub enum EventOutcome {
     Approval { decision: sanguine.core.ApprovalDecision }
 }
 
+/// Formats newly completed transcript items for native inline terminal scrollback,
+/// sanitizing all control/escape sequences and advancing `st.flushed_transcript_count`
+/// while retaining the full history in `st.transcript` (e.g. for `Ctrl+F` fullscreen).
+pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
+    if st.flushed_transcript_count >= st.transcript.len() {
+        st.flushed_transcript_count = st.transcript.len()
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in st.flushed_transcript_count..st.transcript.len() {
+        let item = st.transcript[i]
+        let role = sanitize_display_text(item.role)
+        let body = sanitize_display_text(item.body)
+        let lines = if role == "assistant" {
+            render_markdown_lines(body, 96)
+        } else {
+            body.split("\n")
+        }
+        if lines.is_empty() {
+            out.push_str("[${role}]\n")
+        } else {
+            for j in 0..lines.len() {
+                let clean_line = sanitize_display_text(lines[j])
+                if j == 0 {
+                    out.push_str("[${role}] ${clean_line}\n")
+                } else {
+                    out.push_str("  ${clean_line}\n")
+                }
+            }
+        }
+    }
+    st.flushed_transcript_count = st.transcript.len()
+    out.to_str() ?? ""
+}
+
 pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
     v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
         // Status HUD bar
@@ -286,6 +321,7 @@ pub fn handle_terminal_event(
                     return .SwitchMode { mode: nm }
                 }
                 return match move act {
+                    .Quit => .Quit
                     .StartTurn { text } => .StartTurn { text }
                     .QueueSteer { text } => .QueueSteer { text }
                     .QueueFollowUp { text } => .QueueFollowUp { text }
@@ -529,6 +565,7 @@ pub fn run_interactive(
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Env,
+    std.sys.Stdio,
     std.tasks.Tasks,
     sanguine.auth.AuthResolver,
     sanguine.llm.LlmTransport,
@@ -585,6 +622,7 @@ pub fn run_interactive(
             }
         }
     }
+    state.flushed_transcript_count = state.transcript.len()
 
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
@@ -598,6 +636,7 @@ pub fn run_interactive(
 
             loop {
                 let reenter_screen = false
+                let flush_inline = false
                 let run_cfg = tui.RunConfig {
                     alt_screen: state.fullscreen,
                     inline_rows: cfg.inline_rows,
@@ -611,7 +650,16 @@ pub fn run_interactive(
                     wch,
                     rx_ch,
                     { mut st, mut v => draw_frame(mut st, mut v) },
-                    { mut st, move m => handle_msg(mut st, move m) },
+                    { mut st, move m =>
+                        let is_turn_done = m is .AgentEv { ev: .TurnDone { .. } }
+                        let act = handle_msg(mut st, move m)
+                        if is_turn_done && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
+                            flush_inline = true
+                            .Quit
+                        } else {
+                            act
+                        }
+                    },
                     { mut st, ev, raw_rx =>
                         let outcome = handle_terminal_event(mut st, ev, raw_rx)
                         match move outcome {
@@ -684,7 +732,14 @@ pub fn run_interactive(
                         }
                     },
                 )
-                if !reenter_screen {
+                if rc == 0 && flush_inline && !state.fullscreen {
+                    let chunk = take_unflushed_inline_turns(mut state)
+                    if !chunk.is_empty() {
+                        if (try std.sys.Stdio.write_out(chunk)) is .Err(_) {}
+                    }
+                    reenter_screen = true
+                }
+                if !reenter_screen || rc != 0 {
                     break
                 }
             }

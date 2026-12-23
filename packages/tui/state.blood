@@ -38,6 +38,7 @@ pub struct TreeRow {
 pub enum InputSubmitAction {
     Empty
     SlashHandled
+    Quit
     StartTurn { text: str }
     QueueSteer { text: str }
     QueueFollowUp { text: str }
@@ -94,6 +95,8 @@ pub struct AppState {
     pub pending_approval_args: str
     pub model_picker_idx: u64
     pub tree_picker_idx: u64
+    pub flushed_transcript_count: u64 = 0
+    pub pending_quit: bool = false
 }
 
 pub fn AppState.new(
@@ -136,6 +139,8 @@ pub fn AppState.new(
         pending_approval_args: "",
         model_picker_idx: 0,
         tree_picker_idx: 0,
+        flushed_transcript_count: 0,
+        pending_quit: false,
     }
 }
 
@@ -326,6 +331,7 @@ pub fn filter_models_fuzzy(models: [str], query: str) -> Vec<str> {
 }
 
 pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
+    s.pending_quit = false
     let cmd = raw.trim()
     if !cmd.starts_with("/") {
         return false
@@ -370,10 +376,15 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /fullscreen (Ctrl+F) PgUp/PgDn=scroll Esc=cancel"
+        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /fullscreen (Ctrl+F) /quit PgUp/PgDn=scroll Esc=cancel"
         return true
     }
-    false
+    if cmd == "/quit" || cmd == "/exit" {
+        s.pending_quit = true
+        return true
+    }
+    s.status_notice = "unknown command: ${sanitize_display_text(cmd)} (try /help)"
+    true
 }
 
 pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmitAction {
@@ -382,6 +393,10 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
         return .Empty
     }
     if handle_slash_command(mut s, trimmed) {
+        if s.pending_quit {
+            s.pending_quit = false
+            return .Quit
+        }
         return .SlashHandled
     }
     if s.busy {

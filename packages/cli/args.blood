@@ -31,6 +31,17 @@ pub fn usage_text() -> str {
     "sanguine 0.1.0-m1 — fast, extensible coding agent harness written in Blood\n\nUsage:\n  sanguine [--model P/M:T] [--mode auto|sdd|manual] [--fullscreen] [--continue | --session ID]\n  sanguine -p <prompt> [--model P/M:T] [--mode auto|sdd|manual]\n  sanguine models list | refresh\n  sanguine doctor\n  sanguine --version | --help\n\nModes:\n  auto    (default) autonomous execution\n  sdd     spec-driven development + software factory mode\n  manual  explicit approval before mutating tools (write/edit/bash)\n"
 }
 
+priv fn join_words(words: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..words.len() {
+        if i > 0 {
+            out.push_byte(' ')
+        }
+        out.push_str(words[i])
+    }
+    out.to_str() ?? ""
+}
+
 pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     if argv.len() >= 1 {
         let first = argv[0]
@@ -41,13 +52,25 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
             return .Version
         }
         if first == "doctor" {
+            if argv.len() > 1 {
+                fail ArgError { message: "unexpected argument `${argv[1]}` after `doctor`" }
+            }
             return .Doctor
         }
         if first == "models" {
-            if argv.len() < 2 || argv[1] == "list" {
+            if argv.len() < 2 {
+                return .ModelsList
+            }
+            if argv[1] == "list" {
+                if argv.len() > 2 {
+                    fail ArgError { message: "unexpected argument `${argv[2]}` after `models list`" }
+                }
                 return .ModelsList
             }
             if argv[1] == "refresh" {
+                if argv.len() > 2 {
+                    fail ArgError { message: "unexpected argument `${argv[2]}` after `models refresh`" }
+                }
                 return .ModelsRefresh
             }
             fail ArgError { message: "unknown models subcommand: `${argv[1]}` (expected `list` or `refresh`)" }
@@ -59,7 +82,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     let fullscreen = false
     let session_id: Option<str> = .None
     let continue_last = false
-    let print_prompt: Option<str> = .None
+    let prompt_parts: Vec<str> = []
 
     let i: u64 = 0
     while i < argv.len() {
@@ -97,7 +120,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
             if i + 1 >= argv.len() {
                 fail ArgError { message: "`$a` requires a prompt string" }
             }
-            print_prompt = .Some(argv[i + 1].clone())
+            prompt_parts.push(argv[i + 1].clone())
             i += 2
         } else if a == "-h" || a == "--help" {
             return .Help
@@ -106,14 +129,13 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
         } else if a.starts_with("-") {
             fail ArgError { message: "unknown flag `$a` (run `sanguine --help`)" }
         } else {
-            // Bare positional treated as print prompt if -p not already given
-            print_prompt = .Some(a.clone())
+            prompt_parts.push(a.clone())
             i += 1
         }
     }
 
-    if print_prompt is .Some(prompt) {
-        return .Print { prompt, model, mode, session_id }
+    if !prompt_parts.is_empty() {
+        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id }
     }
     .Interactive { model, mode, fullscreen, session_id, continue_last }
 }

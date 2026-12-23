@@ -22,6 +22,23 @@ priv fn slug_hash(s: str) -> u64 {
     h
 }
 
+pub fn format_wall_session_id(wall_ns: i64) -> str {
+    let dt = std.time.utc(std.time.Timestamp { ns: wall_ns })
+    let base = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+    let nanos = std.time.format_civil(dt, "%N")
+    let ms = if nanos.len() >= 3 { nanos[0..3].clone() } else { "000" }
+    "session-${base}-${ms}"
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let t = s.trim()
+    let end = t.len()
+    while end > 0 && t.byte(end - 1) == '/' {
+        end -= 1
+    }
+    t[0..end].clone()
+}
+
 pub fn project_slug(cwd: str) -> str {
     let out = std.bytes.Bytes.new()
     let norm = std.path.normalize(cwd)
@@ -100,11 +117,23 @@ pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.
         sanguine.llm.SanguineConfig.default()
     }
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let or_cache = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
+    let cache_dir = std.path.join(root, "cache")
+    let or_cache = std.path.join(cache_dir, "openrouter-models.json")
     if (try std.sys.Fs.exists(or_cache)).ok() ?? false {
         let raw_or_opt: Option<str> = try std.sys.Fs.read_text(or_cache)
         if raw_or_opt is .Some(raw_or) {
             let _ = (try reg.merge_openrouter_catalog(raw_or)).ok()
+        }
+    }
+    for p in cfg.providers {
+        if p.kind == .Some(.LocalOpenAi) && !p.base_url.trim().is_empty() && sanguine.core.is_safe_session_id(p.name) {
+            let local_cache = std.path.join(cache_dir, "local-${p.name}.json")
+            if (try std.sys.Fs.exists(local_cache)).ok() ?? false {
+                let raw_local_opt: Option<str> = try std.sys.Fs.read_text(local_cache)
+                if raw_local_opt is .Some(raw_local) {
+                    let _ = (try reg.merge_local_models(p.name, p.base_url, raw_local)).ok()
+                }
+            }
         }
     }
     reg.merge_config(cfg)
@@ -162,6 +191,7 @@ pub fn open_or_resume_session(
     thinking: sanguine.llm.ThinkingLevel,
     cli_mode: Option<sanguine.core.ExecutionMode>,
     default_mode: sanguine.core.ExecutionMode,
+    max_steps_per_turn: u64,
     api_key: str,
 ) -> (sanguine.agent.AgentSession, Option<str>) needs { std.sys.Fs } fails { ArgError } {
     let sid = match requested_id {
@@ -180,6 +210,7 @@ pub fn open_or_resume_session(
     let sess_path = std.path.join(sessions_dir, "${sid}.jsonl")
     let eff_mode = cli_mode ?? default_mode
     let sess = sanguine.agent.AgentSession.new(sid, cwd, sess_path, move spec, thinking, eff_mode, api_key)
+    sess.max_steps_per_turn = max_steps_per_turn
     sess.agents_md = load_repo_agents_md(cwd)
     let warn_msg: Option<str> = .None
 
@@ -327,6 +358,68 @@ priv fn write_stderr(s: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln(terminal.sanitize(s))
 }
 
+pub fn refresh_local_providers(
+    cache_dir: str,
+    cfg: sanguine.llm.SanguineConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, sanguine.curl.CurlSys, sanguine.auth.AuthResolver } {
+    let total_models: u64 = 0
+    for p in cfg.providers {
+        if p.kind != .Some(.LocalOpenAi) {
+            continue
+        }
+        let base_trimmed = trim_trailing_slashes(p.base_url)
+        if base_trimmed.is_empty() {
+            continue
+        }
+        if !sanguine.core.is_safe_session_id(p.name) {
+            write_stderr("sanguine: warning: skipping local provider with unsafe name `${p.name}`")
+            continue
+        }
+        let headers: Vec<sanguine.llm.HttpHeader> = []
+        if !p.api_key_cmd.is_empty() {
+            if (try sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })) is .Ok(sec) {
+                let k = sec.expose().to_owned()
+                if !k.is_empty() {
+                    headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+                }
+            }
+        } else if !p.api_key_env.is_empty() {
+            if (try sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })) is .Ok(sec) {
+                let k = sec.expose().to_owned()
+                if !k.is_empty() {
+                    headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+                }
+            }
+        }
+        let url = "${base_trimmed}/models"
+        let res = try sanguine.curl.fetch_json(url, headers, 5_000)
+        match move res {
+            .Ok(json) => {
+                let reg = sanguine.llm.ModelRegistry.new()
+                let parsed = try reg.merge_local_models(p.name, p.base_url, json)
+                match parsed {
+                    .Ok(count) => {
+                        let out_path = std.path.join(cache_dir, "local-${p.name}.json")
+                        if (try std.sys.Fs.write_atomic(out_path, json)) is .Err(_) {
+                            write_stderr("sanguine: warning: failed to save local model cache for `${p.name}`")
+                        } else {
+                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${terminal.sanitize(out_path)}\n")
+                            total_models += count
+                        }
+                    }
+                    .Err(_) => {
+                        write_stderr("sanguine: warning: local provider `${p.name}` ($url) returned unexpected JSON format")
+                    }
+                }
+            }
+            .Err(e) => {
+                write_stderr("sanguine: warning: unable to probe local provider `${p.name}` ($url): ${std.text.show(e)}")
+            }
+        }
+    }
+    total_models
+}
+
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -390,6 +483,7 @@ pub fn main() -> u8 {
                         write_stderr("sanguine: failed to create cache dir $cache_dir")
                         return 1u8
                     }
+                    let exit_code: u8 = 0u8
                     let res = try sanguine.curl.fetch_json("https://openrouter.ai/api/v1/models", [], 30_000)
                     match move res {
                         .Ok(json) => {
@@ -400,22 +494,34 @@ pub fn main() -> u8 {
                                     let p = std.path.join(cache_dir, "openrouter-models.json")
                                     if (try std.sys.Fs.write_atomic(p, json)) is .Err(_) {
                                         write_stderr("sanguine: failed to save catalog cache")
-                                        return 1u8
+                                        exit_code = 1u8
+                                    } else {
+                                        write_stdout("refreshed OpenRouter catalog: $count models cached at $p\n")
                                     }
-                                    write_stdout("refreshed OpenRouter catalog: $count models cached at $p\n")
-                                    0u8
                                 }
                                 .Err(_) => {
                                     write_stderr("sanguine: OpenRouter returned unexpected JSON format")
-                                    1u8
+                                    exit_code = 1u8
                                 }
                             }
                         }
                         .Err(e) => {
                             write_stderr("sanguine: failed to fetch OpenRouter models: ${std.text.show(e)}")
-                            1u8
+                            exit_code = 1u8
                         }
                     }
+                    let cfg_path = std.path.join(root, "config.toml")
+                    if (try std.sys.Fs.exists(cfg_path)).ok() ?? false {
+                        let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+                        if raw_opt is .Some(raw) {
+                            if (try sanguine.llm.SanguineConfig.parse_toml(raw)) is .Ok(cfg) {
+                                let _ = refresh_local_providers(cache_dir, cfg)
+                            } else {
+                                write_stderr("sanguine: warning: skipping local provider refresh because $cfg_path is invalid")
+                            }
+                        }
+                    }
+                    exit_code
                 }
                 .Print { prompt, model, mode, session_id } => {
                     let loaded = try load_config_and_registry()
@@ -436,7 +542,7 @@ pub fn main() -> u8 {
                     }
                     let req_sid: Option<str> = match session_id {
                         .Some(id) => .Some(id)
-                        .None => .Some("session-${std.sys.Clock.now() / 1_000_000}")
+                        .None => .Some(format_wall_session_id(std.time.wall_ns()))
                     }
                     let sess_res = try open_or_resume_session(
                         sessions_dir,
@@ -447,6 +553,7 @@ pub fn main() -> u8 {
                         lvl,
                         mode,
                         cfg.mode,
+                        cfg.max_steps_per_turn,
                         api_key,
                     )
                     let (sess, warn_opt) = match move sess_res {
@@ -490,7 +597,7 @@ pub fn main() -> u8 {
                         .None => if continue_last {
                             .None
                         } else {
-                            .Some("session-${std.sys.Clock.now() / 1_000_000}")
+                            .Some(format_wall_session_id(std.time.wall_ns()))
                         }
                     }
                     let sess_res = try open_or_resume_session(
@@ -502,6 +609,7 @@ pub fn main() -> u8 {
                         lvl,
                         mode,
                         cfg.mode,
+                        cfg.max_steps_per_turn,
                         api_key,
                     )
                     let (sess, warn_opt) = match move sess_res {

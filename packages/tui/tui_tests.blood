@@ -231,3 +231,97 @@ test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache
     st.sync_tree_from_session(tree, .None)
     assert st.tree_rows.len() == 1
 }
+
+test "/quit and /exit exit cleanly and unknown slash commands are rejected locally" {
+    let st = sample_state()
+    assert sanguine.tui.submit_input(mut st, "/quit", false) == .Quit
+    assert sanguine.tui.submit_input(mut st, "  /exit  ", false) == .Quit
+    assert st.transcript.is_empty()
+
+    // Works via terminal Enter event for both /quit and /exit (even while busy)
+    let st_q = sample_state()
+    st_q.busy = true
+    let _ = st_q.input.paste("/quit")
+    let out_q = sanguine.tui.handle_terminal_event(
+        mut st_q,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_q == .Quit && st_q.transcript.is_empty()
+
+    let st_e = sample_state()
+    let _ = st_e.input.paste("/exit")
+    let out_e = sanguine.tui.handle_terminal_event(
+        mut st_e,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_e == .Quit && st_e.transcript.is_empty()
+
+    // Unknown slash commands (like /models or /typo) set status_notice locally and never submit to LLM
+    let st_u = sample_state()
+    let act1 = sanguine.tui.submit_input(mut st_u, "/models", false)
+    assert act1 == .SlashHandled
+    assert st_u.status_notice == "unknown command: /models (try /help)"
+    assert st_u.transcript.is_empty()
+
+    st_u.busy = true
+    let act2 = sanguine.tui.submit_input(mut st_u, "/typo arg", false)
+    assert act2 == .SlashHandled
+    assert st_u.status_notice == "unknown command: /typo arg (try /help)"
+    assert st_u.queued_steers.is_empty() && st_u.transcript.is_empty()
+
+    let st_u2 = sample_state()
+    let _ = st_u2.input.paste("/typo")
+    let out_u = sanguine.tui.handle_terminal_event(
+        mut st_u2,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_u == .Redraw
+    assert st_u2.status_notice == "unknown command: /typo (try /help)"
+    assert st_u2.transcript.is_empty()
+}
+
+test "take_unflushed_inline_turns flushes newly completed turns once, sanitizes ANSI, and retains full transcript for Ctrl+F" {
+    let st = sample_state()
+    assert st.flushed_transcript_count == 0
+    assert sanguine.tui.take_unflushed_inline_turns(mut st) == ""
+
+    st.push_transcript_line("user", "first prompt")
+    st.push_transcript_line("assistant", "hello **world**\nsecond line")
+    let chunk1 = sanguine.tui.take_unflushed_inline_turns(mut st)
+    assert chunk1.contains("[user] first prompt")
+    assert chunk1.contains("[assistant]") && chunk1.contains("hello") && chunk1.contains("world") && chunk1.contains("second line")
+    assert chunk1.ends_with("\n")
+    for line in chunk1.split("\n") {
+        assert !terminal.has_term_hazard(line)
+    }
+    assert st.flushed_transcript_count == 2
+
+    // Subsequent call without new items returns empty string (no duplicate flushing)
+    assert sanguine.tui.take_unflushed_inline_turns(mut st) == ""
+
+    // Even raw unsanitized ANSI sequences pushed directly into transcript are sanitized on flush
+    st.transcript.push(sanguine.tui.TranscriptItem {
+        role: "tool",
+        body: "\x1b]52;c;SGVsbG8=\x07\x1b[2Jsafe_tool_line",
+        collapsed: false,
+    })
+    let chunk2 = sanguine.tui.take_unflushed_inline_turns(mut st)
+    assert !chunk2.contains("first prompt")
+    assert chunk2.contains("[tool]") && chunk2.contains("safe_tool_line")
+    assert !chunk2.contains("SGVsbG8=") && chunk2.ends_with("\n")
+    for line in chunk2.split("\n") {
+        assert !terminal.has_term_hazard(line)
+    }
+    assert st.flushed_transcript_count == 3
+
+    // Full history remains retained in st.transcript for Ctrl+F fullscreen mode
+    assert st.transcript.len() == 3
+    let _ = sanguine.tui.handle_msg(mut st, .ToggleFullscreen)
+    assert st.fullscreen
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("first prompt")
+}
