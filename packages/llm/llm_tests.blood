@@ -469,3 +469,10 @@ test "builtin registry includes minimax and openai-codex subscription profiles" 
     assert cx.provider == "openai-codex" && cx.id == "gpt-5.6-codex"
     assert cx.auth_mode == .OAuth && cx_lvl == .High
 }
+
+test "toml config parses optional [interop] harness mount flags defaulting to false" {
+    let def = sanguine.llm.SanguineConfig.default()
+    assert !def.interop.antigravity && !def.interop.pi && !def.interop.codex
+    let parsed = sanguine.llm.SanguineConfig.parse_toml("[interop]\nantigravity = true\npi = true\ncodex = false\n")?
+    assert parsed.interop.antigravity && parsed.interop.pi && !parsed.interop.codex
+}

@@ -24,6 +24,13 @@ pub struct CompactionConfig {
     pub tier1_pct: u64 = 75
 }
 
+@derive(Copy, Eq, Show)
+pub struct InteropConfig {
+    pub antigravity: bool = false
+    pub pi: bool = false
+    pub codex: bool = false
+}
+
 @derive(Eq, Show)
 pub struct SanguineConfig {
     pub default_model: str = "anthropic/claude-opus-5-6:high"
@@ -33,6 +40,7 @@ pub struct SanguineConfig {
     pub providers: Vec<ProviderConfig> = []
     pub models: Vec<ModelOverride> = []
     pub compaction: CompactionConfig = CompactionConfig {}
+    pub interop: InteropConfig = InteropConfig {}
 }
 
 @derive(Eq, Show)
@@ -79,6 +87,17 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
         }
         if ct.get_int("tier1_pct") is .Some(v) && v > 0 {
             cfg.compaction.tier1_pct = v.to_u64()
+        }
+    }
+    if doc.get_table("interop") is .Some(it) {
+        if it.get_bool("antigravity") is .Some(b) {
+            cfg.interop.antigravity = b
+        }
+        if it.get_bool("pi") is .Some(b) {
+            cfg.interop.pi = b
+        }
+        if it.get_bool("codex") is .Some(b) {
+            cfg.interop.codex = b
         }
     }
     if doc.get("providers") is .Some(pval) {

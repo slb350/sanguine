@@ -1,0 +1,166 @@
+namespace sanguine.interop
+
+priv fn json_field_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Str { value: v } {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_field_bool(keys: [str], values: [std.json.Value], wanted: str) -> Option<bool> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Bool { value: b } {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn json_field_u64(keys: [str], values: [std.json.Value], wanted: str) -> Option<u64> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Number { value: num } {
+            let parsed: Option<u64> = try std.text.parse_u64(num.text)
+            if parsed is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn json_field_str_list(keys: [str], values: [std.json.Value], wanted: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .List { items } {
+            for j in 0..items.len() {
+                if items[j] is .Str { value: v } {
+                    out.push(v.clone())
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn json_field_env_pairs(keys: [str], values: [std.json.Value], wanted: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Object { keys: ek, values: ev } {
+            let en = std.num.min<u64>(ek.len(), ev.len())
+            for j in 0..en {
+                if ev[j] is .Str { value: v } {
+                    out.push((ek[j].clone(), v.clone()))
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+/// Parses an MCP server registry JSON file (`mcpServers` or `servers` object) strictly read-only.
+pub fn parse_mcp_json_file(
+    path: str,
+    source: str,
+    mut out: Vec<sanguine.core.McpServerSpec>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else {
+        warnings.push("interop ($source): unable to read `$path`")
+        return
+    }
+    let root_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let .Some(.Object { keys, values }) = move root_opt else {
+        warnings.push("interop ($source): malformed JSON in `$path`")
+        return
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if (keys[i] == "mcpServers" || keys[i] == "servers") && values[i] is .Object { keys: sk, values: sv } {
+            let sn = std.num.min<u64>(sk.len(), sv.len())
+            for j in 0..sn {
+                let sname = sk[j].clone()
+                if sv[j] is .Object { keys: fk, values: fv } {
+                    if json_field_bool(fk.view_of(), fv.view_of(), "disabled") == .Some(true)
+                        || json_field_bool(fk.view_of(), fv.view_of(), "enabled") == .Some(false) {
+                        continue
+                    }
+                    let eager = json_field_bool(fk.view_of(), fv.view_of(), "eager") ?? false
+                    let url = json_field_str(fk.view_of(), fv.view_of(), "url")
+                        ?? (json_field_str(fk.view_of(), fv.view_of(), "serverUrl") ?? "")
+                    let cmd = json_field_str(fk.view_of(), fv.view_of(), "command") ?? ""
+                    if !url.is_empty() {
+                        let bearer_env = json_field_str(fk.view_of(), fv.view_of(), "bearerEnv") ?? ""
+                        let oauth_prov = json_field_str(fk.view_of(), fv.view_of(), "oauthProvider")
+                        out.push(sanguine.core.McpServerSpec {
+                            name: sname,
+                            transport: .StreamableHttp { url, bearer_env, oauth_provider: oauth_prov },
+                            eager,
+                            source: source.clone(),
+                        })
+                    } else if !cmd.is_empty() {
+                        let args = json_field_str_list(fk.view_of(), fv.view_of(), "args")
+                        let env = json_field_env_pairs(fk.view_of(), fv.view_of(), "env")
+                        let cwd = json_field_str(fk.view_of(), fv.view_of(), "cwd") ?? ""
+                        out.push(sanguine.core.McpServerSpec {
+                            name: sname,
+                            transport: .Stdio { command: cmd, args, env, cwd },
+                            eager,
+                            source: source.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn add_inspect_only_file(harness: str, path: str, mut rules: Vec<InspectOnlyRule>) needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)) is .Ok(st) && st.kind is .File {
+        rules.push(InspectOnlyRule {
+            harness: harness.clone(),
+            path: path.clone(),
+            byte_len: st.len,
+        })
+    }
+}
+
+/// Strictly read-only discovery of Antigravity / Gemini CLI assets (`~/.gemini/`, `~/.agents/skills/`).
+pub fn discover_antigravity(
+    home: str,
+    mut inv: InteropInventory,
+) needs { std.sys.Fs } {
+    let mcp_path = std.path.join(home, ".gemini/config/mcp_config.json")
+    parse_mcp_json_file(mcp_path, "antigravity", mut inv.mcp_servers, mut inv.warnings)
+
+    let ag_skills1 = std.path.join(home, ".agents/skills")
+    if (try std.sys.Fs.exists(ag_skills1)).ok() ?? false {
+        inv.skill_dirs.push((ag_skills1, "antigravity"))
+    }
+    let ag_skills2 = std.path.join(home, ".gemini/config/skills")
+    if (try std.sys.Fs.exists(ag_skills2)).ok() ?? false {
+        inv.skill_dirs.push((ag_skills2, "antigravity"))
+    }
+
+    // External rules are inspect-only — NEVER auto-injected into Sanguine prompts
+    let rules_dir = std.path.join(home, ".gemini/config/rules")
+    if (try std.sys.Fs.list(rules_dir)) is .Ok(entries) {
+        for e in move entries {
+            if e.kind is .File && e.name.ends_with(".md") {
+                add_inspect_only_file("antigravity", std.path.join(rules_dir, e.name), mut inv.inspect_only_rules)
+            }
+        }
+    }
+}

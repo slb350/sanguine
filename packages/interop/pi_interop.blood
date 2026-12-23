@@ -1,0 +1,210 @@
+namespace sanguine.interop
+
+priv fn looks_like_env_var_name(s: str) -> bool {
+    let t = s.trim()
+    if t.is_empty() {
+        return false
+    }
+    let body = if t.starts_with("$") { t[1..t.len()].clone() } else { t }
+    if body.is_empty() {
+        return false
+    }
+    // Only treat ALL_CAPS_UNDERSCORE identifiers (or `$VAR`) as env-var references;
+    // never copy literal secret tokens into `ModelSpec.api_key_env`!
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_pi_api_key_env(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("$") {
+        let stripped = t[1..t.len()]
+        if looks_like_env_var_name(stripped) {
+            return stripped.clone()
+        }
+        return ""
+    }
+    if looks_like_env_var_name(t) {
+        return t
+    }
+    ""
+}
+
+priv fn parse_pi_models_json(
+    path: str,
+    mut models: Vec<sanguine.llm.ModelSpec>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else {
+        warnings.push("interop (pi): unable to read `$path`")
+        return
+    }
+    let root_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let .Some(.Object { keys, values }) = move root_opt else {
+        warnings.push("interop (pi): malformed JSON in `$path`")
+        return
+    }
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] != "providers" { continue }
+        let .Object { keys: pk, values: pv } = values[i] else { continue }
+        let pn = std.num.min<u64>(pk.len(), pv.len())
+        for j in 0..pn {
+            let prov_name = pk[j].clone()
+            let .Object { keys: fk, values: fv } = pv[j] else { continue }
+            let base_url = json_field_str(fk.view_of(), fv.view_of(), "baseUrl") ?? ""
+            let api_kind_s = json_field_str(fk.view_of(), fv.view_of(), "api") ?? "openai-completions"
+            let raw_key = json_field_str(fk.view_of(), fv.view_of(), "apiKey") ?? ""
+            let api_key_env = extract_pi_api_key_env(raw_key)
+            let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost")
+            let kind: sanguine.llm.ProviderKind = if api_kind_s.contains("anthropic") {
+                .Anthropic
+            } else if is_local {
+                .LocalOpenAi
+            } else {
+                .OpenAiChat
+            }
+            let fn_len = std.num.min<u64>(fk.len(), fv.len())
+            for k in 0..fn_len {
+                if fk[k] != "models" { continue }
+                let .List { items } = fv[k] else { continue }
+                for m_idx in 0..items.len() {
+                    let .Object { keys: mk, values: mv } = items[m_idx] else { continue }
+                    let mid = json_field_str(mk.view_of(), mv.view_of(), "id") ?? ""
+                    if mid.is_empty() { continue }
+                    let n_ctx = json_field_u64(mk.view_of(), mv.view_of(), "contextWindow") ?? 128_000u64
+                    let max_out = json_field_u64(mk.view_of(), mv.view_of(), "maxTokens") ?? 32_768u64
+                    let reasoning = json_field_bool(mk.view_of(), mv.view_of(), "reasoning") ?? false
+                    let inputs = json_field_str_list(mk.view_of(), mv.view_of(), "input")
+                    let supports_images = for inp in inputs {
+                        if inp == "image" { break true }
+                    } else {
+                        false
+                    }
+                    let thinking_levels: Vec<sanguine.llm.ThinkingLevel> = if reasoning {
+                        [.Off, .Low, .Medium, .High, .XHigh]
+                    } else {
+                        [.Off]
+                    }
+                    let extra_body = ""
+                    let mn = std.num.min<u64>(mk.len(), mv.len())
+                    for fidx in 0..mn {
+                        if mk[fidx] == "samplingParams" && mv[fidx] is .Object { .. } {
+                            extra_body = std.json.encode(mv[fidx])
+                            break
+                        }
+                    }
+                    models.push(sanguine.llm.ModelSpec {
+                        provider: prov_name.clone(),
+                        id: mid,
+                        kind,
+                        base_url: base_url.clone(),
+                        n_ctx,
+                        max_output_tokens: max_out,
+                        supports_images,
+                        thinking_levels,
+                        extra_body_json: extra_body,
+                        api_key_env: api_key_env.clone(),
+                    })
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_pi_agent_role(path: str, source: str) -> Option<RoleDef> needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else {
+        return .None
+    }
+    let lines = raw.split("\n")
+    if lines.is_empty() || lines[0].trim() != "---" {
+        return .None
+    }
+    let name = ""
+    let desc = ""
+    let model: Option<str> = .None
+    let tools: Vec<str> = []
+    let i: u64 = 1
+    while i < lines.len() {
+        let line = lines[i].trim()
+        if line == "---" || line == "..." {
+            break
+        }
+        if line.starts_with("name:") {
+            name = line[5..line.len()].trim()
+        } else if line.starts_with("description:") {
+            desc = line[12..line.len()].trim()
+        } else if line.starts_with("model:") {
+            let mv = line[6..line.len()].trim()
+            if !mv.is_empty() {
+                model = .Some(mv)
+            }
+        } else if line.starts_with("tools:") {
+            let tv = line[6..line.len()].trim()
+            for tok in tv.split(",") {
+                let clean = tok.trim()
+                if !clean.is_empty() {
+                    tools.push(clean)
+                }
+            }
+        }
+        i += 1
+    }
+    if name.is_empty() {
+        return .None
+    }
+    .Some(RoleDef {
+        name,
+        description: if desc.is_empty() { "Imported pi agent role" } else { desc },
+        model,
+        tools,
+        path: path.clone(),
+        source: source.clone(),
+    })
+}
+
+/// Strictly read-only discovery of `pi` assets (`~/.pi/agent/`, `<repo>/.pi/`).
+pub fn discover_pi(
+    home: str,
+    repo_root: str,
+    include_repo_exec: bool,
+    mut inv: InteropInventory,
+) needs { std.sys.Fs } {
+    let pi_home = std.path.join(home, ".pi/agent")
+    if include_repo_exec && !repo_root.is_empty() {
+        parse_mcp_json_file(std.path.join(repo_root, ".pi/mcp.json"), "pi-repo", mut inv.mcp_servers, mut inv.warnings)
+        let repo_skills = std.path.join(repo_root, ".pi/skills")
+        if (try std.sys.Fs.exists(repo_skills)).ok() ?? false {
+            inv.skill_dirs.push((repo_skills, "pi-repo"))
+        }
+    }
+    parse_pi_models_json(std.path.join(pi_home, "models.json"), mut inv.models, mut inv.warnings)
+    parse_mcp_json_file(std.path.join(pi_home, "mcp.json"), "pi", mut inv.mcp_servers, mut inv.warnings)
+    let user_skills = std.path.join(pi_home, "skills")
+    if (try std.sys.Fs.exists(user_skills)).ok() ?? false {
+        inv.skill_dirs.push((user_skills, "pi"))
+    }
+    let agents_dir = std.path.join(pi_home, "agents")
+    if (try std.sys.Fs.list(agents_dir)) is .Ok(entries) {
+        for e in move entries {
+            if e.kind is .File && e.name.ends_with(".md") {
+                if parse_pi_agent_role(std.path.join(agents_dir, e.name), "pi") is .Some(role) {
+                    inv.roles.push(move role)
+                }
+            }
+        }
+    }
+    // `SYSTEM.md` is strictly inspect/import-only — never auto-injected
+    add_inspect_only_file("pi", std.path.join(pi_home, "SYSTEM.md"), mut inv.inspect_only_rules)
+}

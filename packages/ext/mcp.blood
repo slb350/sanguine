@@ -1,20 +1,6 @@
 namespace sanguine.ext
 
 @derive(Eq, Show)
-pub enum McpTransportKind {
-    Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
-    StreamableHttp { url: str, bearer_env: str, oauth_provider: Option<str> }
-}
-
-@derive(Eq, Show)
-pub struct McpServerSpec {
-    pub name: str
-    pub transport: McpTransportKind
-    pub eager: bool = false
-    pub source: str = "sanguine"
-}
-
-@derive(Eq, Show)
 pub enum McpError {
     NotFound { name: str }
     Transport { message: str }
@@ -26,7 +12,7 @@ priv const MAX_MCP_IMAGE_B64_CHARS: u64 = 14_000_000
 priv const MCP_TIMEOUT_MS: u64 = 15_000
 
 priv struct LiveMcpServer {
-    priv spec: McpServerSpec
+    priv spec: sanguine.core.McpServerSpec
     priv procs: Vec<RpcProc>
     priv http_session_id: Option<str>
     priv http_next_id: i64
@@ -50,7 +36,7 @@ pub fn McpManager.empty() -> McpManager {
     McpManager { servers: [], auth_store_path: "" }
 }
 
-pub fn McpManager.new(move specs: Vec<McpServerSpec>) -> McpManager {
+pub fn McpManager.new(move specs: Vec<sanguine.core.McpServerSpec>) -> McpManager {
     let servers: Vec<LiveMcpServer> = []
     for sp in move specs {
         servers.push(LiveMcpServer {

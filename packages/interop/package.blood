@@ -1,0 +1,11 @@
+Package {
+    name: "sanguine.interop"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "sanguine.llm" }
+        Dep { name: "toml", source: .Blood }
+    ]
+    caps: [.Fs, .Env]
+    test_caps: [.Fs, .Env]
+}

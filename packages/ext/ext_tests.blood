@@ -233,7 +233,7 @@ test "mcp stdio client connects lazily and decodes CUA base64 PNG image tool out
 
         provide { sanguine.core.ArtifactStore.Fs(art_dir), sanguine.curl.CurlSys } {
             let mgr = sanguine.ext.McpManager.new([
-                sanguine.ext.McpServerSpec {
+                sanguine.core.McpServerSpec {
                     name: "cua",
                     transport: .Stdio {
                         command: "python3",
@@ -324,7 +324,7 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
                     }
                 }
                 let mgr = sanguine.ext.McpManager.new([
-                    sanguine.ext.McpServerSpec {
+                    sanguine.core.McpServerSpec {
                         name: "remote",
                         transport: .StreamableHttp {
                             url: "http://127.0.0.1:${port}/mcp",

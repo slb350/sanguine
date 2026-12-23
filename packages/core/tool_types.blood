@@ -56,3 +56,17 @@ pub service ToolRunner {
         cancel: std.tasks.CancelToken,
     ) -> ToolOutput fails { ToolError };
 }
+
+@derive(Eq, Show)
+pub enum McpTransportKind {
+    Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
+    StreamableHttp { url: str, bearer_env: str, oauth_provider: Option<str> }
+}
+
+@derive(Eq, Show)
+pub struct McpServerSpec {
+    pub name: str
+    pub transport: McpTransportKind
+    pub eager: bool = false
+    pub source: str = "sanguine"
+}

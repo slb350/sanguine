@@ -1,0 +1,200 @@
+namespace sanguine.interop
+
+@derive(Eq, Show)
+pub struct RoleDef {
+    pub name: str
+    pub description: str
+    pub model: Option<str>
+    pub tools: Vec<str>
+    pub path: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct InspectOnlyRule {
+    pub harness: str
+    pub path: str
+    pub byte_len: u64
+}
+
+@derive(Eq, Show)
+pub struct InteropInventory {
+    pub models: Vec<sanguine.llm.ModelSpec>
+    pub mcp_servers: Vec<sanguine.core.McpServerSpec>
+    pub skill_dirs: Vec<(str, str)>
+    pub roles: Vec<RoleDef>
+    pub inspect_only_rules: Vec<InspectOnlyRule>
+    pub warnings: Vec<str>
+}
+
+pub fn InteropInventory.empty() -> InteropInventory {
+    InteropInventory {
+        models: [],
+        mcp_servers: [],
+        skill_dirs: [],
+        roles: [],
+        inspect_only_rules: [],
+        warnings: [],
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct InteropMountConfig {
+    pub antigravity: bool = false
+    pub pi: bool = false
+    pub codex: bool = false
+}
+
+pub fn InteropMountConfig.from_config(c: sanguine.llm.InteropConfig) -> InteropMountConfig {
+    InteropMountConfig {
+        antigravity: c.antigravity,
+        pi: c.pi,
+        codex: c.codex,
+    }
+}
+
+priv fn dedup_mcp_servers(move raw: Vec<sanguine.core.McpServerSpec>) -> Vec<sanguine.core.McpServerSpec> {
+    let out: Vec<sanguine.core.McpServerSpec> = []
+    for srv in move raw {
+        let seen = for existing in out {
+            if existing.name == srv.name { break true }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(move srv)
+        }
+    }
+    out
+}
+
+priv fn dedup_models(move raw: Vec<sanguine.llm.ModelSpec>) -> Vec<sanguine.llm.ModelSpec> {
+    let out: Vec<sanguine.llm.ModelSpec> = []
+    for m in move raw {
+        let key = m.qualified()
+        let seen = for existing in out {
+            if existing.qualified() == key { break true }
+        } else {
+            false
+        }
+        if !seen {
+            out.push(move m)
+        }
+    }
+    out
+}
+
+/// Discovers Sanguine + opt-in external harness configs (`repo > user > antigravity > pi > codex`),
+/// strictly read-only on all external directories.
+pub fn discover_all_with_trust(
+    home: str,
+    repo_root: str,
+    mounts: InteropMountConfig,
+    repo_trusted: bool,
+) -> InteropInventory needs { std.sys.Fs } {
+    let inv = InteropInventory.empty()
+
+    // 1. Sanguine repo-local MCP (only when repo is trusted) + user-level MCP
+    if repo_trusted && !repo_root.is_empty() {
+        parse_mcp_json_file(std.path.join(repo_root, ".sanguine/mcp.json"), "sanguine-repo", mut inv.mcp_servers, mut inv.warnings)
+    }
+    parse_mcp_json_file(std.path.join(home, ".sanguine/mcp.json"), "sanguine", mut inv.mcp_servers, mut inv.warnings)
+
+    // 2. Opt-in external harnesses in precedence order: Antigravity -> pi -> Codex
+    if mounts.antigravity {
+        discover_antigravity(home, mut inv)
+    }
+    if mounts.pi {
+        discover_pi(home, repo_root, repo_trusted, mut inv)
+    }
+    if mounts.codex {
+        discover_codex(home, repo_root, repo_trusted, mut inv)
+    }
+
+    inv.mcp_servers = dedup_mcp_servers(move inv.mcp_servers)
+    inv.models = dedup_models(move inv.models)
+    inv
+}
+
+/// Convenience wrapper assuming repo-local interop files are permitted (used in tests & inspect).
+pub fn discover_all(
+    home: str,
+    repo_root: str,
+    mounts: InteropMountConfig,
+) -> InteropInventory needs { std.sys.Fs } {
+    discover_all_with_trust(home, repo_root, mounts, true)
+}
+
+/// Formats a human-readable, redacted inspection report of all discovered interop assets.
+pub fn format_inspect_report(inv: InteropInventory) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("Sanguine Cross-Harness Interop Report (strictly read-only)\n")
+    out.push_str("  MCP servers (${inv.mcp_servers.len()}):\n")
+    for s in inv.mcp_servers {
+        let kind_lbl = match s.transport {
+            .Stdio { command, .. } => "stdio ($command)"
+            .StreamableHttp { url, .. } => "http ($url)"
+        }
+        out.push_str("    - ${s.name} [${s.source}]: $kind_lbl\n")
+    }
+    out.push_str("  Imported models (${inv.models.len()}):\n")
+    for m in inv.models {
+        let key_note = if m.api_key_env.is_empty() { "no env var" } else { "env:${m.api_key_env}" }
+        out.push_str("    - ${m.qualified()} (ctx=${m.n_ctx}, $key_note)\n")
+    }
+    out.push_str("  Skill directories (${inv.skill_dirs.len()}):\n")
+    for d in inv.skill_dirs {
+        out.push_str("    - ${d.0} [${d.1}]\n")
+    }
+    out.push_str("  Agent roles (${inv.roles.len()}):\n")
+    for r in inv.roles {
+        out.push_str("    - ${r.name} [${r.source}]: ${r.description}\n")
+    }
+    out.push_str("  External rules (inspect-only, never auto-injected) (${inv.inspect_only_rules.len()}):\n")
+    for r in inv.inspect_only_rules {
+        out.push_str("    - [${r.harness}] ${r.path} (${r.byte_len} bytes)\n")
+    }
+    if !inv.warnings.is_empty() {
+        out.push_str("  Warnings (${inv.warnings.len()}):\n")
+        for w in inv.warnings {
+            out.push_str("    ! $w\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Explicitly copies an external rule/system file into a Sanguine `AGENTS.md` (or creates it),
+/// appending with a clear source marker while never modifying `src_path`.
+pub fn import_rule_snippet(
+    src_path: str,
+    dest_agents_md: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw_bytes = std.sys.Fs.read(src_path)?
+    let snippet = std.text.from_utf8_lossy(raw_bytes.view_of())
+    let existing = if (try std.sys.Fs.exists(dest_agents_md)).ok() ?? false {
+        let cur = std.sys.Fs.read(dest_agents_md)?
+        std.text.from_utf8_lossy(cur.view_of())
+    } else {
+        ""
+    }
+    let dir = (try std.path.parent(dest_agents_md)).ok() ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let out = std.bytes.Bytes.new()
+    if !existing.is_empty() {
+        out.push_str(existing)
+        if !existing.ends_with("\n") {
+            out.push_byte('\n')
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("<!-- Imported explicitly from ${src_path} -->\n")
+    out.push_str(snippet)
+    if !snippet.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    let combined = out.to_str() ?? ""
+    std.sys.Fs.write(dest_agents_md, std.bytes.of_str(combined))?
+    combined
+}

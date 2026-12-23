@@ -1,0 +1,114 @@
+namespace sanguine.interop.tests
+
+test "interop discovers Antigravity, pi, and Codex configs read-only with precedence, redaction, and corruption isolation" {
+    provide { std.sys.MemFs } {
+        let home = "/home/user"
+        let repo = "/work/proj"
+        std.sys.Fs.make_dir_all("${home}/.sanguine")?
+        std.sys.Fs.make_dir_all("${home}/.gemini/config/rules")?
+        std.sys.Fs.make_dir_all("${home}/.agents/skills/my-ag-skill")?
+        std.sys.Fs.make_dir_all("${home}/.pi/agent/agents")?
+        std.sys.Fs.make_dir_all("${home}/.codex")?
+        std.sys.Fs.make_dir_all("${repo}/.sanguine")?
+
+        // Sanguine user MCP (higher precedence than external on duplicate server name `shared_srv`)
+        std.sys.write_text(
+            "${home}/.sanguine/mcp.json",
+            "{\"mcpServers\":{\"shared_srv\":{\"command\":\"sanguine-bin\",\"args\":[\"--native\"]}}}",
+        )?
+
+        // Antigravity MCP + skills + inspect-only rule
+        std.sys.write_text(
+            "${home}/.gemini/config/mcp_config.json",
+            "{\"mcpServers\":{\"cua-driver\":{\"command\":\"cua-driver\",\"args\":[\"mcp\",\"--direct\"]},\"shared_srv\":{\"command\":\"ag-loses\"}}}",
+        )?
+        std.sys.write_text("${home}/.gemini/config/rules/global.md", "# Do not auto-inject\n")?
+
+        // pi models.json (with samplingParams + literal apiKey that MUST NOT leak), mcp.json, agent role, SYSTEM.md
+        let pi_models = "{\"providers\":{\"local-mlx\":{\"baseUrl\":\"http://127.0.0.1:8080/v1\",\"api\":\"openai-completions\",\"apiKey\":\"sk-pi-secret-do-not-leak\",\"models\":[{\"id\":\"qwen3-coder\",\"reasoning\":true,\"input\":[\"text\",\"image\"],\"contextWindow\":131072,\"maxTokens\":32768,\"samplingParams\":{\"temperature\":0.6,\"chat_template_kwargs\":{\"enable_thinking\":true}}}]}}}"
+        std.sys.write_text("${home}/.pi/agent/models.json", pi_models)?
+        std.sys.write_text("${home}/.pi/agent/mcp.json", "{\"mcpServers\":{\"pi-docs\":{\"url\":\"https://docs.example.com/mcp\"}}}")?
+        std.sys.write_text("${home}/.pi/agent/agents/reviewer.md", "---\nname: reviewer\ndescription: Strict code reviewer\nmodel: anthropic/claude-opus-5-6\ntools: read, grep\n---\nReview carefully.\n")?
+        std.sys.write_text("${home}/.pi/agent/SYSTEM.md", "# External pi system prompt\n")?
+
+        // Codex config.toml with stdio + HTTP + disabled server + custom provider
+        let codex_toml = "[mcp_servers.cx_stdio]\ncommand = \"npx\"\nargs = [\"-y\", \"server\"]\n\n[mcp_servers.cx_disabled]\ncommand = \"nope\"\nenabled = false\n\n[mcp_servers.cx_http]\nurl = \"https://mcp.example.org/v1\"\n\n[model_providers.homelab]\nbase_url = \"http://127.0.0.1:9000/v1\"\nenv_key = \"HOMELAB_API_KEY\"\n"
+        std.sys.write_text("${home}/.codex/config.toml", codex_toml)?
+        std.sys.write_text("${home}/.codex/AGENTS.md", "# Codex global agents\n")?
+
+        let mounts = sanguine.interop.InteropMountConfig {
+            antigravity: true,
+            pi: true,
+            codex: true,
+        }
+        let inv = sanguine.interop.discover_all(home, repo, mounts)
+        assert inv.warnings.is_empty()
+
+        // MCP precedence: shared_srv comes from sanguine, plus cua-driver, pi-docs, cx_stdio, cx_http (cx_disabled skipped!)
+        assert inv.mcp_servers.len() == 5
+        let shared_winner = for s in inv.mcp_servers {
+            if s.name == "shared_srv" { break s.source.clone() }
+        } else {
+            ""
+        }
+        assert shared_winner == "sanguine"
+        let has_disabled = for s in inv.mcp_servers {
+            if s.name == "cx_disabled" { break true }
+        } else {
+            false
+        }
+        assert !has_disabled
+
+        // pi model imported with full contextWindow & samplingParams in extra_body_json, zero secret leakage
+        assert inv.models.len() == 2
+        let has_mlx = for m in inv.models {
+            if m.provider == "local-mlx" && m.id == "qwen3-coder"
+                && m.n_ctx == 131072 && m.supports_images && m.extra_body_json.contains("enable_thinking") {
+                break true
+            }
+        } else {
+            false
+        }
+        assert has_mlx
+
+        // Role discovered from pi agents/*.md
+        assert inv.roles.len() == 1 && inv.roles[0].name == "reviewer"
+
+        // Global rules & SYSTEM.md are strictly inspect_only_rules (never auto-injected!)
+        assert inv.inspect_only_rules.len() == 3
+
+        // Inspect report NEVER leaks literal apiKey from pi models.json
+        let rep = sanguine.interop.format_inspect_report(inv)
+        assert !rep.contains("sk-pi-secret-do-not-leak")
+        assert rep.contains("cua-driver") && rep.contains("local-mlx/qwen3-coder") && rep.contains("inspect-only")
+
+        // Explicit import copies snippet to destination without modifying source
+        let dest = "${repo}/AGENTS.md"
+        let _ = sanguine.interop.import_rule_snippet("${home}/.gemini/config/rules/global.md", dest)?
+        assert std.sys.Fs.read_text(dest)?.contains("Do not auto-inject")
+        assert std.sys.Fs.read_text("${home}/.gemini/config/rules/global.md")? == "# Do not auto-inject\n"
+    }
+}
+
+test "interop isolates malformed config in one harness without breaking discovery of others" {
+    provide { std.sys.MemFs } {
+        let home = "/home/broken"
+        let repo = "/work/empty"
+        std.sys.Fs.make_dir_all("${home}/.gemini/config")?
+        std.sys.Fs.make_dir_all("${home}/.pi/agent")?
+        std.sys.Fs.make_dir_all("${home}/.codex")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        std.sys.write_text("${home}/.gemini/config/mcp_config.json", "{\"mcpServers\":{\"ok-ag\":{\"command\":\"echo\"}}}")?
+        std.sys.write_text("${home}/.pi/agent/models.json", "{not valid json!!!")?
+        std.sys.write_text("${home}/.codex/config.toml", "[unclosed_table\n")?
+
+        let inv = sanguine.interop.discover_all(home, repo, sanguine.interop.InteropMountConfig {
+            antigravity: true,
+            pi: true,
+            codex: true,
+        })
+        assert inv.warnings.len() >= 2
+        assert inv.mcp_servers.len() == 1 && inv.mcp_servers[0].name == "ok-ag"
+    }
+}

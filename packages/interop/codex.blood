@@ -1,0 +1,119 @@
+namespace sanguine.interop
+
+priv fn parse_codex_toml_file(
+    path: str,
+    source: str,
+    mut models: Vec<sanguine.llm.ModelSpec>,
+    mut mcp_servers: Vec<sanguine.core.McpServerSpec>,
+    mut warnings: Vec<str>,
+) needs { std.sys.Fs } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else {
+        warnings.push("interop ($source): unable to read `$path`")
+        return
+    }
+    let doc_res = try toml.parse(raw)
+    let .Ok(doc) = move doc_res else {
+        warnings.push("interop ($source): malformed TOML in `$path`")
+        return
+    }
+    if doc.get("mcp_servers") is .Some(.Table(entries)) {
+        for e in entries {
+            let sname = e.key.clone()
+            if e.value.get_bool("enabled") == .Some(false) {
+                continue
+            }
+            let url = e.value.get_str("url") ?? ""
+            let cmd = e.value.get_str("command") ?? ""
+            if !url.is_empty() {
+                let bearer_env = e.value.get_str("bearer_token_env_var") ?? ""
+                mcp_servers.push(sanguine.core.McpServerSpec {
+                    name: sname,
+                    transport: .StreamableHttp { url, bearer_env, oauth_provider: .None },
+                    eager: false,
+                    source: source.clone(),
+                })
+            } else if !cmd.is_empty() {
+                let args: Vec<str> = []
+                if e.value.get("args") is .Some(.Array(items)) {
+                    for it in items {
+                        if it is .Str(sv) { args.push(sv.clone()) }
+                    }
+                }
+                let env: Vec<(str, str)> = []
+                if e.value.get("env") is .Some(.Table(env_entries)) {
+                    for ee in env_entries {
+                        if ee.value is .Str(sv) {
+                            env.push((ee.key.clone(), sv.clone()))
+                        }
+                    }
+                }
+                let cwd = e.value.get_str("cwd") ?? ""
+                mcp_servers.push(sanguine.core.McpServerSpec {
+                    name: sname,
+                    transport: .Stdio { command: cmd, args, env, cwd },
+                    eager: false,
+                    source: source.clone(),
+                })
+            }
+        }
+    }
+    if doc.get("model_providers") is .Some(.Table(entries)) {
+        for e in entries {
+            let pname = e.key.clone()
+            let base_url = e.value.get_str("base_url") ?? ""
+            if base_url.is_empty() {
+                continue
+            }
+            let env_key = e.value.get_str("env_key") ?? ""
+            let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost")
+            let kind: sanguine.llm.ProviderKind = if is_local { .LocalOpenAi } else { .OpenAiChat }
+            models.push(sanguine.llm.ModelSpec {
+                provider: pname,
+                id: "default",
+                kind,
+                base_url,
+                n_ctx: 128_000u64,
+                max_output_tokens: 32_768u64,
+                supports_images: true,
+                thinking_levels: [.Off, .Low, .Medium, .High],
+                api_key_env: env_key,
+            })
+        }
+    }
+}
+
+/// Strictly read-only discovery of Codex CLI assets (`~/.codex/`, `<repo>/.codex/`).
+pub fn discover_codex(
+    home: str,
+    repo_root: str,
+    include_repo_exec: bool,
+    mut inv: InteropInventory,
+) needs { std.sys.Fs } {
+    if include_repo_exec && !repo_root.is_empty() {
+        parse_codex_toml_file(
+            std.path.join(repo_root, ".codex/config.toml"),
+            "codex-repo",
+            mut inv.models,
+            mut inv.mcp_servers,
+            mut inv.warnings,
+        )
+    }
+    let codex_home = std.path.join(home, ".codex")
+    parse_codex_toml_file(
+        std.path.join(codex_home, "config.toml"),
+        "codex",
+        mut inv.models,
+        mut inv.mcp_servers,
+        mut inv.warnings,
+    )
+    let skills_dir = std.path.join(codex_home, "skills")
+    if (try std.sys.Fs.exists(skills_dir)).ok() ?? false {
+        inv.skill_dirs.push((skills_dir, "codex"))
+    }
+    // Global Codex AGENTS.md is strictly inspect/import-only
+    add_inspect_only_file("codex", std.path.join(codex_home, "AGENTS.md"), mut inv.inspect_only_rules)
+}
