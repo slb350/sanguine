@@ -29,6 +29,7 @@ pub struct SanguineConfig {
     pub default_model: str = "anthropic/claude-opus-5-6:high"
     pub decision_model: str = "anthropic/claude-haiku-5-5:off"
     pub mode: sanguine.core.ExecutionMode = .Auto
+    pub max_steps_per_turn: u64 = 64
     pub providers: Vec<ProviderConfig> = []
     pub models: Vec<ModelOverride> = []
     pub compaction: CompactionConfig = CompactionConfig {}
@@ -60,6 +61,16 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
         match parsed_mode {
             .Ok(em) => cfg.mode = em
             .Err(_) => fail ConfigError { message: "unknown execution mode: $mode_str" }
+        }
+    }
+    if doc.get("max_steps_per_turn") is .Some(ms_val) {
+        if ms_val is .Int(v) {
+            if v <= 0 {
+                fail ConfigError { message: "max_steps_per_turn must be > 0 (got $v)" }
+            }
+            cfg.max_steps_per_turn = v.to_u64()
+        } else {
+            fail ConfigError { message: "max_steps_per_turn must be a positive integer" }
         }
     }
     if doc.get_table("compaction") is .Some(ct) {

@@ -288,3 +288,141 @@ test "HttpHeader and StreamRequest Show redact credentials" {
     assert !sr.contains("sk-secret-999") && !sr.contains("sk-ant-secret-888")
     assert req.timeout_ms == 0 && req.idle_timeout_ms == 120_000
 }
+
+test "sse parser strips leading bom once, resets empty event type, and decodes invalid utf8 lossily" {
+    // 1. Leading UTF-8 BOM split across chunks is stripped once; second BOM is preserved
+    let p1 = sanguine.llm.SseParser.new()
+    let bom1: Vec<u8> = [0xefu8]
+    let bom2: Vec<u8> = [0xbbu8, 0xbfu8]
+    let a = p1.feed(bom1.view_of())
+    let b = p1.feed(bom2.view_of())
+    let c = p1.feed(b"data: first\n\n")
+    assert a.is_empty() && b.is_empty() && c.len() == 1
+    assert c[0].event_type == "message" && c[0].data == "first"
+
+    // Non-BOM partial prefix starting with 0xEF 0xBB followed by regular data is not lost
+    let p_non_bom = sanguine.llm.SseParser.new()
+    let nb1: Vec<u8> = [0xefu8, 0xbbu8]
+    let _ = p_non_bom.feed(nb1.view_of())
+    let nb_evs = p_non_bom.feed(b"x\ndata: after_non_bom\n\n")
+    assert nb_evs.len() == 1 && nb_evs[0].data == "after_non_bom"
+
+    let second_bom = std.bytes.Bytes.new()
+    second_bom.push_str("data: ")
+    second_bom.push_byte(0xefu8)
+    second_bom.push_byte(0xbbu8)
+    second_bom.push_byte(0xbfu8)
+    second_bom.push_str("kept\n\n")
+    let d = p1.feed(second_bom.view_of())
+    assert d.len() == 1 && d[0].data.len() == 7 && d[0].data.ends_with("kept")
+
+    // 2. Empty event: line resets event_type to "message" per WHATWG SSE spec
+    let p2 = sanguine.llm.SseParser.new()
+    let evs = p2.feed(b"event: custom\nevent:\ndata: reset1\n\nevent: custom2\nevent: \ndata: reset2\n\n")
+    assert evs.len() == 2
+    assert evs[0].event_type == "message" && evs[0].data == "reset1"
+    assert evs[1].event_type == "message" && evs[1].data == "reset2"
+
+    // 3. Invalid UTF-8 bytes in data: decode lossily (U+FFFD) instead of returning ""
+    let p3 = sanguine.llm.SseParser.new()
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("data: caf")
+    bad.push_byte(0xe9u8)
+    bad.push_str("\n\n")
+    let lossy = p3.feed(bad.view_of())
+    assert lossy.len() == 1
+    assert lossy[0].data.starts_with("caf") && lossy[0].data.len() > 3
+}
+
+test "sse parser caps event buffers at 4 MiB, emits overflow error, and recovers cleanly" {
+    let p = sanguine.llm.SseParser.new()
+    let block = std.bytes.Bytes.with_capacity(65_536)
+    for _ in 0..65_536u64 {
+        block.push_byte('a')
+    }
+    let errs: Vec<sanguine.llm.SseEvent> = []
+    let e0 = p.feed(b"data: ")
+    for ev in move e0 { errs.push(move ev) }
+    // 65 * 64 KiB = 4,259,840 bytes (> 4 MiB)
+    for _ in 0..65u64 {
+        let evs = p.feed(block.view_of())
+        for ev in move evs { errs.push(move ev) }
+    }
+    let after_huge = p.feed(b"\n\ndata: recovered\n\n")
+    for ev in move after_huge { errs.push(move ev) }
+    assert errs.len() == 2
+    assert errs[0].event_type == "error"
+    assert errs[0].data == "{\"type\":\"error\",\"error\":{\"type\":\"sse_overflow\",\"message\":\"SSE event exceeded 4 MiB cap\"}}"
+    assert errs[1].event_type == "message" && errs[1].data == "recovered"
+
+    // Both stream decoders must surface the overflow event as .Error
+    let ant = sanguine.llm.AnthropicStreamDecoder.new()
+    let ant_ev = ant.feed(errs[0].clone())
+    assert ant_ev.len() == 1 && ant_ev[0] is .Error { kind: "sse_overflow", .. }
+    let oai = sanguine.llm.OpenAiStreamDecoder.new()
+    let oai_ev = oai.feed(errs[0].clone())
+    assert oai_ev.len() == 1 && oai_ev[0] is .Error { kind: "sse_overflow", .. }
+
+    // Multi-line data accumulation exceeding 4 MiB also triggers clean overflow and recovery
+    let p2 = sanguine.llm.SseParser.new()
+    let line = std.bytes.Bytes.with_capacity(65_544)
+    line.push_str("data: ")
+    line.push_bytes(block.view_of())
+    line.push_byte('\n')
+    let errs2: Vec<sanguine.llm.SseEvent> = []
+    for _ in 0..66u64 {
+        let evs = p2.feed(line.view_of())
+        for ev in move evs { errs2.push(move ev) }
+    }
+    let after_ml = p2.feed(b"\ndata: ok_after_multiline\n\n")
+    for ev in move after_ml { errs2.push(move ev) }
+    assert errs2.len() == 2
+    assert errs2[0].event_type == "error" && errs2[0].data.contains("sse_overflow")
+    assert errs2[1].event_type == "message" && errs2[1].data == "ok_after_multiline"
+}
+
+test "builtin model registry includes google gemini-4, zai glm-5.3-flash, and coding-plan endpoints" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+
+    let (gc, gc_lvl) = reg.resolve("google/gemini-4-carbon:xhigh")?
+    assert gc.provider == "google" && gc.id == "gemini-4-carbon" && gc.kind == .OpenAiChat
+    assert gc.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert gc.n_ctx == 1_000_000 && gc.max_output_tokens == 65_536 && gc.supports_images
+    assert gc.api_key_env == "GEMINI_API_KEY" && gc_lvl == .XHigh
+    assert gc.supports_thinking(.Off) && gc.supports_thinking(.Minimal) && gc.supports_thinking(.Max)
+
+    let (gf, gf_lvl) = reg.resolve("google/gemini-4-flash:low")?
+    assert gf.provider == "google" && gf.id == "gemini-4-flash" && gf.kind == .OpenAiChat
+    assert gf.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert gf.n_ctx == 1_000_000 && gf.max_output_tokens == 65_536 && gf.supports_images
+    assert gf.api_key_env == "GEMINI_API_KEY" && gf_lvl == .Low
+    assert gf.supports_thinking(.Off) && gf.supports_thinking(.Minimal) && gf.supports_thinking(.Max)
+
+    let (zf, zf_lvl) = reg.resolve("zai/glm-5.3-flash:off")?
+    assert zf.provider == "zai" && zf.id == "glm-5.3-flash" && zf.kind == .OpenAiChat
+    assert zf.base_url == "https://api.z.ai/api/coding/paas/v4"
+    assert zf.n_ctx == 200_000 && zf.max_output_tokens == 64_000 && zf.supports_images
+    assert zf.api_key_env == "ZAI_API_KEY" && zf_lvl == .Off
+    assert zf.supports_thinking(.High) && zf.supports_thinking(.Max) && !zf.supports_thinking(.Minimal)
+    assert (try reg.resolve("zai/glm-5.3-flash:minimal")) is .Err
+
+    let (k1, _) = reg.resolve("kimi-coding/k3.1-pro:high")?
+    let (k2, _) = reg.resolve("kimi-coding/k3.2-flash:high")?
+    assert k1.base_url == "https://api.kimi.com/coding/v1"
+    assert k2.base_url == "https://api.kimi.com/coding/v1"
+
+    let (z54, _) = reg.resolve("zai/glm-5.4:high")?
+    assert z54.base_url == "https://api.z.ai/api/coding/paas/v4"
+}
+
+test "toml config parses max_steps_per_turn and rejects non-positive or non-integer values" {
+    let def_cfg = sanguine.llm.SanguineConfig.default()
+    assert def_cfg.max_steps_per_turn == 64
+
+    let cfg = sanguine.llm.SanguineConfig.parse_toml("max_steps_per_turn = 12\n")?
+    assert cfg.max_steps_per_turn == 12
+
+    assert (try sanguine.llm.SanguineConfig.parse_toml("max_steps_per_turn = 0\n")) is .Err
+    assert (try sanguine.llm.SanguineConfig.parse_toml("max_steps_per_turn = -5\n")) is .Err
+    assert (try sanguine.llm.SanguineConfig.parse_toml("max_steps_per_turn = \"ten\"\n")) is .Err
+}

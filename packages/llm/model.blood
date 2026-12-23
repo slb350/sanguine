@@ -211,12 +211,35 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         thinking_levels: all_thinking(),
         api_key_env: "OPENROUTER_API_KEY",
     })
+    // Google Gemini frontier models
+    r.register(ModelSpec {
+        provider: "google",
+        id: "gemini-4-carbon",
+        kind: .OpenAiChat,
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        n_ctx: 1_000_000,
+        max_output_tokens: 65_536,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "GEMINI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "google",
+        id: "gemini-4-flash",
+        kind: .OpenAiChat,
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        n_ctx: 1_000_000,
+        max_output_tokens: 65_536,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "GEMINI_API_KEY",
+    })
     // Coding-plan providers (Kimi/Moonshot & Z.ai)
     r.register(ModelSpec {
         provider: "kimi-coding",
         id: "k3.1-pro",
         kind: .OpenAiChat,
-        base_url: "https://api.moonshot.ai/v1",
+        base_url: "https://api.kimi.com/coding/v1",
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
@@ -227,7 +250,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         provider: "kimi-coding",
         id: "k3.2-flash",
         kind: .OpenAiChat,
-        base_url: "https://api.moonshot.ai/v1",
+        base_url: "https://api.kimi.com/coding/v1",
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
@@ -238,11 +261,22 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         provider: "zai",
         id: "glm-5.4",
         kind: .OpenAiChat,
-        base_url: "https://api.z.ai/api/paas/v4",
+        base_url: "https://api.z.ai/api/coding/paas/v4",
         n_ctx: 200_000,
         max_output_tokens: 64_000,
         supports_images: true,
         thinking_levels: [.Low, .Medium, .High, .XHigh, .Max],
+        api_key_env: "ZAI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "zai",
+        id: "glm-5.3-flash",
+        kind: .OpenAiChat,
+        base_url: "https://api.z.ai/api/coding/paas/v4",
+        n_ctx: 200_000,
+        max_output_tokens: 64_000,
+        supports_images: true,
+        thinking_levels: [.Off, .Low, .Medium, .High, .XHigh, .Max],
         api_key_env: "ZAI_API_KEY",
     })
     r

@@ -1,5 +1,8 @@
 namespace sanguine.llm
 
+pub const MAX_SSE_EVENT_BYTES: u64 = 4_194_304
+priv const SSE_OVERFLOW_DATA: str = "{\"type\":\"error\",\"error\":{\"type\":\"sse_overflow\",\"message\":\"SSE event exceeded 4 MiB cap\"}}"
+
 @derive(Eq, Show)
 pub struct SseEvent {
     pub event_type: str
@@ -7,13 +10,17 @@ pub struct SseEvent {
 }
 
 /// Incremental WHATWG-compliant SSE parser operating over arbitrary byte chunks.
-/// Handles split UTF-8 sequences, CR/LF/CRLF line endings, `: comment` lines, and multi-line `data:`.
+/// Handles leading UTF-8 BOM, split UTF-8 sequences, CR/LF/CRLF line endings,
+/// `: comment` lines, multi-line `data:`, lossy UTF-8 decoding, and a 4 MiB event cap.
 pub struct SseParser {
     priv line_buf: std.bytes.Bytes
     priv event_type: str
     priv data_buf: std.bytes.Bytes
     priv has_data: bool
     priv skip_next_lf: bool
+    priv bom_state: u8
+    priv discarding_event: bool
+    priv discard_line_empty: bool
 }
 
 pub fn SseParser.new() -> SseParser {
@@ -23,12 +30,33 @@ pub fn SseParser.new() -> SseParser {
         data_buf: std.bytes.Bytes.new(),
         has_data: false,
         skip_next_lf: false,
+        bom_state: 0u8,
+        discarding_event: false,
+        discard_line_empty: true,
     }
+}
+
+priv fn SseParser.buffered_bytes(p: SseParser) -> u64 {
+    let ev_len = if p.event_type == "message" { 0u64 } else { p.event_type.len() }
+    p.line_buf.len() + p.data_buf.len() + ev_len
+}
+
+priv fn SseParser.trigger_overflow(mut p: SseParser, mut out: Vec<SseEvent>, line_empty: bool) {
+    p.line_buf = std.bytes.Bytes.new()
+    p.data_buf = std.bytes.Bytes.new()
+    p.event_type = "message"
+    p.has_data = false
+    p.discarding_event = true
+    p.discard_line_empty = line_empty
+    out.push(SseEvent {
+        event_type: "error",
+        data: SSE_OVERFLOW_DATA,
+    })
 }
 
 priv fn SseParser.dispatch_if_ready(mut p: SseParser, mut out: Vec<SseEvent>) {
     if p.has_data {
-        let data_str = std.text.from_utf8_slice(p.data_buf.view_of()) ?? ""
+        let data_str = std.text.from_utf8_lossy(p.data_buf.view_of())
         out.push(SseEvent {
             event_type: p.event_type.clone(),
             data: data_str,
@@ -67,11 +95,18 @@ priv fn SseParser.process_line(mut p: SseParser, mut out: Vec<SseEvent>) {
     let field = std.text.from_utf8_slice(field_bytes) ?? ""
     let val_bytes = raw[val_start..raw.len()]
     if field == "event" {
-        let ev = std.text.from_utf8_slice(val_bytes) ?? "message"
-        if !ev.is_empty() {
-            p.event_type = ev
+        if val_bytes.len() == 0 {
+            p.event_type = "message"
+        } else {
+            let ev = std.text.from_utf8_lossy(val_bytes)
+            p.event_type = if ev.is_empty() { "message" } else { ev }
         }
     } else if field == "data" {
+        let extra = if p.has_data { 1u64 } else { 0u64 }
+        if p.data_buf.len() + extra + val_bytes.len() > MAX_SSE_EVENT_BYTES {
+            p.trigger_overflow(mut out, true)
+            return
+        }
         if p.has_data {
             p.data_buf.push_byte('\n')
         }
@@ -80,25 +115,73 @@ priv fn SseParser.process_line(mut p: SseParser, mut out: Vec<SseEvent>) {
     }
 }
 
+priv fn SseParser.feed_content_byte(mut p: SseParser, b: u8, mut out: Vec<SseEvent>) {
+    if p.skip_next_lf {
+        p.skip_next_lf = false
+        if b == '\n' {
+            return
+        }
+    }
+    if p.discarding_event {
+        if b == '\r' || b == '\n' {
+            if b == '\r' {
+                p.skip_next_lf = true
+            }
+            if p.discard_line_empty {
+                p.discarding_event = false
+            } else {
+                p.discard_line_empty = true
+            }
+        } else {
+            p.discard_line_empty = false
+        }
+        return
+    }
+    if b == '\r' {
+        p.process_line(mut out)
+        p.line_buf.clear()
+        p.skip_next_lf = true
+    } else if b == '\n' {
+        p.process_line(mut out)
+        p.line_buf.clear()
+    } else {
+        if p.buffered_bytes() >= MAX_SSE_EVENT_BYTES {
+            p.trigger_overflow(mut out, false)
+            return
+        }
+        p.line_buf.push_byte(b)
+    }
+}
+
 pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
     let out: Vec<SseEvent> = []
     for i in 0..chunk.len() {
         let b = chunk[i]
-        if p.skip_next_lf {
-            p.skip_next_lf = false
-            if b == '\n' {
+        if p.bom_state == 0u8 {
+            if b == 0xefu8 {
+                p.bom_state = 1u8
                 continue
             }
-        }
-        if b == '\r' {
-            p.process_line(mut out)
-            p.line_buf.clear()
-            p.skip_next_lf = true
-        } else if b == '\n' {
-            p.process_line(mut out)
-            p.line_buf.clear()
+            p.bom_state = 3u8
+            p.feed_content_byte(b, mut out)
+        } else if p.bom_state == 1u8 {
+            if b == 0xbbu8 {
+                p.bom_state = 2u8
+                continue
+            }
+            p.bom_state = 3u8
+            p.feed_content_byte(0xefu8, mut out)
+            p.feed_content_byte(b, mut out)
+        } else if p.bom_state == 2u8 {
+            p.bom_state = 3u8
+            if b == 0xbfu8 {
+                continue
+            }
+            p.feed_content_byte(0xefu8, mut out)
+            p.feed_content_byte(0xbbu8, mut out)
+            p.feed_content_byte(b, mut out)
         } else {
-            p.line_buf.push_byte(b)
+            p.feed_content_byte(b, mut out)
         }
     }
     out
@@ -106,6 +189,19 @@ pub fn SseParser.feed(mut p: SseParser, chunk: [u8]) -> Vec<SseEvent> {
 
 pub fn SseParser.finish(mut p: SseParser) -> Vec<SseEvent> {
     let out: Vec<SseEvent> = []
+    if p.bom_state == 1u8 {
+        p.bom_state = 3u8
+        p.feed_content_byte(0xefu8, mut out)
+    } else if p.bom_state == 2u8 {
+        p.bom_state = 3u8
+        p.feed_content_byte(0xefu8, mut out)
+        p.feed_content_byte(0xbbu8, mut out)
+    }
+    if p.discarding_event {
+        p.discarding_event = false
+        p.discard_line_empty = true
+        return out
+    }
     if p.line_buf.len() > 0 {
         p.process_line(mut out)
         p.line_buf.clear()

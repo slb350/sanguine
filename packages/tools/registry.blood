@@ -29,13 +29,13 @@ pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
         sanguine.core.ToolSpec {
             name: "grep",
             description: "Search files with regular expressions while respecting .gitignore.",
-            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}},\"required\":[\"pattern\"]}",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}",
             mutating: false,
         },
         sanguine.core.ToolSpec {
             name: "find",
             description: "Find files matching a glob pattern while respecting .gitignore.",
-            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"}}}",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"}}}",
             mutating: false,
         },
     ]

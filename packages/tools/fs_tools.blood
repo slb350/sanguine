@@ -63,41 +63,81 @@ priv fn u16_be(b: [u8], off: u64) -> u32 {
     ((b[off].to_u32()) << 8) | b[off + 1].to_u32()
 }
 
+priv fn u16_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32() | ((b[off + 1].to_u32()) << 8)
+}
+
 priv fn u24_le(b: [u8], off: u64) -> u32 {
     b[off].to_u32() | ((b[off + 1].to_u32()) << 8) | ((b[off + 2].to_u32()) << 16)
 }
 
+priv fn u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | ((b[off + 1].to_u32()) << 8)
+        | ((b[off + 2].to_u32()) << 16)
+        | ((b[off + 3].to_u32()) << 24)
+}
+
 priv fn detect_image(data: [u8]) -> Option<(sanguine.core.ImageMediaType, u32, u32)> {
-    // PNG: 89 50 4E 47 0D 0A 1A 0A + IHDR at byte 16..24
-    if data.len() >= 24 && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8 {
+    // PNG: full 8-byte signature 89 50 4E 47 0D 0A 1A 0A + IHDR at byte 16..24
+    if data.len() >= 24
+        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8
+        && data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8 {
         let w = u32_be(data, 16)
         let h = u32_be(data, 20)
         return .Some((.Png, w, h))
     }
-    // JPEG: FF D8 FF ... scan for SOF0 (0xC0) or SOF2 (0xC2)
+    // JPEG: FF D8 FF ... handle repeated 0xFF fill bytes and scan for SOF0..SOF3 (0xC0..0xC3)
     if data.len() >= 4 && data[0] == 0xffu8 && data[1] == 0xd8u8 && data[2] == 0xffu8 {
         let i: u64 = 2
-        while i + 9 <= data.len() {
+        while i < data.len() {
             if data[i] != 0xffu8 { break }
-            let marker = data[i + 1]
-            if marker == 0xc0u8 || marker == 0xc2u8 {
-                let h = u16_be(data, i + 5)
-                let w = u16_be(data, i + 7)
-                return .Some((.Jpeg, w, h))
+            while i < data.len() && data[i] == 0xffu8 {
+                i += 1
+            }
+            if i >= data.len() { break }
+            let marker = data[i]
+            i += 1
+            // Standalone markers without a 2-byte length field
+            if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+                continue
             }
             if marker == 0xd9u8 || marker == 0xdau8 { break }
-            let seg_len = u16_be(data, i + 2).to_u64()
+            if i + 2 > data.len() { break }
+            let seg_len = u16_be(data, i).to_u64()
             if seg_len < 2 { break }
-            i += 2 + seg_len
+            if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 || marker == 0xc3u8 {
+                if seg_len >= 7 && i + 7 <= data.len() {
+                    let h = u16_be(data, i + 3)
+                    let w = u16_be(data, i + 5)
+                    return .Some((.Jpeg, w, h))
+                }
+                break
+            }
+            if seg_len > data.len() - i { break }
+            i += seg_len
         }
         return .Some((.Jpeg, 0u32, 0u32))
     }
-    // WebP: RIFF....WEBP
-    if data.len() >= 30 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+    // WebP: RIFF....WEBP (minimum 25 bytes for compact lossless VP8L)
+    if data.len() >= 25 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
         && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
-        if data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X' {
+        if data.len() >= 30 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X' {
             let w = u24_le(data, 24) + 1u32
             let h = u24_le(data, 27) + 1u32
+            return .Some((.Webp, w, h))
+        }
+        if data.len() >= 30 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == ' '
+            && data[23] == 0x9du8 && data[24] == 0x01u8 && data[25] == 0x2au8 {
+            let w = u16_le(data, 26) & 0x3fffu32
+            let h = u16_le(data, 28) & 0x3fffu32
+            return .Some((.Webp, w, h))
+        }
+        if data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'L'
+            && data[20] == 0x2fu8 {
+            let bits = u32_le(data, 21)
+            let w = (bits & 0x3fffu32) + 1u32
+            let h = ((bits >> 14) & 0x3fffu32) + 1u32
             return .Some((.Webp, w, h))
         }
         return .Some((.Webp, 0u32, 0u32))

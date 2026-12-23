@@ -1,6 +1,6 @@
 namespace sanguine.agent
 
-priv const MAX_STEPS_PER_TURN: u64 = 64
+priv const DEFAULT_MAX_STEPS_PER_TURN: u64 = 64
 
 @derive(Eq, Show)
 pub enum TurnOutcome {
@@ -49,6 +49,7 @@ pub struct AgentSession {
     pub last_budget: ContextBudget
     pub last_usage: sanguine.core.TokenUsage
     pub session_approved_tools: Set<str>
+    pub max_steps_per_turn: u64 = 64
 }
 
 pub fn AgentSession.new(
@@ -75,6 +76,7 @@ pub fn AgentSession.new(
         last_budget: ContextBudget { n_ctx },
         last_usage: sanguine.core.TokenUsage {},
         session_approved_tools: Set.new(),
+        max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
     }
 }
 
@@ -168,7 +170,12 @@ pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot>
 }
 
 priv fn now_ms() -> u64 needs { std.sys.Clock } {
-    std.sys.Clock.now() / 1_000_000
+    let ns = std.time.wall_ns()
+    if ns <= 0 {
+        0u64
+    } else {
+        ns.to_u64() / 1_000_000
+    }
 }
 
 priv fn emit(out: std.sync.Sink<sanguine.core.AgentEvent>, move ev: sanguine.core.AgentEvent) {
@@ -611,10 +618,11 @@ pub fn run_turn_live(
         sess.active_leaf = .Some(user_id)
         persist_and_sync_tree(sess, out_events)
 
+        let max_steps = if sess.max_steps_per_turn > 0 { sess.max_steps_per_turn } else { DEFAULT_MAX_STEPS_PER_TURN }
         let step_num: u64 = 0
         loop {
-            if step_num >= MAX_STEPS_PER_TURN {
-                let msg = "exceeded maximum tool steps (${MAX_STEPS_PER_TURN}) in one turn"
+            if step_num >= max_steps {
+                let msg = "exceeded maximum tool steps (${max_steps}) in one turn"
                 emit(out_events, .Error { message: msg.clone() })
                 emit(out_events, .TurnDone { reason: .Error })
                 let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"max_steps\"}")

@@ -475,3 +475,83 @@ test "true mid-stream cancel aborts in-flight stream and always balances PostReq
         assert pre_n == 1 && post_n == 1
     }
 }
+
+test "session entry timestamps use real wall-clock epoch milliseconds under Clock.Live" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_ts", "/w", "/sessions/s_ts.jsonl", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn(mut sess, "check timestamp", inbox, ev_sink, cs.token())
+        assert outcome is .Completed
+        assert sess.tree.entries.len() >= 2
+        for entry in sess.tree.entries {
+            // Real Unix epoch ms (> 2023-11-14T22:13:20Z)
+            assert entry.timestamp_ms > 1_700_000_000_000u64
+        }
+    }
+}
+
+test "agent session honors configurable max_steps_per_turn cap" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let tool_turn = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(tool_turn)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(tool_turn)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(tool_turn)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_cap", "/w", "/sessions/s_cap.jsonl", spec, lvl, .Auto, "")
+        assert sess.max_steps_per_turn == 64
+        sess.max_steps_per_turn = 2
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn(mut sess, "loop forever", inbox, ev_sink, cs.token())
+        match outcome {
+            .Failed { message } => assert message.contains("exceeded maximum tool steps (2)")
+            _ => assert false
+        }
+        let sent_count = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert sent_count == 2
+    }
+}
