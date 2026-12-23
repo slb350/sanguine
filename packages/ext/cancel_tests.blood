@@ -155,7 +155,7 @@ test "cancelling an HTTP MCP call returns at once, and the server is told on the
             transport: .StreamableHttp { url: "http://127.0.0.1:${port}/mcp", bearer_env: "", oauth_provider: .None },
         }])
         defer McpManager.shutdown(move mgr)
-        mgr.servers[0].enabled = true
+        set_server_enabled(mgr.servers[0], true)
         mgr.servers[0].tool_routes = [ToolRoute { exposed_name: "mcp__remote__slow", raw_name: "slow" }]
         let notices = std.sync.Channel.unbounded<McpCancelNotice>()
         defer std.sync.Channel.release(move notices)
@@ -292,7 +292,7 @@ test "only an answer from the server shows that it is well again, not a cancelle
             transport: .StreamableHttp { url: "http://127.0.0.1:${port}/mcp", bearer_env: "", oauth_provider: .None },
         }])
         defer McpManager.shutdown(move mgr)
-        mgr.servers[0].enabled = true
+        set_server_enabled(mgr.servers[0], true)
         mgr.servers[0].tool_routes = [ToolRoute { exposed_name: "mcp__remote__ping", raw_name: "ping" }]
         let never = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move never)
@@ -315,11 +315,11 @@ test "only an answer from the server shows that it is well again, not a cancelle
                     }
                 }
                 assert mgr.call_tool("s", "mcp__remote__ping", "{}", never.token()).first_text().contains("unknown session")
-                assert mgr.servers[0].suspect
+                assert server_is_suspect(mgr.servers[0])
                 assert mgr.call_tool("s", "mcp__remote__ping", "{}", cs.token()).is_error
-                assert mgr.servers[0].suspect
+                assert server_is_suspect(mgr.servers[0])
                 assert !mgr.call_tool("s", "mcp__remote__ping", "{}", never.token()).is_error
-                assert !mgr.servers[0].suspect
+                assert !server_is_suspect(mgr.servers[0])
                 let _ = std.tasks.Task.join(move server)
             }
         }
@@ -339,9 +339,9 @@ test "a stdio MCP server that has died between calls can be enabled again" {
         assert mgr.enable("frail", never.token())?.len() == 1
         for _ in 0..100u64 {
             let _ = mgr.poll_unsolicited()
-            if !mgr.servers[0].enabled || never.token().wait_timeout(20_000_000) { break }
+            if !server_is_enabled(mgr.servers[0]) || never.token().wait_timeout(20_000_000) { break }
         }
-        assert !mgr.servers[0].enabled && mgr.servers[0].procs.is_empty()
+        assert !server_is_enabled(mgr.servers[0]) && !server_has_proc(mgr.servers[0])
         assert mgr.enable("frail", never.token())?.len() == 1
     }
 }

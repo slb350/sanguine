@@ -6,6 +6,7 @@ pub struct ToolSpec {
     pub description: str
     pub schema_json: str
     pub mutating: bool = false
+    pub parallel_safe: bool = false
 }
 
 @derive(Copy, Eq, Show)
@@ -56,6 +57,7 @@ pub struct ToolError {
 pub shareable service ToolRunner {
     fn specs() -> Vec<ToolSpec>;
     fn is_mutating(name: str) -> bool;
+    fn is_parallel_safe(name: str) -> bool;
     fn execute(
         name: str,
         args_json: str,

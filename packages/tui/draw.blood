@@ -40,7 +40,7 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
         // unflushed active-turn lines so already-flushed scrollback turns are never duplicated.
         let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_))
+            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || !s.active_tools.is_empty() || (s.active_tool is .Some(_))
             if s.fullscreen {
                 let hist_rows = if has_live {
                     if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
@@ -69,7 +69,21 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
                 if s.live_thinking.len() > 0 {
                     v.text("... thinking ...")
                 }
-                if s.active_tool is .Some(tname) {
+                if s.active_tools.len() > 1 {
+                    let names = std.bytes.Bytes.new()
+                    for i in 0..s.active_tools.len() {
+                        if i > 0 { names.push_str(", ") }
+                        names.push_str(s.active_tools[i].1)
+                    }
+                    v.text_untrusted("[running ${s.active_tools.len()} tools: ${names.to_str() ?? ""}]")
+                    for w in s.ext_widgets {
+                        if w.slot == .ToolRenderer {
+                            if w.node is .Some(n) {
+                                draw_widget_node(n, w.ext, mut v)
+                            }
+                        }
+                    }
+                } else if s.active_tool is .Some(tname) {
                     if s.last_tool_args.is_empty() {
                         v.text_untrusted("[running tool: ${tname}]")
                     } else {

@@ -23,6 +23,9 @@ priv layer CountingTools(runs: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.
     fn is_mutating(_name: str) -> bool {
         true
     }
+    fn is_parallel_safe(_name: str) -> bool {
+        false
+    }
     fn execute(_name: str, _args_json: str, _cwd: str, _session_id: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
         std.sync.Shared.with(runs) { a => std.sync.Atomic.store(a, std.sync.Atomic.load(a, .SeqCst) + 1, .SeqCst) }
         sanguine.core.ToolOutput.text("ran")

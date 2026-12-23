@@ -64,9 +64,9 @@ test "a call that timed out behind a cancelled one is withdrawn, and only the fi
         let _ = host.drain_callbacks()
         assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
         let _ = call(mut host, "ext__demo__mark", "{}")
-        assert host.exts[0].proc.alive
+        assert ext_is_alive(host.exts[0])
         let _ = call(mut host, "ext__demo__mark", "{}")
-        assert !host.exts[0].proc.alive
+        assert !ext_is_alive(host.exts[0])
     }
 }
 
@@ -101,7 +101,7 @@ test "prompts that come out of cancelled work are dropped, and others are kept" 
 /// `state.restore`, and answers everything else at once.
 priv const MUTE_PY: str = "import sys, json, threading\ndef send(o):\n    print(json.dumps(o), flush=True)\ndef remind():\n    send({'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'the build is done'}})\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == '$$/cancelRequest':\n        threading.Timer(1, remind).start()\n    if 'id' not in m or m['params'].get('name') == 'wait':\n        continue\n    if m['method'] == 'state.restore':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': -32601, 'message': 'method not found'}})\n        remind()\n        continue\n    if m['method'] == 'hook.fire':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': m['params']['hook']}})\n        send({'jsonrpc': '2.0', 'method': 'host.steer', 'params': {'text': 'from ' + m['params']['hook']}})\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'wait'}], 'action': 'continue'}})\n"
 
-priv fn call_and_cancel_after(mut host: ExtensionHost, tool: str, ms: u64) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn call_and_cancel_after(mut host: ExtensionHost, tool: str, ms: u64) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
     let out = sanguine.core.ToolOutput.text("")
@@ -181,7 +181,7 @@ test "a slow extension doesn't use up the time of the others" {
         let (host, _) = ExtensionHost.load([exts.clone()], true)
         defer ExtensionHost.shutdown(move host)
         let _ = host.fire_hook(.TurnStart, "{}", .None)
-        assert host.exts.len() == 2 && host.exts[0].proc.alive && host.exts[1].proc.alive
+        assert host.exts.len() == 2 && ext_is_alive(host.exts[0]) && ext_is_alive(host.exts[1])
         assert !host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("failed") })
     }
 }

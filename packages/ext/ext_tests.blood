@@ -4,7 +4,7 @@ priv fn call_ext(
     mut h: sanguine.ext.ExtensionHost,
     tool: str,
     args_json: str,
-) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
     h.call_tool(tool, args_json, cs.token())

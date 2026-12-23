@@ -37,6 +37,10 @@ priv layer MidBatchCancelTools(
         name == "write"
     }
 
+    fn is_parallel_safe(name: str) -> bool {
+        name == "read"
+    }
+
     fn execute(
         name: str,
         _args_json: str,

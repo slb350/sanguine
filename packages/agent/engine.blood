@@ -244,14 +244,7 @@ pub fn run_turn_live(
 
             // A cancel mid-batch still records a result for every call. If the process dies here
             // instead, `build_request` fills in the missing ones.
-            let result_blocks: Vec<sanguine.core.ContentBlock> = []
-            for req in move tool_requests {
-                if cancel.is_cancelled() {
-                    result_blocks.push(tool_result(req.id, CANCELLED_CALL, true))
-                    continue
-                }
-                result_blocks.push(run_tool_call(mut sess, move req, inbox, out_events, cancel, live_mode))
-            }
+            let result_blocks = run_tool_batch(mut sess, move tool_requests, inbox, out_events, cancel, live_mode)
             append_message(mut sess, sanguine.core.Message { role: .Tool, blocks: move result_blocks }, out_events)
 
             if cancel.is_cancelled() {

@@ -21,6 +21,7 @@ pub struct ExtensionManifest {
     pub scope: ExtScope = .User
     pub hooks: Vec<(str, FailurePolicy)> = []
     pub commands: Vec<str> = []
+    pub parallel_safe_tools: Vec<str> = []
     pub timeout_ms: u64 = 5_000u64
 }
 
@@ -121,6 +122,7 @@ pub fn parse_extension_manifest(dir: str, toml_src: str) -> ExtensionManifest fa
         scope,
         hooks,
         commands: read_str_array(doc, "commands"),
+        parallel_safe_tools: read_str_array(doc, "parallel_safe_tools"),
         timeout_ms,
     }
 }

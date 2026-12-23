@@ -8,12 +8,15 @@ priv const CALL_SLOW: str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"
 
 priv layer ExtOnlyTools(
     ext: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-): sanguine.core.ToolRunner needs { std.sys.Clock, std.tasks.Tasks } {
+): sanguine.core.ToolRunner needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     fn specs() -> Vec<sanguine.core.ToolSpec> {
         std.sync.Shared.with_mutex(ext) { h => h.tool_specs() }
     }
     fn is_mutating(_name: str) -> bool {
         false
+    }
+    fn is_parallel_safe(name: str) -> bool {
+        std.sync.Shared.with_mutex(ext) { h => h.is_parallel_safe_tool(name) }
     }
     fn execute(
         name: str,
@@ -22,7 +25,11 @@ priv layer ExtOnlyTools(
         _session_id: str,
         cancel: std.tasks.CancelToken,
     ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
-        std.sync.Shared.with_mutex(ext) { mut h => h.call_tool(name, args_json, cancel) }
+        let plan = std.sync.Shared.with_mutex(ext) { h => h.prepare_tool_call(name) }
+        match move plan {
+            .Ok(p) => sanguine.ext.execute_prepared_ext_call(move p, args_json, cancel)
+            .Err(why) => sanguine.core.ToolOutput.error(why)
+        }
     }
 }
 

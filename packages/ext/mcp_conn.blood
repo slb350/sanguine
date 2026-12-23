@@ -1,0 +1,339 @@
+namespace sanguine.ext
+
+priv const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000
+/// Pages of `tools/list` to ask a server for, in case its cursors go round in circles.
+priv const MCP_MAX_TOOL_PAGES: u64 = 64
+
+/// Per-server mutable connection state behind its own mutex so parallel calls to different servers
+/// (and lock-free Streamable HTTP calls to the same server) never serialize on `McpManager`.
+priv struct LiveMcpConn {
+    /// The child process of a connected stdio server.
+    priv procs: Vec<RpcProc>
+    priv http_session_id: Option<str>
+    priv http_next_id: i64
+    priv enabled: bool
+    /// The last request that ran to its end failed, so `mcp_enable` should reconnect the server.
+    priv suspect: bool
+}
+
+priv fn close_all(move procs: Vec<RpcProc>) needs { std.sys.Process } {
+    for p in move procs {
+        RpcProc.close(move p)
+    }
+}
+
+priv fn disconnect_conn(mut c: LiveMcpConn) needs { std.sys.Process } {
+    c.enabled = false
+    close_all(std.mem.replace(mut c.procs, []))
+}
+
+priv fn drop_dead_conn(mut c: LiveMcpConn) needs { std.sys.Process } {
+    if !c.procs.is_empty() && !c.procs[0].alive {
+        disconnect_conn(mut c)
+    }
+}
+
+priv fn release_mcp_conn(move conn: std.sync.Shared<std.sync.Mutex<LiveMcpConn>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move conn, { move c =>
+        let LiveMcpConn { procs, .. } = move c
+        close_all(move procs)
+    })
+}
+
+/// What it takes to talk to HTTP servers. `notices` is behind its own short-lived mutex so
+/// lock-free prepared HTTP calls can enqueue cancel notices safely.
+priv struct McpContext {
+    priv auth_store_path: str
+    priv oauth_providers: Vec<sanguine.auth.OAuthProviderConfig>
+    priv notices: std.sync.Shared<std.sync.Mutex<Vec<std.sync.Sink<McpCancelNotice>>>>
+}
+
+priv fn new_mcp_context() -> McpContext {
+    McpContext {
+        auth_store_path: "",
+        oauth_providers: [],
+        notices: std.sync.Shared.new_mutex([]),
+    }
+}
+
+priv fn share_mcp_context(ctx: McpContext) -> McpContext {
+    McpContext {
+        auth_store_path: ctx.auth_store_path.clone(),
+        oauth_providers: ctx.oauth_providers.clone(),
+        notices: ctx.notices.share(),
+    }
+}
+
+priv fn release_mcp_context(move ctx: McpContext) {
+    let McpContext { notices, .. } = move ctx
+    std.sync.Shared.release_mutex_with(move notices, { move sinks =>
+        for s in move sinks {
+            std.sync.Sink.release(move s)
+        }
+    })
+}
+
+priv fn send_cancel_notice(ctx: McpContext, move notice: McpCancelNotice) {
+    std.sync.Shared.with_mutex(ctx.notices) { sinks =>
+        if !sinks.is_empty() {
+            let _ = sinks[0].send(move notice)
+        }
+    }
+}
+
+priv struct LiveMcpServer {
+    priv spec: sanguine.core.McpServerSpec
+    priv conn: std.sync.Shared<std.sync.Mutex<LiveMcpConn>>
+    priv resolved_bearer: str
+    priv tools: Vec<sanguine.core.ToolSpec>
+    priv tool_routes: Vec<ToolRoute>
+}
+
+priv fn new_live_server(move spec: sanguine.core.McpServerSpec, env: [(str, str)]) -> LiveMcpServer {
+    let resolved_bearer = bearer_from(spec, env)
+    LiveMcpServer {
+        spec: move spec,
+        conn: std.sync.Shared.new_mutex(LiveMcpConn {
+            procs: [],
+            http_session_id: .None,
+            http_next_id: 1i64,
+            enabled: false,
+            suspect: false,
+        }),
+        resolved_bearer,
+        tools: [],
+        tool_routes: [],
+    }
+}
+
+priv fn server_is_enabled(s: LiveMcpServer) -> bool {
+    std.sync.Shared.with_mutex(s.conn) { c => c.enabled }
+}
+
+priv fn set_server_enabled(s: LiveMcpServer, on: bool) {
+    std.sync.Shared.with_mutex(s.conn) { mut c => c.enabled = on }
+}
+
+priv fn server_is_suspect(s: LiveMcpServer) -> bool {
+    std.sync.Shared.with_mutex(s.conn) { c => c.suspect }
+}
+
+priv fn server_has_proc(s: LiveMcpServer) -> bool {
+    std.sync.Shared.with_mutex(s.conn) { c => !c.procs.is_empty() }
+}
+
+priv fn server_disconnect(s: LiveMcpServer) needs { std.sys.Process } {
+    std.sync.Shared.with_mutex(s.conn) { mut c => disconnect_conn(mut c) }
+}
+
+priv fn server_close(move s: LiveMcpServer) needs { std.sys.Process } {
+    let LiveMcpServer { conn, .. } = move s
+    release_mcp_conn(move conn)
+}
+
+priv fn server_timeout_ms(s: LiveMcpServer) -> u64 {
+    let ms = if s.spec.timeout_ms == 0 { MCP_DEFAULT_TIMEOUT_MS } else { s.spec.timeout_ms }
+    std.num.clamp<u64>(ms, 500u64, MAX_CALL_MS)
+}
+
+/// Answers what a stdio server asks of its client.
+priv fn answer_server(mut proc: RpcProc, msg: jsonrpc.Message) {
+    if msg is .Request { request } {
+        if request.method == "ping" {
+            proc.reply_ok(request.id, "{}")
+        } else {
+            proc.reply_err(request.id, -32601i32, "method not supported by client")
+        }
+    }
+}
+
+priv fn cancelled_params(request_id: i64) -> str {
+    "{\"requestId\":${request_id},\"reason\":\"cancelled by user\"}"
+}
+
+priv fn mcp_refusal(server_name: str, code: i32, message: str) -> McpError {
+    .Protocol { message: "MCP `$server_name` error $code: $message" }
+}
+
+/// Sends one stdio request and waits for its reply, answering the server's own requests meanwhile.
+/// Cancelling tells the server and leaves it connected; only a real timeout quarantines it.
+priv fn mcp_stdio_rpc(
+    server_name: str,
+    mut proc: RpcProc,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { McpError } {
+    if call_cancelled(.Some(cancel)) {
+        fail McpError.Cancelled { message: "MCP `$server_name` `$method` cancelled: $NEVER_STARTED" }
+    }
+    let started = try proc.start_call(method, params_json, timeout_ms)
+    let call = match move started {
+        .Ok(c) => c
+        .Err(e) => fail McpError.Transport { message: rpc_error_text(e) }
+    }
+    loop {
+        match (try proc.step(mut call, .Some(cancel), CANCEL_POLL_NS)) {
+            .Ok(.None) => {}
+            .Ok(.Some(.Reply { raw })) => return raw
+            .Ok(.Some(.Refused { code, message })) => fail mcp_refusal(server_name, code, message)
+            .Ok(.Some(.Other { msg })) => answer_server(mut proc, msg)
+            .Err(e) => {
+                let why = "MCP server ${rpc_error_text(e)}"
+                if !proc.alive { fail McpError.Transport { message: why } }
+                // The spec forbids cancelling `initialize`; its caller closes the process instead.
+                let note = if method == "initialize" { "" } else { "notifications/cancelled" }
+                let fate = proc.abandon(call, e is .Cancelled { .. }, note, cancelled_params(call.id))
+                if e is .Cancelled { .. } { fail McpError.Cancelled { message: "$why: $fate" } }
+                fail McpError.Transport { message: "$why: $fate" }
+            }
+        }
+    }
+}
+
+/// Sends one request to `conn` over whichever transport `spec` uses, holding `conn`'s mutex only
+/// for stdio RPC or microseconds around HTTP session-id reads/writes.
+priv fn run_mcp_request(
+    spec: sanguine.core.McpServerSpec,
+    resolved_bearer: str,
+    conn: std.sync.Shared<std.sync.Mutex<LiveMcpConn>>,
+    ctx: McpContext,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> str needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+} fails { McpError } {
+    match spec.transport {
+        .Stdio { .. } => {
+            let name = spec.name.clone()
+            let res: Result<str, McpError> = std.sync.Shared.with_mutex(conn) { mut c =>
+                if c.procs.is_empty() {
+                    Result.Err(McpError.Transport { message: "MCP server `$name` is not connected; call `mcp_enable` first" })
+                } else {
+                    let r: Result<str, McpError> = try mcp_stdio_rpc(name, mut c.procs[0], method, params_json, timeout_ms, cancel)
+                    match r {
+                        .Ok(_) => c.suspect = false
+                        .Err(.Transport { .. }) => c.suspect = true
+                        .Err(_) => {}
+                    }
+                    drop_dead_conn(mut c)
+                    move r
+                }
+            }
+            move res?
+        }
+        .StreamableHttp { .. } => {
+            mcp_http_rpc(spec, resolved_bearer, conn, ctx, method, params_json, timeout_ms, cancel)?
+        }
+    }
+}
+
+/// Connects, runs the MCP handshake, and reads the tool list. Disconnect after a failure.
+priv fn server_connect(
+    mut s: LiveMcpServer,
+    ctx: McpContext,
+    base_env: [(str, str)],
+    cancel: std.tasks.CancelToken,
+    mut warnings: Vec<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+} fails { McpError } {
+    let name = s.spec.name.clone()
+    let timeout_ms = server_timeout_ms(s)
+    let is_stdio = s.spec.transport is .Stdio { .. }
+    if s.spec.transport.clone() is .Stdio { command, args, env, cwd } {
+        let spawned = try RpcProc.spawn_configured(name, command, args, cwd, base_env, env.view_of(), MCP_MAX_FRAME_BYTES)
+        let .Ok(proc) = move spawned else {
+            fail McpError.Transport { message: "failed to spawn MCP stdio server `$name`" }
+        }
+        std.sync.Shared.with_mutex(s.conn) { mut c => c.procs.push(move proc) }
+    } else {
+        check_http_credentials(s.spec, ctx)?
+        std.sync.Shared.with_mutex(s.conn) { mut c => c.http_session_id = .None }
+    }
+    let client = "{\"name\":\"sanguine\",\"version\":\"${sanguine.core.VERSION}\"}"
+    let _ = run_mcp_request(
+        s.spec,
+        s.resolved_bearer,
+        s.conn,
+        ctx,
+        "initialize",
+        "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":$client}",
+        timeout_ms,
+        cancel,
+    )?
+    if is_stdio {
+        std.sync.Shared.with_mutex(s.conn) { mut c =>
+            if !c.procs.is_empty() {
+                c.procs[0].notify("notifications/initialized", "{}")
+            }
+        }
+    } else {
+        let sid = std.sync.Shared.with_mutex(s.conn) { c => c.http_session_id.clone() }
+        mcp_http_initialized(s.spec, s.resolved_bearer, sid, ctx, timeout_ms, cancel)
+    }
+    let tools: Vec<sanguine.core.ToolSpec> = []
+    let routes: Vec<ToolRoute> = []
+    let params = "{}"
+    for _ in 0..MCP_MAX_TOOL_PAGES {
+        let page = run_mcp_request(s.spec, s.resolved_bearer, s.conn, ctx, "tools/list", params, timeout_ms, cancel)?
+        let .Some(cursor) = parse_mcp_tools_page(name, page, mut tools, mut routes, mut warnings) else { break }
+        params = "{\"cursor\":${std.json.encode(cursor)}}"
+    }
+    s.tools = move tools
+    s.tool_routes = move routes
+    std.sync.Shared.with_mutex(s.conn) { mut c => c.enabled = true }
+}
+
+/// Lock-free execution plan produced under `McpManager`'s mutex and executed outside it.
+pub struct PreparedMcpCall {
+    priv qualified_tool: str
+    priv raw_tool: str
+    priv timeout_ms: u64
+    priv spec: sanguine.core.McpServerSpec
+    priv resolved_bearer: str
+    priv conn: std.sync.Shared<std.sync.Mutex<LiveMcpConn>>
+    priv ctx: McpContext
+}
+
+/// Executes a prepared MCP tool call without holding `McpManager`'s mutex.
+/// Stdio calls lock ONLY that server's `conn`; Streamable HTTP calls perform `libcurl` I/O lock-free.
+pub fn execute_prepared_mcp_call(
+    move plan: PreparedMcpCall,
+    session_id: str,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+) -> sanguine.core.ToolOutput needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.core.ArtifactStore,
+} {
+    let PreparedMcpCall { qualified_tool, raw_tool, timeout_ms, spec, resolved_bearer, conn, ctx } = move plan
+    defer release_mcp_conn(move conn)
+    defer release_mcp_context(move ctx)
+
+    let enabled = std.sync.Shared.with_mutex(conn) { c => c.enabled }
+    if !enabled {
+        return sanguine.core.ToolOutput.error("MCP server `${spec.name}` is not connected; call `mcp_enable` first")
+    }
+    let params = "{\"name\":${std.json.encode(raw_tool)},\"arguments\":${sanguine.llm.sanitize_json_object(args_json)}}"
+    let res = try run_mcp_request(spec, resolved_bearer, conn, ctx, "tools/call", params, timeout_ms, cancel)
+    match move res {
+        .Ok(raw) => decode_mcp_tool_result(session_id, raw)
+        .Err(e) => sanguine.core.ToolOutput.error("MCP tool `$qualified_tool` failed: ${e.text()}")
+    }
+}

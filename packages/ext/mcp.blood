@@ -16,48 +16,6 @@ pub fn McpError.text(e: McpError) -> str {
     }
 }
 
-priv const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000
-/// Pages of `tools/list` to ask a server for, in case its cursors go round in circles.
-priv const MCP_MAX_TOOL_PAGES: u64 = 64
-
-priv struct LiveMcpServer {
-    priv spec: sanguine.core.McpServerSpec
-    /// The child process of a connected stdio server.
-    priv procs: Vec<RpcProc>
-    priv http_session_id: Option<str>
-    priv http_next_id: i64
-    priv resolved_bearer: str
-    priv enabled: bool
-    /// The last request that ran to its end failed, so `mcp_enable` should reconnect the server.
-    priv suspect: bool
-    priv tools: Vec<sanguine.core.ToolSpec>
-    priv tool_routes: Vec<ToolRoute>
-}
-
-priv fn LiveMcpServer.disconnect(mut s: LiveMcpServer) needs { std.sys.Process } {
-    s.enabled = false
-    close_all(std.mem.replace(mut s.procs, []))
-}
-
-priv fn LiveMcpServer.close(move s: LiveMcpServer) needs { std.sys.Process } {
-    let LiveMcpServer { procs, .. } = move s
-    close_all(move procs)
-}
-
-priv fn close_all(move procs: Vec<RpcProc>) needs { std.sys.Process } {
-    for p in move procs {
-        RpcProc.close(move p)
-    }
-}
-
-/// What it takes to talk to HTTP servers.
-priv struct McpContext {
-    priv auth_store_path: str
-    priv oauth_providers: Vec<sanguine.auth.OAuthProviderConfig>
-    /// Where cancel notices go once a front end has something running that posts them.
-    priv notices: Vec<std.sync.Sink<McpCancelNotice>>
-}
-
 pub struct McpManager {
     priv servers: Vec<LiveMcpServer>
     priv ctx: McpContext
@@ -73,7 +31,7 @@ pub struct McpManager {
 pub fn McpManager.empty() -> McpManager {
     McpManager {
         servers: [],
-        ctx: McpContext { auth_store_path: "", oauth_providers: [], notices: [] },
+        ctx: new_mcp_context(),
         base_env: [],
         secret_env: [],
         env_snapshot: [],
@@ -85,21 +43,6 @@ pub fn McpManager.empty() -> McpManager {
 priv fn bearer_from(spec: sanguine.core.McpServerSpec, env: [(str, str)]) -> str {
     let .StreamableHttp { bearer_env, .. } = spec.transport else { return "" }
     (sanguine.core.find_var(env, bearer_env) ?? "").trim()
-}
-
-priv fn new_live_server(move spec: sanguine.core.McpServerSpec, env: [(str, str)]) -> LiveMcpServer {
-    let resolved_bearer = bearer_from(spec, env)
-    LiveMcpServer {
-        spec: move spec,
-        procs: [],
-        http_session_id: .None,
-        http_next_id: 1i64,
-        resolved_bearer,
-        enabled: false,
-        suspect: false,
-        tools: [],
-        tool_routes: [],
-    }
 }
 
 pub fn McpManager.new(move specs: Vec<sanguine.core.McpServerSpec>) -> McpManager {
@@ -139,12 +82,16 @@ pub fn McpManager.set_auth_store_path(mut m: McpManager, path: str) {
 /// Has HTTP servers told about cancelled calls through `sink`; see `send_cancel_notices`.
 pub fn McpManager.attach_notices(mut m: McpManager, move sink: std.sync.Sink<McpCancelNotice>) {
     m.detach_notices()
-    m.ctx.notices.push(move sink)
+    std.sync.Shared.with_mutex(m.ctx.notices) { mut sinks =>
+        sinks.push(move sink)
+    }
 }
 
 pub fn McpManager.detach_notices(mut m: McpManager) {
-    let sinks = std.mem.replace(mut m.ctx.notices, [])
-    for s in move sinks {
+    let old = std.sync.Shared.with_mutex(m.ctx.notices) { mut sinks =>
+        std.mem.replace(mut sinks, [])
+    }
+    for s in move old {
         std.sync.Sink.release(move s)
     }
 }
@@ -179,7 +126,7 @@ pub fn McpManager.sync_specs(
             if wanted is .None {
                 changed.push(s.spec.name.clone())
             }
-            LiveMcpServer.close(move s)
+            server_close(move s)
         }
     }
     for sp in specs {
@@ -202,7 +149,7 @@ pub fn McpManager.format_lazy_index(m: McpManager) -> str {
     }
     let out = "# Available MCP Servers (use `mcp_search` and `mcp_enable` on demand)\n"
     for s in m.servers {
-        let state = if s.enabled { "enabled (${s.tools.len()} tools)" } else { "lazy (not connected)" }
+        let state = if server_is_enabled(s) { "enabled (${s.tools.len()} tools)" } else { "lazy (not connected)" }
         out.push("- **${s.spec.name}** [${s.spec.source}]: $state\n")
     }
     out
@@ -218,7 +165,7 @@ pub fn McpManager.search(m: McpManager, query: str) -> str {
     let out = ""
     for s in m.servers {
         if mentions(s.spec.name, q) || mentions(s.spec.source, q) {
-            out.push("server: ${s.spec.name} (${s.spec.source}, ${if s.enabled { "enabled" } else { "lazy" }})\n")
+            out.push("server: ${s.spec.name} (${s.spec.source}, ${if server_is_enabled(s) { "enabled" } else { "lazy" }})\n")
         }
         for t in s.tools {
             if mentions(t.name, q) || mentions(t.description, q) {
@@ -227,148 +174,6 @@ pub fn McpManager.search(m: McpManager, query: str) -> str {
         }
     }
     if out.is_empty() { "no MCP servers or tools matched `$q`" } else { out }
-}
-
-/// Answers what a stdio server asks of its client.
-priv fn answer_server(mut proc: RpcProc, msg: jsonrpc.Message) {
-    if msg is .Request { request } {
-        if request.method == "ping" {
-            proc.reply_ok(request.id, "{}")
-        } else {
-            proc.reply_err(request.id, -32601i32, "method not supported by client")
-        }
-    }
-}
-
-priv fn cancelled_params(request_id: i64) -> str {
-    "{\"requestId\":${request_id},\"reason\":\"cancelled by user\"}"
-}
-
-priv fn mcp_refusal(server_name: str, code: i32, message: str) -> McpError {
-    .Protocol { message: "MCP `$server_name` error $code: $message" }
-}
-
-/// Sends one stdio request and waits for its reply, answering the server's own requests meanwhile.
-/// Cancelling tells the server and leaves it connected; only a real timeout quarantines it.
-priv fn mcp_stdio_rpc(
-    server_name: str,
-    mut proc: RpcProc,
-    method: str,
-    params_json: str,
-    timeout_ms: u64,
-    cancel: std.tasks.CancelToken,
-) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { McpError } {
-    if call_cancelled(.Some(cancel)) {
-        fail McpError.Cancelled { message: "MCP `$server_name` `$method` cancelled: $NEVER_STARTED" }
-    }
-    let started = try proc.start_call(method, params_json, timeout_ms)
-    let call = match move started {
-        .Ok(c) => c
-        .Err(e) => fail McpError.Transport { message: rpc_error_text(e) }
-    }
-    loop {
-        match (try proc.step(mut call, .Some(cancel), CANCEL_POLL_NS)) {
-            .Ok(.None) => {}
-            .Ok(.Some(.Reply { raw })) => return raw
-            .Ok(.Some(.Refused { code, message })) => fail mcp_refusal(server_name, code, message)
-            .Ok(.Some(.Other { msg })) => answer_server(mut proc, msg)
-            .Err(e) => {
-                let why = "MCP server ${rpc_error_text(e)}"
-                if !proc.alive { fail McpError.Transport { message: why } }
-                // The spec forbids cancelling `initialize`; its caller closes the process instead.
-                let note = if method == "initialize" { "" } else { "notifications/cancelled" }
-                let fate = proc.abandon(call, e is .Cancelled { .. }, note, cancelled_params(call.id))
-                if e is .Cancelled { .. } { fail McpError.Cancelled { message: "$why: $fate" } }
-                fail McpError.Transport { message: "$why: $fate" }
-            }
-        }
-    }
-}
-
-/// Disconnects a stdio server whose process is gone.
-priv fn LiveMcpServer.drop_dead(mut s: LiveMcpServer) needs { std.sys.Process } {
-    if !s.procs.is_empty() && !s.procs[0].alive { s.disconnect() }
-}
-
-priv fn LiveMcpServer.timeout_ms(s: LiveMcpServer) -> u64 {
-    let ms = if s.spec.timeout_ms == 0 { MCP_DEFAULT_TIMEOUT_MS } else { s.spec.timeout_ms }
-    std.num.clamp<u64>(ms, 500u64, MAX_CALL_MS)
-}
-
-/// Sends one request to `s` over whichever transport it uses.
-priv fn LiveMcpServer.request(
-    mut s: LiveMcpServer,
-    ctx: McpContext,
-    method: str,
-    params_json: str,
-    cancel: std.tasks.CancelToken,
-) -> str needs {
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Clock,
-    std.tasks.Tasks,
-    sanguine.curl.CurlSys,
-} fails { McpError } {
-    let timeout_ms = s.timeout_ms()
-    let res = if s.procs.is_empty() {
-        try mcp_http_rpc(mut s, ctx, method, params_json, timeout_ms, cancel)
-    } else {
-        let name = s.spec.name.clone()
-        try mcp_stdio_rpc(name, mut s.procs[0], method, params_json, timeout_ms, cancel)
-    }
-    match res {
-        .Ok(_) => s.suspect = false
-        .Err(.Transport { .. }) => s.suspect = true
-        // A refusal or a cancelled call says nothing new about the connection.
-        .Err(_) => {}
-    }
-    s.drop_dead()
-    move res?
-}
-
-/// Connects, runs the MCP handshake, and reads the tool list. Disconnect after a failure.
-priv fn LiveMcpServer.connect(
-    mut s: LiveMcpServer,
-    ctx: McpContext,
-    base_env: [(str, str)],
-    cancel: std.tasks.CancelToken,
-    mut warnings: Vec<str>,
-) needs {
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Clock,
-    std.tasks.Tasks,
-    sanguine.curl.CurlSys,
-} fails { McpError } {
-    let name = s.spec.name.clone()
-    if s.spec.transport.clone() is .Stdio { command, args, env, cwd } {
-        let spawned = try RpcProc.spawn_configured(name, command, args, cwd, base_env, env.view_of(), MCP_MAX_FRAME_BYTES)
-        let .Ok(proc) = move spawned else {
-            fail McpError.Transport { message: "failed to spawn MCP stdio server `$name`" }
-        }
-        s.procs.push(move proc)
-    } else {
-        check_http_credentials(s, ctx)?
-        s.http_session_id = .None
-    }
-    let client = "{\"name\":\"sanguine\",\"version\":\"${sanguine.core.VERSION}\"}"
-    let _ = s.request(ctx, "initialize", "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":$client}", cancel)?
-    if s.procs.is_empty() {
-        mcp_http_initialized(s, ctx, s.timeout_ms(), cancel)
-    } else {
-        s.procs[0].notify("notifications/initialized", "{}")
-    }
-    let tools: Vec<sanguine.core.ToolSpec> = []
-    let routes: Vec<ToolRoute> = []
-    let params = "{}"
-    for _ in 0..MCP_MAX_TOOL_PAGES {
-        let page = s.request(ctx, "tools/list", params, cancel)?
-        let .Some(cursor) = parse_mcp_tools_page(name, page, mut tools, mut routes, mut warnings) else { break }
-        params = "{\"cursor\":${std.json.encode(cursor)}}"
-    }
-    s.tools = move tools
-    s.tool_routes = move routes
-    s.enabled = true
 }
 
 /// Connects to `server_name` unless it is connected and has been answering, and returns its tools.
@@ -386,10 +191,10 @@ pub fn McpManager.enable(
     let base_env = m.child_env()
     for s in mut m.servers {
         if s.spec.name != server_name { continue }
-        if !s.enabled || s.suspect {
-            s.disconnect()
-            if (try s.connect(m.ctx, base_env.view_of(), cancel, mut m.warnings)) is .Err(e) {
-                s.disconnect()
+        if !server_is_enabled(s) || server_is_suspect(s) {
+            server_disconnect(s)
+            if (try server_connect(mut s, m.ctx, base_env.view_of(), cancel, mut m.warnings)) is .Err(e) {
+                server_disconnect(s)
                 fail e
             }
         }
@@ -416,7 +221,7 @@ pub fn McpManager.enable_eager(
 } {
     let eager_names: Vec<str> = []
     for s in m.servers {
-        if s.spec.eager && !s.enabled {
+        if s.spec.eager && !server_is_enabled(s) {
             eager_names.push(s.spec.name.clone())
         }
     }
@@ -434,7 +239,7 @@ pub fn McpManager.enable_eager(
 pub fn McpManager.enabled_tool_specs(m: McpManager) -> Vec<sanguine.core.ToolSpec> {
     let out: Vec<sanguine.core.ToolSpec> = []
     for s in m.servers {
-        if s.enabled {
+        if server_is_enabled(s) {
             for t in s.tools {
                 out.push(t.clone())
             }
@@ -443,7 +248,40 @@ pub fn McpManager.enabled_tool_specs(m: McpManager) -> Vec<sanguine.core.ToolSpe
     out
 }
 
-/// Calls a tool of a connected server. Images are checked, and long text goes to `ArtifactStore`.
+pub fn McpManager.is_parallel_safe_tool(m: McpManager, qualified_tool: str) -> bool {
+    for s in m.servers {
+        if !server_is_enabled(s) { continue }
+        for t in s.tools {
+            if t.name == qualified_tool {
+                return t.parallel_safe
+            }
+        }
+    }
+    false
+}
+
+/// Resolves `qualified_tool` into a lock-free execution plan holding a shared handle to only that
+/// server's connection. Release `McpManager`'s mutex before calling `execute_prepared_mcp_call`.
+pub fn McpManager.prepare_tool_call(
+    m: McpManager,
+    qualified_tool: str,
+) -> std.Result<PreparedMcpCall, str> {
+    for s in m.servers {
+        let .Some(raw_tool) = find_route(s.tool_routes.view_of(), qualified_tool) else { continue }
+        return .Ok(PreparedMcpCall {
+            qualified_tool: qualified_tool.clone(),
+            raw_tool,
+            timeout_ms: server_timeout_ms(s),
+            spec: s.spec.clone(),
+            resolved_bearer: s.resolved_bearer.clone(),
+            conn: s.conn.share(),
+            ctx: share_mcp_context(m.ctx),
+        })
+    }
+    .Err("unknown MCP tool `$qualified_tool`")
+}
+
+/// Calls a tool of a connected server. Images are checked; oversized text spills later in agent.
 pub fn McpManager.call_tool(
     mut m: McpManager,
     session_id: str,
@@ -458,32 +296,28 @@ pub fn McpManager.call_tool(
     sanguine.curl.CurlSys,
     sanguine.core.ArtifactStore,
 } {
-    for s in mut m.servers {
-        let .Some(tool) = find_route(s.tool_routes.view_of(), qualified_tool) else { continue }
-        if !s.enabled {
-            return sanguine.core.ToolOutput.error("MCP server `${s.spec.name}` is not connected; call `mcp_enable` first")
-        }
-        let params = "{\"name\":${std.json.encode(tool)},\"arguments\":${sanguine.llm.sanitize_json_object(args_json)}}"
-        let res = try s.request(m.ctx, "tools/call", params, cancel)
-        return match move res {
-            .Ok(raw) => decode_mcp_tool_result(session_id, raw)
-            .Err(e) => sanguine.core.ToolOutput.error("MCP tool `$qualified_tool` failed: ${e.text()}")
-        }
+    match m.prepare_tool_call(qualified_tool) {
+        .Ok(plan) => execute_prepared_mcp_call(move plan, session_id, args_json, cancel)
+        .Err(why) => sanguine.core.ToolOutput.error(why)
     }
-    sanguine.core.ToolOutput.error("unknown MCP tool `$qualified_tool`")
 }
 
 /// Moves traffic along between calls: a cancel notice or the rest of a cancelled call may still be
 /// queued, and servers send pings. Returns whether there may be more to do.
 pub fn McpManager.poll_unsolicited(mut m: McpManager) -> bool needs { std.sys.Clock, std.sys.Process } {
     let busy = false
-    for s in mut m.servers {
-        for p in mut s.procs {
-            let got = p.poll(std.sys.Clock.now())
-            if got.moved { busy = true }
-            for h in got.msgs { answer_server(mut p, h.msg) }
+    for s in m.servers {
+        let moved = std.sync.Shared.with_mutex(s.conn) { mut c =>
+            let m_flag = false
+            for p in mut c.procs {
+                let got = p.poll(std.sys.Clock.now())
+                if got.moved { m_flag = true }
+                for h in got.msgs { answer_server(mut p, h.msg) }
+            }
+            drop_dead_conn(mut c)
+            m_flag
         }
-        s.drop_dead()
+        if moved { busy = true }
     }
     busy
 }
@@ -492,10 +326,7 @@ pub fn McpManager.poll_unsolicited(mut m: McpManager) -> bool needs { std.sys.Cl
 pub fn McpManager.shutdown(move m: McpManager) needs { std.sys.Process } {
     let McpManager { servers, ctx, .. } = move m
     for s in move servers {
-        LiveMcpServer.close(move s)
+        server_close(move s)
     }
-    let McpContext { notices, .. } = move ctx
-    for n in move notices {
-        std.sync.Sink.release(move n)
-    }
+    release_mcp_context(move ctx)
 }

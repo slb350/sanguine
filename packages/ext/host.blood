@@ -1,27 +1,54 @@
 namespace sanguine.ext
 
+priv struct LiveExtConn {
+    priv proc: RpcProc
+}
+
+priv fn release_ext_conn(move conn: std.sync.Shared<std.sync.Mutex<LiveExtConn>>) needs { std.sys.Process } {
+    std.sync.Shared.release_mutex_with(move conn, { move c =>
+        let LiveExtConn { proc } = move c
+        RpcProc.close(move proc)
+    })
+}
+
 priv struct LiveExtension {
     priv manifest: ExtensionManifest
-    priv proc: RpcProc
+    priv conn: std.sync.Shared<std.sync.Mutex<LiveExtConn>>
     priv tools: Vec<sanguine.core.ToolSpec>
     priv tool_routes: Vec<ToolRoute>
     priv commands: Vec<str>
 }
 
-/// Runs one call within the extension's own timeout.
+priv fn ext_is_alive(e: LiveExtension) -> bool {
+    std.sync.Shared.with_mutex(e.conn) { c => c.proc.alive }
+}
+
+/// Runs one call within the extension's own timeout, locking ONLY this extension's `conn`.
 priv fn LiveExtension.call(
-    mut e: LiveExtension,
+    e: LiveExtension,
     method: str,
     params_json: str,
-    mut out: HostOutbox,
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
     cancel: Option<std.tasks.CancelToken>,
 ) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { RpcTransportError } {
-    call_rpc(mut e.proc, method, params_json, e.manifest.timeout_ms, mut out, cancel)?
+    let timeout_ms = e.manifest.timeout_ms
+    let res: Result<str, RpcTransportError> = std.sync.Shared.with_mutex(e.conn) { mut c =>
+        try call_rpc(mut c.proc, method, params_json, timeout_ms, outbox, cancel)
+    }
+    move res?
 }
 
 priv fn LiveExtension.close(move e: LiveExtension) needs { std.sys.Process } {
-    let LiveExtension { proc, .. } = move e
-    RpcProc.close(move proc)
+    let LiveExtension { conn, .. } = move e
+    release_ext_conn(move conn)
+}
+
+pub struct PreparedExtCall {
+    priv ext_name: str
+    priv raw_tool: str
+    priv timeout_ms: u64
+    priv conn: std.sync.Shared<std.sync.Mutex<LiveExtConn>>
+    priv outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>
 }
 
 pub struct ExtensionHost {
@@ -30,7 +57,7 @@ pub struct ExtensionHost {
     priv base_env: Vec<(str, str)>
     priv exts: Vec<LiveExtension>
     priv failed_guards: Vec<FailedGuard>
-    priv outbox: HostOutbox
+    priv outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>
 }
 
 priv const INIT_PARAMS: str = "{\"protocol_version\":1,\"host\":\"sanguine\",\"capabilities\":[\"ui\",\"tools\",\"hooks\",\"state\"]}"
@@ -50,7 +77,7 @@ priv fn spawn_extensions(
     move manifests: Vec<ExtensionManifest>,
     base_env: [(str, str)],
     mut failed_guards: Vec<FailedGuard>,
-    mut out: HostOutbox,
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
     mut warnings: Vec<str>,
     cancel: Option<std.tasks.CancelToken>,
 ) -> Vec<LiveExtension> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
@@ -59,13 +86,20 @@ priv fn spawn_extensions(
     for mf in move manifests {
         match (try RpcProc.spawn_configured(mf.name, mf.command, mf.args, mf.dir, base_env, [], EXT_MAX_FRAME_BYTES)) {
             .Ok(proc) => {
-                calls.push((try proc.start_call("initialize", INIT_PARAMS, mf.timeout_ms)).ok())
-                started.push(LiveExtension { manifest: move mf, proc: move proc, tools: [], tool_routes: [], commands: [] })
+                let c = (try proc.start_call("initialize", INIT_PARAMS, mf.timeout_ms)).ok()
+                calls.push(c)
+                started.push(LiveExtension {
+                    manifest: move mf,
+                    conn: std.sync.Shared.new_mutex(LiveExtConn { proc: move proc }),
+                    tools: [],
+                    tool_routes: [],
+                    commands: [],
+                })
             }
             .Err(_) => report_failed_start(mf, "failed to spawn extension `${mf.name}`", mut failed_guards, mut warnings)
         }
     }
-    let results = await_group(mut started, move calls, mut out, cancel)
+    let results = await_group(started.view_of(), move calls, outbox, cancel)
     let live: Vec<LiveExtension> = []
     let i: u64 = 0
     for e in move started {
@@ -73,7 +107,13 @@ priv fn spawn_extensions(
         i += 1
         match move reply {
             .Ok(raw) => {
-                let (tools, routes, cmds) = parse_init_tools_and_commands(e.manifest.name, raw, e.manifest.commands.view_of(), mut warnings)
+                let (tools, routes, cmds) = parse_init_tools_and_commands(
+                    e.manifest.name,
+                    raw,
+                    e.manifest.commands.view_of(),
+                    e.manifest.parallel_safe_tools.view_of(),
+                    mut warnings,
+                )
                 e.tools = move tools
                 e.tool_routes = move routes
                 e.commands = move cmds
@@ -99,7 +139,7 @@ pub fn ExtensionHost.load_with_env(
         base_env: base_env.clone(),
         exts: [],
         failed_guards: [],
-        outbox: new_outbox(),
+        outbox: new_shared_outbox(),
     }
     let warnings = host.start_all(.None)
     (move host, move warnings)
@@ -110,7 +150,7 @@ priv fn ExtensionHost.start_all(mut h: ExtensionHost, cancel: Option<std.tasks.C
     h.failed_guards = []
     let warnings: Vec<str> = []
     let manifests = discover_manifests(h.dirs.view_of(), h.include_user, mut h.failed_guards, mut warnings)
-    let started = spawn_extensions(move manifests, h.base_env.view_of(), mut h.failed_guards, mut h.outbox, mut warnings, cancel)
+    let started = spawn_extensions(move manifests, h.base_env.view_of(), mut h.failed_guards, h.outbox, mut warnings, cancel)
     for e in move started {
         h.exts.push(move e)
     }
@@ -127,15 +167,20 @@ pub fn ExtensionHost.load(
 /// Delivers UI callbacks (widgets, toasts) through `sink` as they arrive instead of queueing them.
 /// Anything already queued is flushed first. The host releases `sink` on shutdown.
 pub fn ExtensionHost.attach_ui_sink(mut h: ExtensionHost, move sink: std.sync.Sink<HostCallback>) {
-    for cb in h.drain_callbacks() {
-        let _ = sink.send(cb.clone())
+    let queued = h.drain_callbacks()
+    for cb in move queued {
+        let _ = sink.send(move cb)
     }
-    h.outbox.ui.push(move sink)
+    std.sync.Shared.with_mutex(h.outbox) { mut ob =>
+        ob.ui.push(move sink)
+    }
 }
 
 /// Stops live UI delivery and releases the sink; later callbacks queue again.
 pub fn ExtensionHost.detach_ui_sink(mut h: ExtensionHost) {
-    let sinks = std.mem.replace(mut h.outbox.ui, [])
+    let sinks = std.sync.Shared.with_mutex(h.outbox) { mut ob =>
+        std.mem.replace(mut ob.ui, [])
+    }
     for s in move sinks {
         std.sync.Sink.release(move s)
     }
@@ -165,24 +210,32 @@ pub fn ExtensionHost.registered_commands(h: ExtensionHost) -> Vec<str> {
 }
 
 pub fn ExtensionHost.drain_callbacks(mut h: ExtensionHost) -> Vec<HostCallback> {
-    std.mem.replace(mut h.outbox.callbacks, [])
+    std.sync.Shared.with_mutex(h.outbox) { mut ob =>
+        std.mem.replace(mut ob.callbacks, [])
+    }
 }
 
 pub fn ExtensionHost.drain_signals(mut h: ExtensionHost) -> Vec<sanguine.core.ExtensionSignal> {
-    let out: Vec<sanguine.core.ExtensionSignal> = []
-    for s in h.outbox.signals {
-        if !s.unsure { out.push(s.sig.clone()) }
+    std.sync.Shared.with_mutex(h.outbox) { mut ob =>
+        let out: Vec<sanguine.core.ExtensionSignal> = []
+        for s in ob.signals {
+            if !s.unsure { out.push(s.sig.clone()) }
+        }
+        ob.signals.retain({ s => s.unsure })
+        out
     }
-    h.outbox.signals.retain({ s => s.unsure })
-    out
 }
 
 /// Moves traffic along between calls: widgets and toasts come in, and queued replies go out.
 /// Returns whether anything came in, in which case there may be more.
 pub fn ExtensionHost.poll_unsolicited(mut h: ExtensionHost) -> bool needs { std.sys.Clock } {
     let busy = false
-    for e in mut h.exts {
-        if hear(mut e, mut h.outbox) { busy = true }
+    for e in h.exts {
+        let name = e.manifest.name.clone()
+        let moved = std.sync.Shared.with_mutex(e.conn) { mut c =>
+            hear_proc(name, mut c.proc, h.outbox)
+        }
+        if moved { busy = true }
     }
     busy
 }
@@ -208,30 +261,75 @@ pub fn ExtensionHost.is_mutating_tool(h: ExtensionHost, qualified_name: str) -> 
     true
 }
 
+pub fn ExtensionHost.is_parallel_safe_tool(h: ExtensionHost, qualified_name: str) -> bool {
+    for i in 0..h.exts.len() {
+        for ts in h.exts[i].tools {
+            if ts.name == qualified_name {
+                return ts.parallel_safe
+            }
+        }
+    }
+    false
+}
+
+/// Resolves `qualified_name` into a lock-free execution plan holding only a shared handle to that
+/// single extension's connection and outbox. Release the outer `ExtensionHost` lock before calling
+/// `execute_prepared_ext_call`.
+pub fn ExtensionHost.prepare_tool_call(
+    h: ExtensionHost,
+    qualified_name: str,
+) -> std.Result<PreparedExtCall, str> {
+    for e in h.exts {
+        let .Some(tool) = find_route(e.tool_routes.view_of(), qualified_name) else { continue }
+        return .Ok(PreparedExtCall {
+            ext_name: e.manifest.name.clone(),
+            raw_tool: tool,
+            timeout_ms: e.manifest.timeout_ms,
+            conn: e.conn.share(),
+            outbox: h.outbox.share(),
+        })
+    }
+    .Err("unknown extension tool `$qualified_name`")
+}
+
+/// Executes a prepared extension tool call locking ONLY that extension's per-child `conn` mutex.
+pub fn execute_prepared_ext_call(
+    move plan: PreparedExtCall,
+    args_json: str,
+    cancel: std.tasks.CancelToken,
+) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let PreparedExtCall { ext_name, raw_tool, timeout_ms, conn, outbox } = move plan
+    defer release_ext_conn(move conn)
+    defer release_outbox(move outbox)
+    let params = "{\"name\":${std.json.encode(raw_tool)},\"args\":${sanguine.llm.sanitize_json_object(args_json)}}"
+    let call_res = std.sync.Shared.with_mutex(conn) { mut c =>
+        try call_rpc(mut c.proc, "tool.call", params, timeout_ms, outbox, .Some(cancel))
+    }
+    match move call_res {
+        .Ok(raw) => {
+            let cur = std.json.Cursor.new(raw)
+            let txt = (try { cur.field("text")?.as_str()? }).ok() ?? raw.clone()
+            let is_err = (try { cur.field("is_error")?.as_bool()? }).ok() ?? false
+            if is_err { sanguine.core.ToolOutput.error(txt) } else { sanguine.core.ToolOutput.text(txt) }
+        }
+        .Err(err) => {
+            let why = rpc_error_text(err)
+            outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "tool failed: $why" })
+            sanguine.core.ToolOutput.error("extension `${ext_name}` tool `$raw_tool` failed: $why")
+        }
+    }
+}
+
 pub fn ExtensionHost.call_tool(
     mut h: ExtensionHost,
     qualified_name: str,
     args_json: str,
     cancel: std.tasks.CancelToken,
-) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
-    for e in mut h.exts {
-        let .Some(tool) = find_route(e.tool_routes.view_of(), qualified_name) else { continue }
-        let params = "{\"name\":${std.json.encode(tool)},\"args\":${sanguine.llm.sanitize_json_object(args_json)}}"
-        match (try e.call("tool.call", params, mut h.outbox, .Some(cancel))) {
-            .Ok(raw) => {
-                let cur = std.json.Cursor.new(raw)
-                let txt = (try { cur.field("text")?.as_str()? }).ok() ?? raw.clone()
-                let is_err = (try { cur.field("is_error")?.as_bool()? }).ok() ?? false
-                return if is_err { sanguine.core.ToolOutput.error(txt) } else { sanguine.core.ToolOutput.text(txt) }
-            }
-            .Err(err) => {
-                let why = rpc_error_text(err)
-                push_ui(mut h.outbox, .Toast { ext: e.manifest.name.clone(), text: "tool failed: $why" })
-                return sanguine.core.ToolOutput.error("extension `${e.manifest.name}` tool `$tool` failed: $why")
-            }
-        }
+) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    match h.prepare_tool_call(qualified_name) {
+        .Ok(plan) => execute_prepared_ext_call(move plan, args_json, cancel)
+        .Err(why) => sanguine.core.ToolOutput.error(why)
     }
-    sanguine.core.ToolOutput.error("unknown extension tool `$qualified_name`")
 }
 
 /// Runs a slash command and returns what to show for it, or `.None` if no extension has it.
@@ -241,10 +339,10 @@ pub fn ExtensionHost.handle_command(
     args: str,
     cancel: std.tasks.CancelToken,
 ) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
-    for e in mut h.exts {
+    for e in h.exts {
         if !e.commands.contains(cmd) { continue }
         let params = "{\"command\":${std.json.encode(cmd)},\"args\":${std.json.encode(args)}}"
-        return .Some(match (try e.call("command.run", params, mut h.outbox, .Some(cancel))) {
+        return .Some(match (try e.call("command.run", params, h.outbox, .Some(cancel))) {
             .Ok(raw) => (try { std.json.Cursor.new(raw).field("text")?.as_str()? }).ok() ?? raw.clone()
             .Err(err) => "extension `${e.manifest.name}` failed on `$cmd`: ${rpc_error_text(err)}"
         })
@@ -257,11 +355,11 @@ pub fn ExtensionHost.send_ui_event(
     ev: UiEventPayload,
     cancel: std.tasks.CancelToken,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
-    for e in mut h.exts {
+    for e in h.exts {
         if e.manifest.name != ev.ext_name { continue }
         let params = "{\"id\":${std.json.encode(ev.id)},\"kind\":${std.json.encode(ev.kind)},\"value\":${std.json.encode(ev.value)}}"
-        if (try e.call("ui.event", params, mut h.outbox, .Some(cancel))) is .Err(err) {
-            push_ui(mut h.outbox, .Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${rpc_error_text(err)}" })
+        if (try e.call("ui.event", params, h.outbox, .Some(cancel))) is .Err(err) {
+            outbox_push_ui(h.outbox, .Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${rpc_error_text(err)}" })
         }
         return
     }
@@ -275,14 +373,18 @@ pub fn ExtensionHost.replay_state(
     cancel: Option<std.tasks.CancelToken>,
 ) needs { std.sys.Clock, std.tasks.Tasks } {
     let calls: Vec<Option<RpcCall>> = []
-    for e in mut h.exts {
+    for e in h.exts {
         let state_json = sanguine.core.find_var(states, e.manifest.name) ?? ""
-        calls.push((try e.proc.start_call("state.restore", "{\"state_json\":${std.json.encode(state_json)}}", e.manifest.timeout_ms)).ok())
+        let limit_ms = e.manifest.timeout_ms
+        let c = std.sync.Shared.with_mutex(e.conn) { mut conn =>
+            (try conn.proc.start_call("state.restore", "{\"state_json\":${std.json.encode(state_json)}}", limit_ms)).ok()
+        }
+        calls.push(c)
     }
-    let results = await_group(mut h.exts, move calls, mut h.outbox, cancel)
+    let results = await_group(h.exts.view_of(), move calls, h.outbox, cancel)
     for i in 0..results.len() {
         if results[i] is .Some(.Err(err)) {
-            push_ui(mut h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "state.restore failed: ${rpc_error_text(err)}" })
+            outbox_push_ui(h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "state.restore failed: ${rpc_error_text(err)}" })
         }
     }
 }
@@ -302,38 +404,6 @@ pub fn ExtensionHost.wants_hook(h: ExtensionHost, point: sanguine.core.HookPoint
     false
 }
 
-/// What a reply to `hook.fire` asks for. Anything unclear is an error, not consent: a guard that
-/// answers `{}` or misspells `deny` hasn't allowed the call.
-priv fn parse_hook_reply(point: sanguine.core.HookPoint, raw: str) -> Result<sanguine.core.HookDecision, str> {
-    let cur = std.json.Cursor.new(raw)
-    let action = (try { cur.field("action")?.as_str()? }).ok() ?? ""
-    match action {
-        "continue" => .Ok(.Continue)
-        "deny" => .Ok(.Deny { reason: (try { cur.field("reason")?.as_str()? }).ok() ?? "" })
-        "rewrite_args" => {
-            if point != .ToolCall {
-                return .Err("`rewrite_args` is only valid on `tool_call`")
-            }
-            let args = (try { cur.field("args_json")?.as_str()? }).ok() ?? ""
-            match (try std.json.Value.parse(args)) {
-                .Ok(v) => if v.is_object() { .Ok(.RewriteArgs { args_json: args.trim() }) } else { .Err("`args_json` is not a JSON object") }
-                .Err(_) => .Err("`args_json` is not a string of JSON")
-            }
-        }
-        "replace_output" => {
-            if point != .ToolResult {
-                return .Err("`replace_output` is only valid on `tool_result`")
-            }
-            match (try { cur.field("text")?.as_str()? }) {
-                .Ok(text) => .Ok(.ReplaceOutput { text })
-                .Err(_) => .Err("`replace_output` reply missing string field `text`")
-            }
-        }
-        "" => .Err("the reply has no `action`")
-        _ => .Err("unknown `action`: `$action`")
-    }
-}
-
 /// Fires `point` on every extension that has a hook for it. `tool_call`, `tool_result`, and
 /// `pre_request` can be denied or rewritten sequentially. The others only report something, so all
 /// extensions hear about it at once and none can change it.
@@ -346,16 +416,12 @@ pub fn ExtensionHost.fire_hook(
     if point == .ToolCall || point == .PreRequest || point == .ToolResult {
         let dec = h.ask_hooks(point, payload_json, cancel)
         if point == .ToolResult {
-            clear_renderers(mut h.outbox)
+            clear_renderers(h.outbox)
         }
         return dec
     }
     h.tell_hooks(point, payload_json, cancel)
     .Continue
-}
-
-priv fn hook_params(hook: str, payload_json: str) -> str {
-    "{\"hook\":${std.json.encode(hook)},\"payload\":${std.json.encode(payload_json)}}"
 }
 
 priv fn ExtensionHost.tell_hooks(
@@ -367,29 +433,35 @@ priv fn ExtensionHost.tell_hooks(
     let hook = hook_point_name(point)
     let params = hook_params(hook, payload_json)
     let calls: Vec<Option<RpcCall>> = []
-    for e in mut h.exts {
-        if manifest_hook_policy(e.manifest, hook) is .None || !e.proc.alive {
+    for e in h.exts {
+        if manifest_hook_policy(e.manifest, hook) is .None {
             calls.push(.None)
             continue
         }
+        let name = e.manifest.name.clone()
         let limit_ms = if point == .SessionEnd { std.num.min<u64>(e.manifest.timeout_ms, SESSION_END_MS) } else { e.manifest.timeout_ms }
-        // One that is still busy with a cancelled call hears about this when it is done with that, which
-        // may be the case by now.
-        if !e.proc.unanswered.is_empty() {
-            let _ = hear(mut e, mut h.outbox)
+        let queued: Option<RpcCall> = std.sync.Shared.with_mutex(e.conn) { mut c =>
+            if !c.proc.alive {
+                .None
+            } else {
+                if !c.proc.unanswered.is_empty() {
+                    let _ = hear_proc(name, mut c.proc, h.outbox)
+                }
+                let waits = point == .SessionEnd || c.proc.unanswered.is_empty()
+                let call = (try c.proc.start_call("hook.fire", params, limit_ms)).ok()
+                if !waits && call is .Some(leaving) {
+                    c.proc.leave(leaving, call_cancelled(cancel))
+                }
+                if waits { call } else { .None }
+            }
         }
-        let waits = point == .SessionEnd || e.proc.unanswered.is_empty()
-        let call = (try e.proc.start_call("hook.fire", params, limit_ms)).ok()
-        if !waits && call is .Some(c) {
-            e.proc.leave(c, call_cancelled(cancel))
-        }
-        calls.push(if waits { call } else { .None })
+        calls.push(queued)
     }
-    let results = await_group(mut h.exts, move calls, mut h.outbox, cancel)
+    let results = await_group(h.exts.view_of(), move calls, h.outbox, cancel)
     for i in 0..results.len() {
         // Nothing to undo in a report: after `Esc` the extension still finishes it, only nobody waits.
         if results[i] is .Some(.Err(err)) && !(err is .Cancelled { .. }) {
-            push_ui(mut h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "hook `$hook` failed: ${rpc_error_text(err)}" })
+            outbox_push_ui(h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "hook `$hook` failed: ${rpc_error_text(err)}" })
         }
     }
 }
@@ -412,14 +484,15 @@ priv fn ExtensionHost.ask_hooks(
     let tr_is_error = (try { init_cur.field("is_error")?.as_bool()? }).ok() ?? false
     let payload = payload_json.clone()
     let decision = sanguine.core.HookDecision.Continue
-    for e in mut h.exts {
+    for e in h.exts {
         let .Some(policy) = manifest_hook_policy(e.manifest, hook) else { continue }
         let ext_name = e.manifest.name.clone()
-        let problem: str = if !e.proc.alive {
+        let alive = ext_is_alive(e)
+        let problem: str = if !alive {
             if policy == .FailOpen { continue }
             "it is quarantined or stopped"
         } else {
-            let answer: Result<sanguine.core.HookDecision, str> = match (try e.call("hook.fire", hook_params(hook, payload), mut h.outbox, cancel)) {
+            let answer: Result<sanguine.core.HookDecision, str> = match (try e.call("hook.fire", hook_params(hook, payload), h.outbox, cancel)) {
                 .Ok(raw) => parse_hook_reply(point, raw)
                 // The user knows, so there is nothing to say about a hook that may fail.
                 .Err(.Cancelled { .. }) if policy == .FailOpen => continue
@@ -448,7 +521,7 @@ priv fn ExtensionHost.ask_hooks(
         if policy == .FailClosed {
             return .Deny { reason: "extension `$ext_name` failed closed on `$hook`: $problem" }
         }
-        push_ui(mut h.outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem" })
+        outbox_push_ui(h.outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem" })
     }
     decision
 }
@@ -473,10 +546,7 @@ pub fn ExtensionHost.shutdown(move h: ExtensionHost) needs { std.sys.Process } {
     for e in move exts {
         LiveExtension.close(move e)
     }
-    let HostOutbox { ui, .. } = move outbox
-    for s in move ui {
-        std.sync.Sink.release(move s)
-    }
+    release_outbox(move outbox)
 }
 
 /// Bridges a shared mutex-protected `ExtensionHost` directly into `sanguine.core.HookBus`.

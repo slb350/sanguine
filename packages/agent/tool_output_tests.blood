@@ -62,6 +62,7 @@ priv layer CannedTools(out: std.sync.Shared<std.sync.Mutex<sanguine.core.ToolOut
         [sanguine.core.ToolSpec { name: "dump", description: "dump", schema_json: "{}", mutating: false }]
     }
     fn is_mutating(_name: str) -> bool { false }
+    fn is_parallel_safe(_name: str) -> bool { false }
     fn execute(
         _name: str,
         _args_json: str,

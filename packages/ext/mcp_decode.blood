@@ -13,8 +13,14 @@ priv fn parse_mcp_tools_page(
 ) -> Option<str> {
     let .Ok(page) = (try std.json.Value.parse(raw_result)) else { return .None }
     if page.get_view("tools") is .Some(items) {
-        let dialect = ToolDialect { prefix: "mcp", schema_key: "inputSchema", no_description: "MCP tool", trusts_read_only: false }
-        register_tools(dialect, server_name, items, mut tools, mut routes, mut warnings)
+        let dialect = ToolDialect {
+            prefix: "mcp",
+            schema_key: "inputSchema",
+            no_description: "MCP tool",
+            trusts_read_only: false,
+            read_only_hint_parallel: true,
+        }
+        register_tools(dialect, server_name, items, [], mut tools, mut routes, mut warnings)
     }
     let next = sanguine.core.json_str(page, "nextCursor") ?? ""
     if next.is_empty() { .None } else { .Some(next) }

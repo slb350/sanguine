@@ -37,6 +37,10 @@ priv layer MockTools: sanguine.core.ToolRunner {
         name == "write"
     }
 
+    fn is_parallel_safe(name: str) -> bool {
+        name == "read"
+    }
+
     fn execute(
         name: str,
         _args_json: str,
@@ -194,6 +198,10 @@ priv layer ImageMockTools: sanguine.core.ToolRunner needs { sanguine.core.Artifa
 
     fn is_mutating(_name: str) -> bool {
         false
+    }
+
+    fn is_parallel_safe(_name: str) -> bool {
+        true
     }
 
     fn execute(

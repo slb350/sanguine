@@ -1,0 +1,263 @@
+namespace sanguine.ext
+
+test "parse_mcp_tools_page marks readOnlyHint tools parallel_safe and leaves mutating alone" {
+    let raw = std.text.join([
+        "{\"tools\":[",
+        "{\"name\":\"ro_ok\",\"description\":\"read only\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}},",
+        "{\"name\":\"ro_destr\",\"description\":\"contradictory\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true,\"destructiveHint\":true}},",
+        "{\"name\":\"plain\",\"description\":\"plain\",\"inputSchema\":{\"type\":\"object\"}}",
+        "]}",
+    ], "")
+    let tools: Vec<sanguine.core.ToolSpec> = []
+    let routes: Vec<ToolRoute> = []
+    let warnings: Vec<str> = []
+    let _ = parse_mcp_tools_page("srv", raw, mut tools, mut routes, mut warnings)
+    assert tools.len() == 3
+    // readOnlyHint sets parallel_safe ONLY; MCP tools stay mutating = true for manual mode!
+    assert tools[0].name == "mcp__srv__ro_ok" && tools[0].parallel_safe && tools[0].mutating
+    assert tools[1].name == "mcp__srv__ro_destr" && !tools[1].parallel_safe && tools[1].mutating
+    assert tools[2].name == "mcp__srv__plain" && !tools[2].parallel_safe && tools[2].mutating
+}
+
+test "two enabled MCP servers execute parallel-safe calls concurrently without blocking each other" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-par-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let gate_file = tmp.join("b_arrived.flag")?
+        let a_py = tmp.join("srv_a.py")?
+        let b_py = tmp.join("srv_b.py")?
+
+        // Server A waits up to 4s for Server B to create gate_file; if serialized, A times out/fails!
+        let script_a = "import sys, json, time, os\ngate = ${std.json.encode(gate_file)}\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    m = json.loads(line)\n    meth, mid = m.get('method', ''), m.get('id')\n    if meth == 'initialize':\n        res = {'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}\n    elif meth == 'notifications/initialized':\n        continue\n    elif meth == 'tools/list':\n        res = {'tools':[{'name':'wait_b','description':'wait','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}}]}\n    elif meth == 'tools/call':\n        deadline = time.time() + 4.0\n        while not os.path.exists(gate) and time.time() < deadline:\n            time.sleep(0.02)\n        ok = os.path.exists(gate)\n        res = {'content':[{'type':'text','text':'a_saw_b' if ok else 'a_timed_out'}],'isError':not ok}\n    else:\n        res = {}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        let script_b = "import sys, json, os\ngate = ${std.json.encode(gate_file)}\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    m = json.loads(line)\n    meth, mid = m.get('method', ''), m.get('id')\n    if meth == 'initialize':\n        res = {'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}\n    elif meth == 'notifications/initialized':\n        continue\n    elif meth == 'tools/list':\n        res = {'tools':[{'name':'signal','description':'signal','inputSchema':{'type':'object'},'annotations':{'readOnlyHint':True}}]}\n    elif meth == 'tools/call':\n        open(gate, 'w').write('ok')\n        res = {'content':[{'type':'text','text':'b_signalled'}],'isError':False}\n    else:\n        res = {}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        std.sys.write_text(a_py, script_a)?
+        std.sys.write_text(b_py, script_b)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir) } {
+            let mgr = std.sync.Shared.new_mutex(McpManager.new([
+                sanguine.core.McpServerSpec {
+                    name: "sa",
+                    transport: .Stdio { command: "python3", args: ["-u", a_py], env: [], cwd: tmp.path() },
+                    eager: false,
+                    source: "sanguine",
+                },
+                sanguine.core.McpServerSpec {
+                    name: "sb",
+                    transport: .Stdio { command: "python3", args: ["-u", b_py], env: [], cwd: tmp.path() },
+                    eager: false,
+                    source: "sanguine",
+                },
+            ]))
+            defer std.sync.Shared.release_mutex_with(move mgr, { move m => McpManager.shutdown(move m) })
+
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let tok = cs.token()
+            let _ = std.sync.Shared.with_mutex(mgr) { mut m =>
+                let _ = try m.enable("sa", tok)
+                let _ = try m.enable("sb", tok)
+            }
+            assert std.sync.Shared.with_mutex(mgr) { m => m.is_parallel_safe_tool("mcp__sa__wait_b") && m.is_parallel_safe_tool("mcp__sb__signal") }
+
+            let (out_a, out_b) = scope {
+                let fa = fork {
+                    let plan_a = std.sync.Shared.with_mutex(mgr) { m => m.prepare_tool_call("mcp__sa__wait_b") }
+                    match move plan_a {
+                        .Ok(p) => execute_prepared_mcp_call(move p, "s_par", "{}", tok)
+                        .Err(e) => sanguine.core.ToolOutput.error(e)
+                    }
+                }
+                let fb = fork {
+                    let plan_b = std.sync.Shared.with_mutex(mgr) { m => m.prepare_tool_call("mcp__sb__signal") }
+                    match move plan_b {
+                        .Ok(p) => execute_prepared_mcp_call(move p, "s_par", "{}", tok)
+                        .Err(e) => sanguine.core.ToolOutput.error(e)
+                    }
+                }
+                let ra = match std.tasks.Task.join(move fa) {
+                    .Ok(o) => move o
+                    .Err(_) => sanguine.core.ToolOutput.error("join a failed")
+                }
+                let rb = match std.tasks.Task.join(move fb) {
+                    .Ok(o) => move o
+                    .Err(_) => sanguine.core.ToolOutput.error("join b failed")
+                }
+                (move ra, move rb)
+            }
+            assert !out_a.is_error && out_a.first_text() == "a_saw_b"
+            assert !out_b.is_error && out_b.first_text() == "b_signalled"
+        }
+    }
+}
+
+test "extension manifest parallel_safe_tools marks read-only tools parallel_safe and runs two extensions concurrently" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-par-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let ea = std.path.join(ext_dir, "ext-a")
+        let eb = std.path.join(ext_dir, "ext-b")
+        std.sys.Fs.make_dir_all(ea)?
+        std.sys.Fs.make_dir_all(eb)?
+        let gate_file = tmp.join("ext_b.flag")?
+
+        let py_a = "import sys, json, time, os\ngate = ${std.json.encode(gate_file)}\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    m = json.loads(line)\n    meth, mid = m.get('method'), m.get('id')\n    if meth == 'initialize':\n        res = {'tools':[{'name':'peek','mutating':False},{'name':'mutate','mutating':True}],'commands':[]}\n    elif meth == 'tool.call':\n        deadline = time.time() + 4.0\n        while not os.path.exists(gate) and time.time() < deadline:\n            time.sleep(0.02)\n        ok = os.path.exists(gate)\n        res = {'text':'ext_a_saw_b' if ok else 'ext_a_timeout','is_error':not ok}\n    else:\n        res = {'ok':True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        let py_b = "import sys, json\ngate = ${std.json.encode(gate_file)}\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    m = json.loads(line)\n    meth, mid = m.get('method'), m.get('id')\n    if meth == 'initialize':\n        res = {'tools':[{'name':'notify','mutating':False}],'commands':[]}\n    elif meth == 'tool.call':\n        open(gate, 'w').write('ok')\n        res = {'text':'ext_b_notified','is_error':False}\n    else:\n        res = {'ok':True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+
+        std.sys.write_text(std.path.join(ea, "main.py"), py_a)?
+        std.sys.write_text(
+            std.path.join(ea, "extension.toml"),
+            "name = \"ext-a\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\nparallel_safe_tools = [\"peek\", \"mutate\"]\ntimeout_ms = 6000\n",
+        )?
+        std.sys.write_text(std.path.join(eb, "main.py"), py_b)?
+        std.sys.write_text(
+            std.path.join(eb, "extension.toml"),
+            "name = \"ext-b\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\nparallel_safe_tools = [\"notify\"]\ntimeout_ms = 6000\n",
+        )?
+
+        let (loaded_host, warns) = ExtensionHost.load([ext_dir], true)
+        assert warns.is_empty()
+        let host = std.sync.Shared.new_mutex(move loaded_host)
+        defer std.sync.Shared.release_mutex_with(move host, { move h => ExtensionHost.shutdown(move h) })
+
+        // Verify mutating: true overrides parallel_safe_tools to false!
+        assert std.sync.Shared.with_mutex(host) { h =>
+            h.is_parallel_safe_tool("ext__ext-a__peek")
+                && !h.is_parallel_safe_tool("ext__ext-a__mutate")
+                && h.is_parallel_safe_tool("ext__ext-b__notify")
+        }
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        let (oa, ob) = scope {
+            let fa = fork {
+                let pa = std.sync.Shared.with_mutex(host) { h => h.prepare_tool_call("ext__ext-a__peek") }
+                match move pa {
+                    .Ok(p) => execute_prepared_ext_call(move p, "{}", tok)
+                    .Err(e) => sanguine.core.ToolOutput.error(e)
+                }
+            }
+            let fb = fork {
+                let pb = std.sync.Shared.with_mutex(host) { h => h.prepare_tool_call("ext__ext-b__notify") }
+                match move pb {
+                    .Ok(p) => execute_prepared_ext_call(move p, "{}", tok)
+                    .Err(e) => sanguine.core.ToolOutput.error(e)
+                }
+            }
+            let ra = match std.tasks.Task.join(move fa) {
+                .Ok(o) => move o
+                .Err(_) => sanguine.core.ToolOutput.error("join a failed")
+            }
+            let rb = match std.tasks.Task.join(move fb) {
+                .Ok(o) => move o
+                .Err(_) => sanguine.core.ToolOutput.error("join b failed")
+            }
+            (move ra, move rb)
+        }
+        assert !oa.is_error && oa.first_text() == "ext_a_saw_b"
+        assert !ob.is_error && ob.first_text() == "ext_b_notified"
+    }
+}
+
+test "two overlapping Streamable HTTP calls on one MCP server run concurrently lock-free" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-http-par-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let listener = std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir) } {
+            let mgr = std.sync.Shared.new_mutex(McpManager.new([
+                sanguine.core.McpServerSpec {
+                    name: "remote",
+                    transport: .StreamableHttp {
+                        url: "http://127.0.0.1:${port}/mcp",
+                        bearer_env: "",
+                        oauth_provider: .None,
+                        headers: [],
+                    },
+                    eager: false,
+                    source: "sanguine",
+                },
+            ]))
+            defer std.sync.Shared.release_mutex_with(move mgr, { move m => McpManager.shutdown(move m) })
+
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let tok = cs.token()
+            scope {
+                let srv = fork {
+                    // 0: initialize, 1: initialized, 2: tools/list
+                    for i in 0..3u64 {
+                        let c = std.sys.Net.accept(listener)?
+                        defer { if (try std.sys.Net.close(move c)) is .Err(_) {} }
+                        let buf = std.bytes.Bytes.new()
+                        for _ in 0..16u64 {
+                            let n = (try std.sys.Net.recv_upto(c, mut buf, 8192)).ok() ?? 0
+                            if n == 0 || std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n") { break }
+                        }
+                        let resp = if i == 0 {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}"
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: par-sess\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}"
+                        } else if i == 1 {
+                            "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        } else {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"echo\",\"description\":\"echo\",\"inputSchema\":{\"type\":\"object\"},\"annotations\":{\"readOnlyHint\":true}}]}}"
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}"
+                        }
+                        let _ = try std.sys.Net.send(c, resp)
+                    }
+                    // Accept BOTH concurrent tool call connections BEFORE replying to either!
+                    // If the client serialized HTTP calls on a lock, accept #2 would never happen!
+                    let c1 = std.sys.Net.accept(listener)?
+                    defer { if (try std.sys.Net.close(move c1)) is .Err(_) {} }
+                    let b1 = std.bytes.Bytes.new()
+                    for _ in 0..16u64 {
+                        let n = (try std.sys.Net.recv_upto(c1, mut b1, 8192)).ok() ?? 0
+                        if n == 0 || std.text.from_utf8_lossy(b1.view_of()).contains("\r\n\r\n{") { break }
+                    }
+                    let c2 = std.sys.Net.accept(listener)?
+                    defer { if (try std.sys.Net.close(move c2)) is .Err(_) {} }
+                    let b2 = std.bytes.Bytes.new()
+                    for _ in 0..16u64 {
+                        let n = (try std.sys.Net.recv_upto(c2, mut b2, 8192)).ok() ?? 0
+                        if n == 0 || std.text.from_utf8_lossy(b2.view_of()).contains("\r\n\r\n{") { break }
+                    }
+                    let id1 = (try { std.json.Cursor.new(std.text.from_utf8_lossy(b1.view_of()).split("\r\n\r\n")[1]).field("id")?.as_i64()? }).ok() ?? 0i64
+                    let id2 = (try { std.json.Cursor.new(std.text.from_utf8_lossy(b2.view_of()).split("\r\n\r\n")[1]).field("id")?.as_i64()? }).ok() ?? 0i64
+                    let r1 = "{\"jsonrpc\":\"2.0\",\"id\":${id1},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"reply_${id1}\"}]}}"
+                    let r2 = "{\"jsonrpc\":\"2.0\",\"id\":${id2},\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"reply_${id2}\"}]}}"
+                    let _ = try std.sys.Net.send(c2, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r2.len()}\r\nConnection: close\r\n\r\n${r2}")
+                    let _ = try std.sys.Net.send(c1, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${r1.len()}\r\nConnection: close\r\n\r\n${r1}")
+                }
+                let _ = std.sync.Shared.with_mutex(mgr) { mut m => try m.enable("remote", tok) }
+                let f1 = fork {
+                    let p1 = std.sync.Shared.with_mutex(mgr) { m => m.prepare_tool_call("mcp__remote__echo") }
+                    match move p1 {
+                        .Ok(p) => execute_prepared_mcp_call(move p, "s_hp", "{}", tok)
+                        .Err(e) => sanguine.core.ToolOutput.error(e)
+                    }
+                }
+                let f2 = fork {
+                    let p2 = std.sync.Shared.with_mutex(mgr) { m => m.prepare_tool_call("mcp__remote__echo") }
+                    match move p2 {
+                        .Ok(p) => execute_prepared_mcp_call(move p, "s_hp", "{}", tok)
+                        .Err(e) => sanguine.core.ToolOutput.error(e)
+                    }
+                }
+                let o1 = match std.tasks.Task.join(move f1) { .Ok(o) => move o, .Err(_) => sanguine.core.ToolOutput.error("f1") }
+                let o2 = match std.tasks.Task.join(move f2) { .Ok(o) => move o, .Err(_) => sanguine.core.ToolOutput.error("f2") }
+                let _ = std.tasks.Task.join(move srv)
+                assert !o1.is_error && o1.first_text().starts_with("reply_")
+                assert !o2.is_error && o2.first_text().starts_with("reply_")
+            }
+        }
+    }
+}

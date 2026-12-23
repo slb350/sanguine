@@ -141,7 +141,7 @@ priv fn check_url_for(
     defer McpManager.shutdown(move mgr)
     mgr.set_oauth_providers(known)
     mgr.servers.push(move srv)
-    try check_http_credentials(mgr.servers[0], mgr.ctx)
+    try check_http_credentials(mgr.servers[0].spec, mgr.ctx)
 }
 
 test "OAuth tokens go only to hosts the provider lists" {

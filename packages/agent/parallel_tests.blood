@@ -1,0 +1,286 @@
+namespace sanguine.agent.tests
+
+priv struct ParallelSpyState {
+    pub in_flight: u64 = 0
+    pub max_in_flight: u64 = 0
+    pub completed_before_barrier: u64 = 0
+    pub barrier_saw_in_flight: u64 = 999
+    pub barrier_saw_completed: u64 = 0
+    pub completed_total: u64 = 0
+}
+
+priv layer ParallelSpyTools(
+    st: std.sync.Shared<std.sync.Mutex<ParallelSpyState>>,
+    barrier_flag: std.sync.Shared<std.sync.WaitFlag>,
+): sanguine.core.ToolRunner needs { std.tasks.Tasks } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false, parallel_safe: true },
+            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true, parallel_safe: false },
+        ]
+    }
+    fn is_mutating(name: str) -> bool { name == "write" }
+    fn is_parallel_safe(name: str) -> bool { name == "read" }
+    fn execute(
+        name: str,
+        args_json: str,
+        _cwd: str,
+        _session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        if name == "write" {
+            std.sync.Shared.with_mutex(st) { mut s =>
+                s.barrier_saw_in_flight = s.in_flight
+                s.barrier_saw_completed = s.completed_total
+            }
+            return sanguine.core.ToolOutput.text("barrier:${args_json}")
+        }
+        let cur = std.sync.Shared.with_mutex(st) { mut s =>
+            s.in_flight += 1
+            if s.in_flight > s.max_in_flight {
+                s.max_in_flight = s.in_flight
+            }
+            s.in_flight
+        }
+        // Hold briefly so concurrent workers overlap deterministically (rendezvous at >= 2)
+        if cur >= 2 {
+            std.sync.Shared.with(barrier_flag) { f => f.notify_all() }
+        }
+        let _ = std.sync.Shared.with(barrier_flag) { f => f.wait_timeout(200_000_000) }
+        let _ = cancel.wait_timeout(20_000_000)
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.in_flight -= 1
+            s.completed_total += 1
+        }
+        sanguine.core.ToolOutput.text("ok:${args_json}")
+    }
+}
+
+priv fn build_multi_tool_sse(calls: [(str, str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("data: {\"choices\":[{\"delta\":{\"tool_calls\":[")
+    for i in 0..calls.len() {
+        if i > 0 { out.push_byte(',') }
+        let c = calls[i]
+        out.push_str("{\"index\":${i},\"id\":${std.json.encode(c.0)},\"function\":{\"name\":${std.json.encode(c.1)},\"arguments\":${std.json.encode(c.2)}}}")
+    }
+    out.push_str("]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+    out.to_str() ?? ""
+}
+
+test "parallel-safe batch runs up to 16 calls concurrently preserves request order and honors barriers" {
+    let calls: Vec<(str, str, str)> = []
+    for i in 0..20u64 {
+        calls.push(("id_${i}", "read", "{\"n\":${i}}"))
+    }
+    calls.push(("id_20", "write", "{\"n\":20}"))
+    calls.push(("id_21", "read", "{\"n\":21}"))
+    calls.push(("id_22", "read", "{\"n\":22}"))
+    let t1 = build_multi_tool_sse(calls.view_of())
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"all 23 done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let spy = std.sync.Shared.new_mutex(ParallelSpyState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    let flag = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move flag) { move f => std.sync.WaitFlag.close(move f) }
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        ParallelSpyTools(spy, flag),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_par", "/w", "", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "run 23 tools", inbox, ev_sink, cs.token()) == .Completed
+        let (max_inf, b_inf, b_done) = std.sync.Shared.with_mutex(spy) { s =>
+            (s.max_in_flight, s.barrier_saw_in_flight, s.barrier_saw_completed)
+        }
+        assert max_inf > 1 && max_inf <= sanguine.agent.MAX_PARALLEL_TOOL_CALLS
+        assert b_inf == 0 && b_done == 20
+
+        // Verify all 23 ToolResults appear in exact request order [id_0 .. id_22]
+        let tool_ids: Vec<str> = []
+        for e in sess.active_branch() {
+            if e.kind is .Message { msg } && msg.role == .Tool {
+                for b in msg.blocks {
+                    if b is .ToolResult { tool_use_id, .. } {
+                        tool_ids.push(tool_use_id.clone())
+                    }
+                }
+            }
+        }
+        assert tool_ids.len() == 23
+        for i in 0..23u64 {
+            assert tool_ids[i] == "id_${i}"
+        }
+    }
+}
+
+priv layer SlowCancellableTools(started: std.sync.Shared<std.sync.WaitFlag>): sanguine.core.ToolRunner needs { std.tasks.Tasks } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false, parallel_safe: true },
+            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true, parallel_safe: false },
+        ]
+    }
+    fn is_mutating(name: str) -> bool { name == "write" }
+    fn is_parallel_safe(name: str) -> bool { name == "read" }
+    fn execute(
+        _name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with(started) { f => f.notify_all() }
+        let _ = cancel.wait_timeout(2_000_000_000)
+        if cancel.is_cancelled() {
+            sanguine.core.ToolOutput.error("tool cancelled mid-wave")
+        } else {
+            sanguine.core.ToolOutput.text("done")
+        }
+    }
+}
+
+test "parallel-safe wave cancelled mid-flight records results for every call in request order" {
+    let t1 = build_multi_tool_sse([
+        ("p0", "read", "{}"),
+        ("p1", "read", "{}"),
+        ("p2", "read", "{}"),
+        ("p3", "read", "{}"),
+        ("b4", "write", "{}"),
+    ])
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let started = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move started) { move f => std.sync.WaitFlag.close(move f) }
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        SlowCancellableTools(started),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess_shared = std.sync.Shared.new_mutex(
+            sanguine.agent.AgentSession.new("s_pcancel", "/w", "", move spec, lvl, .Auto, "")
+        )
+        defer std.sync.Shared.release_mutex(move sess_shared)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let worker = fork {
+                run_turn_locked_test(sess_shared, "cancel wave", inbox, ev_sink, tok)
+            }
+            std.sync.Shared.with(started) { f => let _ = f.wait_timeout(2_000_000_000) }
+            cs.cancel()
+            assert std.tasks.Task.join(move worker) is .Ok(.Cancelled)
+        }
+        let ids: Vec<str> = std.sync.Shared.with_mutex(sess_shared) { s =>
+            let out: Vec<str> = []
+            for e in s.active_branch() {
+                if e.kind is .Message { msg } && msg.role == .Tool {
+                    for b in msg.blocks {
+                        if b is .ToolResult { tool_use_id, .. } { out.push(tool_use_id.clone()) }
+                    }
+                }
+            }
+            out
+        }
+        assert ids == ["p0", "p1", "p2", "p3", "b4"]
+    }
+}
+
+priv layer ReadOnlyHintMcpTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        // Mirrors MCP readOnlyHint: parallel_safe = true, mutating = true!
+        [sanguine.core.ToolSpec { name: "mcp__srv__peek", description: "peek", schema_json: "{}", mutating: true, parallel_safe: true }]
+    }
+    fn is_mutating(_name: str) -> bool { true }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        _name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("peeked")
+    }
+}
+
+test "a readOnlyHint tool still asks for approval in manual mode" {
+    let t1 = build_multi_tool_sse([
+        ("m0", "mcp__srv__peek", "{\"i\":0}"),
+        ("m1", "mcp__srv__peek", "{\"i\":1}"),
+        ("m2", "mcp__srv__peek", "{\"i\":2}"),
+    ])
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let gate = std.sync.Shared.new_mutex(GateSpyState { decision: .AllowOnce })
+    defer std.sync.Shared.release_mutex(move gate)
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        GateSpy(gate),
+        ReadOnlyHintMcpTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_rohint", "/w", "", move spec, lvl, .Manual, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "peek three times", inbox, ev_sink, cs.token()) == .Completed
+        let prompts = std.sync.Shared.with_mutex(gate) { g => g.prompts.clone() }
+        assert prompts.len() == 3
+    }
+}

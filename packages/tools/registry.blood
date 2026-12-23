@@ -7,6 +7,7 @@ pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
             description: "Read text file line ranges or attach PNG/JPEG/WebP images.",
             schema_json: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"path\"]}",
             mutating: false,
+            parallel_safe: true,
         },
         sanguine.core.ToolSpec {
             name: "write",
@@ -31,18 +32,21 @@ pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
             description: "Search files with regular expressions while respecting .gitignore.",
             schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"}},\"required\":[\"pattern\"]}",
             mutating: false,
+            parallel_safe: true,
         },
         sanguine.core.ToolSpec {
             name: "find",
             description: "Find files matching a glob pattern while respecting .gitignore.",
             schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"}}}",
             mutating: false,
+            parallel_safe: true,
         },
         sanguine.core.ToolSpec {
             name: "read_artifact",
             description: "Read a stored session artifact by ID (text line ranges or image re-attachment).",
             schema_json: "{\"type\":\"object\",\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"artifact_id\"]}",
             mutating: false,
+            parallel_safe: true,
         },
     ]
 }
@@ -50,6 +54,13 @@ pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
 pub fn is_mutating_tool(name: str) -> bool {
     match name {
         "write" | "edit" | "bash" => true
+        _ => false
+    }
+}
+
+pub fn is_parallel_safe_tool(name: str) -> bool {
+    match name {
+        "read" | "grep" | "find" | "read_artifact" => true
         _ => false
     }
 }
@@ -101,6 +112,10 @@ pub layer LiveTools(sanitized_env: Vec<(str, str)>): sanguine.core.ToolRunner ne
 
     fn is_mutating(name: str) -> bool {
         is_mutating_tool(name)
+    }
+
+    fn is_parallel_safe(name: str) -> bool {
+        is_parallel_safe_tool(name)
     }
 
     fn execute(

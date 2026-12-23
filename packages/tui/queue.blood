@@ -1,0 +1,243 @@
+namespace sanguine.tui
+
+/// A tool call that waits for the user's yes or no.
+@derive(Eq, Show)
+pub struct ApprovalQuestion {
+    pub id: u64
+    pub tool: str
+    pub args: str
+}
+
+@derive(Eq, Show)
+pub enum InputSubmitAction {
+    Empty
+    SlashHandled
+    Quit
+    StartTurn { text: str }
+    QueueSteer { text: str }
+    QueueFollowUp { text: str }
+    CancelTurn
+}
+
+pub fn filter_models_fuzzy(models: [str], query: str) -> Vec<str> {
+    let q = query.trim()
+    if q.is_empty() {
+        let all: Vec<str> = []
+        for m in models { all.push(m.clone()) }
+        return all
+    }
+    let fm = fuzzy.Matcher.new(.Smart)
+    let out: Vec<str> = []
+    for m in models {
+        if fm.score_only(q, m) is .Some(_) {
+            out.push(m.clone())
+        }
+    }
+    out
+}
+
+priv fn is_slash_command_candidate(trimmed: str) -> bool {
+    if !trimmed.starts_with("/") || trimmed.len() <= 1 {
+        return false
+    }
+    let first_end = trimmed.len()
+    for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            first_end = i
+            break
+        }
+        // A second `/` inside the first token (e.g. `/Users/...`, `/tmp/a.log`, `//...`) is a path/comment, not a command
+        if b == '/' {
+            return false
+        }
+    }
+    first_end > 1
+}
+
+pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
+    s.pending_quit = false
+    s.pending_unknown_slash = false
+    s.pending_reload = false
+    s.pending_skill_load = .None
+    s.pending_ext_command = .None
+    let cmd = raw.trim()
+    if !is_slash_command_candidate(cmd) {
+        return false
+    }
+    if cmd == "/context" {
+        s.overlay = .ContextHud
+        return true
+    }
+    if cmd == "/tree" {
+        s.overlay = .Tree
+        s.tree_picker_idx = 0
+        return true
+    }
+    if cmd == "/fullscreen" {
+        s.fullscreen = !s.fullscreen
+        return true
+    }
+    if cmd == "/model" || cmd.starts_with("/model ") {
+        let q = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        s.filtered_models = filter_models_fuzzy(s.all_models.view_of(), q)
+        s.model_picker_idx = 0
+        s.overlay = .ModelPicker
+        return true
+    }
+    if cmd == "/mode" || cmd.starts_with("/mode ") {
+        let arg = if cmd.len() > 5 { cmd[5..cmd.len()].trim() } else { "" }
+        if arg.is_empty() {
+            s.status_notice = "current mode: ${s.mode.label()} (use /mode auto|sdd|manual)"
+            return true
+        }
+        let parsed_mode = try sanguine.core.ExecutionMode.parse(arg)
+        match parsed_mode {
+            .Ok(m) => {
+                s.mode = m
+                s.pending_mode_switch = .Some(m)
+                s.status_notice = "mode switched to ${m.label()}"
+            }
+            .Err(_) => {
+                s.status_notice = "invalid mode `$arg` (expected: auto, sdd, manual)"
+            }
+        }
+        return true
+    }
+    if cmd == "/help" {
+        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        return true
+    }
+    if cmd == "/reload" {
+        s.pending_reload = true
+        s.status_notice = "reloading extensions and skills..."
+        return true
+    }
+    if cmd == "/interop" {
+        s.overlay = .Interop
+        return true
+    }
+    if cmd.starts_with("/skill:") {
+        let name = cmd[7..cmd.len()].trim()
+        if name.is_empty() {
+            s.status_notice = "usage: /skill:<name>"
+        } else {
+            s.pending_skill_load = .Some(name.clone())
+            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+        }
+        return true
+    }
+    if cmd == "/skill" || cmd.starts_with("/skill ") {
+        let name = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        if name.is_empty() {
+            s.status_notice = "usage: /skill:<name>"
+        } else {
+            s.pending_skill_load = .Some(name.clone())
+            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+        }
+        return true
+    }
+    if cmd == "/quit" || cmd == "/exit" {
+        s.pending_quit = true
+        return true
+    }
+    // Check registered extension slash commands
+    let sp_idx = for i in 0..cmd.len() {
+        if cmd.byte(i) == ' ' || cmd.byte(i) == '\t' { break i }
+    } else {
+        cmd.len()
+    }
+    let head = cmd[0..sp_idx]
+    let tail = if sp_idx < cmd.len() { cmd[sp_idx..cmd.len()].trim() } else { "" }
+    for ec in s.ext_commands {
+        if ec == head {
+            s.pending_ext_command = .Some((head.clone(), tail))
+            return true
+        }
+    }
+    s.pending_unknown_slash = true
+    s.status_notice = "unknown command: ${sanitize_display_text(cmd)} (try /help)"
+    true
+}
+
+pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmitAction {
+    let trimmed = text.trim()
+    if trimmed.is_empty() {
+        return .Empty
+    }
+    if handle_slash_command(mut s, trimmed) {
+        if s.pending_quit {
+            s.pending_quit = false
+            return .Quit
+        }
+        return .SlashHandled
+    }
+    if s.busy {
+        s.push_transcript_line("user", trimmed)
+        if as_followup {
+            s.queued_followups.push(trimmed.clone())
+            return .QueueFollowUp { text: trimmed }
+        }
+        s.queued_steers.push(trimmed.clone())
+        return .QueueSteer { text: trimmed }
+    }
+    s.push_transcript_line("user", trimmed)
+    .StartTurn { text: trimmed }
+}
+
+/// How long a question must have been on screen before a letter key answers it.
+priv const QUESTION_SETTLE_MS: u64 = 500
+
+/// Puts `q` before the user, once any question about the repository is out of the way.
+pub fn AppState.ask_approval(mut s: AppState, move q: ApprovalQuestion) {
+    s.approval = .Some(move q)
+    s.question_since_ms = s.now_ms
+}
+
+/// Whether letter keys answer the open question. They don't while something is being typed, or
+/// right after the question appeared: those keys were meant for the prompt.
+pub fn AppState.question_takes_letters(s: AppState) -> bool {
+    s.input.text().is_empty() && s.now_ms >= s.question_since_ms + QUESTION_SETTLE_MS
+}
+
+/// Puts a prompt that wasn't sent back where it can be sent again.
+pub fn AppState.take_back(mut s: AppState, text: str) {
+    if s.input.text().is_empty() {
+        let _ = s.input.paste(text)
+    } else {
+        s.push_transcript_line("system", "not sent: $text")
+    }
+}
+
+/// Stops everything asked for so far and gives the user back what they had queued, except for what
+/// the engine already holds: that comes back as `PromptUnsent`. Prompts from extensions are dropped.
+pub fn AppState.stop_everything(
+    mut s: AppState,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
+) {
+    let unsent: Vec<str> = []
+    while inbox.try_recv() is .Ok(ev) {
+        match move ev {
+            .UserSteer { text, typed: true } | .UserFollowUp { text, typed: true } => unsent.push(text)
+            _ => {}
+        }
+    }
+    // After the inbox, so that nothing in it passes for something newer.
+    press_esc(jobs)
+    s.queued_steers.clear()
+    s.queued_followups.clear()
+    for text in unsent { s.take_back(text) }
+}
+
+pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
+    if s.overlay != .None {
+        s.overlay = .None
+        return .Empty
+    }
+    if s.busy {
+        s.status_notice = "cancelling..."
+        return .CancelTurn
+    }
+    .Empty
+}

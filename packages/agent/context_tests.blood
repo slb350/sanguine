@@ -41,6 +41,9 @@ priv layer GrowingTools(log: std.sync.Shared<std.sync.Mutex<ToolLog>>): sanguine
     fn is_mutating(name: str) -> bool {
         name != "mcp_enable"
     }
+    fn is_parallel_safe(_name: str) -> bool {
+        false
+    }
     fn execute(
         name: str,
         args_json: str,

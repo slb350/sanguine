@@ -1,5 +1,8 @@
 namespace sanguine.agent
 
+/// Maximum concurrent parallel-safe tool calls in one wave.
+pub const MAX_PARALLEL_TOOL_CALLS: u64 = 16
+
 /// What the model is told about a call that the user cancelled before it ran.
 priv const CANCELLED_CALL: str = "tool skipped: cancelled by user"
 
@@ -71,26 +74,37 @@ priv fn refuse_call(
     tool_result(req.id, told, true)
 }
 
-/// Runs one tool call through hooks, approval, and execution, and returns its result block.
-priv fn run_tool_call(
-    mut sess: AgentSession,
-    move raw_req: ToolRequest,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+priv fn needs_manual_approval(
+    sess: AgentSession,
+    req: ToolRequest,
+) -> bool needs { sanguine.core.ToolRunner, std.sys.Fs } {
+    if sess.mode != .Manual || !sanguine.core.ToolRunner.is_mutating(req.name) {
+        return false
+    }
+    if req.name == "bash" {
+        let cmd = extract_bash_command(req.args_json)
+        cmd.is_empty() || !sess.bash_approvals.is_approved(sess.cwd, cmd)
+    } else {
+        !sess.session_approved_tools.contains(req.name)
+    }
+}
+
+priv fn can_run_in_wave(
+    sess: AgentSession,
+    req: ToolRequest,
+) -> bool needs { sanguine.core.ToolRunner, std.sys.Fs } {
+    req.problem is .None
+        && sanguine.core.ToolRunner.is_parallel_safe(req.name)
+        && !needs_manual_approval(sess, req)
+}
+
+/// Runs `tool_call` hooks on `req`, updates rewritten args, emits `ToolCallStart`, and returns
+/// either a refusal block or `.None` when ready to execute.
+priv fn prepare_call_hooks(
+    mut req: ToolRequest,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
-    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
-) -> sanguine.core.ContentBlock needs {
-    sanguine.core.ArtifactStore,
-    sanguine.core.ToolRunner,
-    sanguine.core.HookBus,
-    sanguine.core.ApprovalGate,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.tasks.Tasks,
-} {
-    let req = unwrap_dispatch(move raw_req)
-    follow_live_mode(mut sess, live_mode)
-    // What the UI shows and what the model is told, when the call won't run.
+) -> Option<sanguine.core.ContentBlock> needs { sanguine.core.HookBus, std.tasks.Tasks } {
     let refusal: Option<(str, str)> = match req.problem {
         .Some(why) => .Some((why.clone(), why.clone()))
         .None => match sanguine.core.HookBus.fire(
@@ -108,47 +122,207 @@ priv fn run_tool_call(
         }
     }
     emit(out_events, .ToolCallStart { id: req.id.clone(), name: req.name.clone(), args_json: req.args_json.clone() })
-    // Before the hook's answer, because a guard that was cut off denies the call.
     if cancel.is_cancelled() {
-        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
+        return .Some(refuse_call(req, "cancelled", CANCELLED_CALL, out_events))
     }
     if refusal is .Some((shown, told)) {
-        return refuse_call(req, shown, told, out_events)
+        return .Some(refuse_call(req, shown, told, out_events))
     }
+    .None
+}
 
-    if sess.mode == .Manual && sanguine.core.ToolRunner.is_mutating(req.name) {
-        let already_approved = if req.name == "bash" {
-            let cmd = extract_bash_command(req.args_json)
-            !cmd.is_empty() && sess.bash_approvals.is_approved(sess.cwd, cmd)
-        } else {
-            sess.session_approved_tools.contains(req.name)
-        }
-        if !already_approved {
-            match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
-                .AllowOnce => {}
-                .AllowSession => {
-                    if req.name == "bash" {
-                        let cmd = extract_bash_command(req.args_json)
-                        if !cmd.is_empty() {
-                            sess.bash_approvals.record(sess.cwd, cmd)
-                        }
-                    } else {
-                        let _ = sess.session_approved_tools.insert(req.name.clone())
+/// Runs one already-unwrapped tool call sequentially (barrier path).
+priv fn run_unwrapped_tool_call(
+    mut sess: AgentSession,
+    move req: ToolRequest,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> sanguine.core.ContentBlock needs {
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    follow_live_mode(mut sess, live_mode)
+    if prepare_call_hooks(mut req, out_events, cancel) is .Some(refused) {
+        return refused
+    }
+    if needs_manual_approval(sess, req) {
+        match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
+            .AllowOnce => {}
+            .AllowSession => {
+                if req.name == "bash" {
+                    let cmd = extract_bash_command(req.args_json)
+                    if !cmd.is_empty() {
+                        sess.bash_approvals.record(sess.cwd, cmd)
                     }
+                } else {
+                    let _ = sess.session_approved_tools.insert(req.name.clone())
                 }
-                .Deny { reason } => return refuse_call(req, reason, reason, out_events)
             }
+            .Deny { reason } => return refuse_call(req, reason, reason, out_events)
         }
     }
-    // Approval can take a while, and `write` or `edit` would not notice the cancel.
     if cancel.is_cancelled() {
         return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
     }
-
     let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
     let tool_out = match move exec_res {
         .Ok(o) => move o
         .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
     }
     finish_tool_output(mut sess, req, move tool_out, inbox, out_events, cancel)
+}
+
+/// Executes a wave of consecutive parallel-safe tool calls using up to `MAX_PARALLEL_TOOL_CALLS`
+/// concurrent workers, streaming `ToolCallEnd` as each finishes and returning `ToolResult`s in exact
+/// request order.
+priv fn run_parallel_wave(
+    mut sess: AgentSession,
+    move wave: Vec<ToolRequest>,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> Vec<sanguine.core.ContentBlock> needs {
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let wave_len = wave.len()
+    let ordered: Vec<Option<sanguine.core.ContentBlock>> = []
+    for _ in 0..wave_len { ordered.push(.None) }
+    let runnable: Vec<(u64, ToolRequest)> = []
+
+    for wi in 0..wave_len {
+        let req = wave[wi].clone()
+        follow_live_mode(mut sess, live_mode)
+        if cancel.is_cancelled() {
+            ordered[wi] = .Some(tool_result(req.id, CANCELLED_CALL, true))
+            continue
+        }
+        if prepare_call_hooks(mut req, out_events, cancel) is .Some(refused) {
+            ordered[wi] = .Some(move refused)
+            continue
+        }
+        runnable.push((wi, move req))
+    }
+
+    if !runnable.is_empty() {
+        let total_run = runnable.len()
+        let worker_count = std.num.min<u64>(MAX_PARALLEL_TOOL_CALLS, total_run)
+        let work_ch = std.sync.Channel.unbounded<(u64, ToolRequest)>()
+        defer std.sync.Channel.release(move work_ch)
+        let work_sink = work_ch.sink()
+        defer std.sync.Sink.release(move work_sink)
+        for item in move runnable {
+            let _ = work_sink.send(move item)
+        }
+        std.sync.Sink.close(work_sink)
+
+        let res_ch = std.sync.Channel.unbounded<(u64, ToolRequest, sanguine.core.ToolOutput)>()
+        defer std.sync.Channel.release(move res_ch)
+        let res_sink = res_ch.sink()
+        defer std.sync.Sink.release(move res_sink)
+
+        let cwd = sess.cwd.clone()
+        let sess_id = sess.id.clone()
+        scope {
+            let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..worker_count {
+                workers.push(fork {
+                    while (try work_ch.recv()) is .Ok((wi, req)) {
+                        let out = if cancel.is_cancelled() {
+                            sanguine.core.ToolOutput.error(CANCELLED_CALL)
+                        } else {
+                            match (try sanguine.core.ToolRunner.execute(req.name, req.args_json, cwd, sess_id, cancel)) {
+                                .Ok(o) => move o
+                                .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
+                            }
+                        }
+                        let _ = res_sink.send((wi, move req, move out))
+                    }
+                })
+            }
+            for _ in 0..total_run {
+                let .Ok((wi, req, out)) = (try res_ch.recv()) else { break }
+                ordered[wi] = .Some(finish_tool_output(mut sess, req, move out, inbox, out_events, cancel))
+            }
+            for w in move workers {
+                let _ = std.tasks.Task.join(move w)
+            }
+        }
+    }
+
+    let out_blocks: Vec<sanguine.core.ContentBlock> = []
+    for wi in 0..wave_len {
+        match ordered[wi].clone() {
+            .Some(b) => out_blocks.push(move b)
+            .None => out_blocks.push(tool_result(wave[wi].id, CANCELLED_CALL, true))
+        }
+    }
+    out_blocks
+}
+
+/// Runs a batch of tool requests from one model step, grouping consecutive parallel-safe calls into
+/// bounded waves of up to `MAX_PARALLEL_TOOL_CALLS` and running non-parallel or approval-gated calls
+/// as sequential barriers while preserving exact model request order.
+priv fn run_tool_batch(
+    mut sess: AgentSession,
+    move raw_requests: Vec<ToolRequest>,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> Vec<sanguine.core.ContentBlock> needs {
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let unwrapped: Vec<ToolRequest> = []
+    for raw in move raw_requests {
+        unwrapped.push(unwrap_dispatch(move raw))
+    }
+    let results: Vec<sanguine.core.ContentBlock> = []
+    let n = unwrapped.len()
+    let i: u64 = 0
+    while i < n {
+        if cancel.is_cancelled() {
+            results.push(tool_result(unwrapped[i].id, CANCELLED_CALL, true))
+            i += 1
+            continue
+        }
+        follow_live_mode(mut sess, live_mode)
+        if !can_run_in_wave(sess, unwrapped[i]) {
+            results.push(run_unwrapped_tool_call(mut sess, unwrapped[i].clone(), inbox, out_events, cancel, live_mode))
+            i += 1
+            continue
+        }
+        let wave: Vec<ToolRequest> = [unwrapped[i].clone()]
+        let j = i + 1
+        while j < n && can_run_in_wave(sess, unwrapped[j]) {
+            wave.push(unwrapped[j].clone())
+            j += 1
+        }
+        if wave.len() == 1 {
+            results.push(run_unwrapped_tool_call(mut sess, wave[0].clone(), inbox, out_events, cancel, live_mode))
+        } else {
+            let wave_res = run_parallel_wave(mut sess, move wave, inbox, out_events, cancel, live_mode)
+            results.append_move(move wave_res)
+        }
+        i = j
+    }
+    results
 }

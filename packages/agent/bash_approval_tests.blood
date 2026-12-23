@@ -19,6 +19,7 @@ priv layer BashMockTools: sanguine.core.ToolRunner {
         [sanguine.core.ToolSpec { name: "bash", description: "bash", schema_json: "{}", mutating: true }]
     }
     fn is_mutating(name: str) -> bool { name == "bash" }
+    fn is_parallel_safe(_name: str) -> bool { false }
     fn execute(
         _name: str,
         args_json: str,

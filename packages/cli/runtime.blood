@@ -214,6 +214,16 @@ pub layer CompositeTools(
         sanguine.tools.is_mutating_tool(name)
     }
 
+    fn is_parallel_safe(name: str) -> bool {
+        if name.starts_with("mcp__") {
+            return std.sync.Shared.with_mutex(mcp) { m => m.is_parallel_safe_tool(name) }
+        }
+        if name.starts_with("ext__") {
+            return std.sync.Shared.with_mutex(ext) { h => h.is_parallel_safe_tool(name) }
+        }
+        sanguine.tools.is_parallel_safe_tool(name)
+    }
+
     fn execute(
         name: str,
         args_json: str,
@@ -274,13 +284,17 @@ pub layer CompositeTools(
             }
         }
         if name.starts_with("mcp__") {
-            return std.sync.Shared.with_mutex(mcp) { mut m =>
-                m.call_tool(session_id, name, args_json, cancel)
+            let plan = std.sync.Shared.with_mutex(mcp) { m => m.prepare_tool_call(name) }
+            return match move plan {
+                .Ok(p) => sanguine.ext.execute_prepared_mcp_call(move p, session_id, args_json, cancel)
+                .Err(why) => sanguine.core.ToolOutput.error(why)
             }
         }
         if name.starts_with("ext__") {
-            return std.sync.Shared.with_mutex(ext) { mut h =>
-                h.call_tool(name, args_json, cancel)
+            let plan = std.sync.Shared.with_mutex(ext) { h => h.prepare_tool_call(name) }
+            return match move plan {
+                .Ok(p) => sanguine.ext.execute_prepared_ext_call(move p, args_json, cancel)
+                .Err(why) => sanguine.core.ToolOutput.error(why)
             }
         }
         // `/reload` can bring in MCP servers with secrets of their own, so this is asked each time.

@@ -327,6 +327,7 @@ test "session resume preserves history and replays mode, --continue finds latest
 priv layer EmptyTools: sanguine.core.ToolRunner {
     fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
     fn is_mutating(_name: str) -> bool { false }
+    fn is_parallel_safe(_name: str) -> bool { false }
     fn execute(
         _name: str,
         _args_json: str,

@@ -5,7 +5,7 @@ namespace sanguine.ext
 priv const SERIAL_PY: str = "import sys, json, time, os\nran = []\ncancelled = 0\nanswers = json.load(open('answers.json')) if os.path.exists('answers.json') else {}\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == '$$/cancelRequest':\n        cancelled += 1\n        continue\n    if 'id' not in m:\n        continue\n    result = {'action': 'continue'}\n    if k == 'initialize':\n        result = {'tools': [{'name': n} for n in ['nap', 'mark', 'report', 'bulk']]}\n    elif k == 'hook.fire':\n        result = answers.get(m['params']['hook'], result)\n        if result == 'hang':\n            continue\n    elif k == 'tool.call':\n        name = m['params']['name']\n        if name == 'report':\n            result = {'text': 'ran=%s cancelled=%d' % (','.join(ran), cancelled)}\n        else:\n            ran.append(name)\n            result = {'text': 'done'}\n        if name == 'nap':\n            send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'napping'}})\n            time.sleep(1.5)\n        if name == 'bulk':\n            send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'bulk'}})\n            time.sleep(0.3)\n            result = {'text': 'x' * 5000000}\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': result})\n    if k == 'tool.call' and m['params'].get('args', {}).get('then_shout'):\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'y' * 5000000}})\n"
 
 /// Starts a tool that announces itself with a toast, and cancels it once it does.
-priv fn call_and_cancel(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn call_and_cancel(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
     let ui = std.sync.Channel.unbounded<HostCallback>()
@@ -35,7 +35,7 @@ priv fn poll_for(mut host: ExtensionHost, ms: u64) needs { std.sys.Clock, std.ta
 }
 
 /// A call that is given up on before the extension reads anything of it.
-priv fn call_cancelled_at_once(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+priv fn call_cancelled_at_once(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
     scope {
