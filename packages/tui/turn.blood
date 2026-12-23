@@ -86,6 +86,7 @@ priv fn run_turn_locked(
 ) needs {
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -106,6 +107,7 @@ pub fn WorkerCtx.run_prompt(
     terminal.TermWakeSys,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
     sanguine.llm.LlmTransport,

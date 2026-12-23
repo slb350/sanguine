@@ -96,7 +96,7 @@ priv fn drive(
     move steps: Vec<Step>,
     extras: InteractiveExtras,
 ) -> RunLog needs {
-    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
     std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys,
 } fails { sanguine.llm.ModelError } {
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))

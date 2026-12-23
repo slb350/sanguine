@@ -40,7 +40,7 @@ test "Esc while a hook looks at a tool call keeps the tool from running" {
         let runs = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move runs)
         provide {
-            std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
             CancellingHooks(stopped, answer), sanguine.core.ApprovalGate.AutoAllow, CountingTools(runs), sanguine.llm.LlmTransport.Stub(stub),
         } {
             let sess = sanguine.agent.AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")

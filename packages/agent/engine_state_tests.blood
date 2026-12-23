@@ -11,6 +11,7 @@ test "session entry timestamps use real wall-clock epoch milliseconds under Cloc
     provide {
         std.sys.MemFs,
         std.sys.Clock.Live,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -88,6 +89,7 @@ test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tr
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         DenyPreRequestHook,
@@ -145,6 +147,7 @@ test "loaded skills reach LLM request, mid-turn AppendState signals persist on s
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         AppendStateHooks(emitted),

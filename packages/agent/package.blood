@@ -5,6 +5,6 @@ Package {
         Dep { name: "sanguine.core" }
         Dep { name: "sanguine.llm" }
     ]
-    caps: [.Fs, .Clock, .Scheduler]
-    test_caps: [.Fs, .Clock, .Scheduler]
+    caps: [.Fs, .Clock, .Scheduler, .Random]
+    test_caps: [.Fs, .Clock, .Scheduler, .Random]
 }

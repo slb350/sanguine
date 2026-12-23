@@ -358,6 +358,7 @@ test "run_print_session streams >300 SSE events without truncation and sanitizes
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,

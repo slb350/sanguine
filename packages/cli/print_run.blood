@@ -14,6 +14,7 @@ priv fn run_print_worker(
     sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
 } {
     std.sync.Shared.with_mutex(shared_sess) { mut s =>
@@ -34,6 +35,7 @@ pub fn run_print_session_existing(
     sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
 } {
     let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()

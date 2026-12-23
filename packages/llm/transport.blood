@@ -88,7 +88,12 @@ pub enum StreamEvent {
 @derive(Eq, Show)
 pub enum TransportError {
     Network { message: str }
-    HttpStatus { status: u16, body: str }
+    HttpStatus {
+        status: u16
+        body: str
+        retry_after: Option<str> = .None
+        error_code: Option<str> = .None
+    }
     Cancelled
     Timeout
 }
@@ -153,9 +158,6 @@ pub layer LlmTransport.Stub(state: std.sync.Shared<std.sync.Mutex<StubState>>): 
                 fail TransportError.Cancelled {}
             }
         }
-        if resp.error is .Some(err) {
-            fail err
-        }
         for chunk in move resp.chunks {
             if cancel.is_cancelled() {
                 fail TransportError.Cancelled {}
@@ -163,6 +165,9 @@ pub layer LlmTransport.Stub(state: std.sync.Shared<std.sync.Mutex<StubState>>): 
             if sink.send(move chunk) is .Err(_) {
                 return
             }
+        }
+        if resp.error is .Some(err) {
+            fail err
         }
     }
 }

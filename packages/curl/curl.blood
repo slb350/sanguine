@@ -161,6 +161,22 @@ priv fn read_error_string(handle: u64) -> str needs { CurlSys } {
     std.text.from_utf8_lossy(slice)
 }
 
+priv fn header_value(headers: [sanguine.llm.HttpHeader], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+priv fn http_status_error(handle: u64, status: u16, body: str) -> sanguine.llm.TransportError needs { CurlSys } {
+    let headers = read_response_headers(handle)
+    let retry_after = header_value(headers.view_of(), "Retry-After")
+    let error_code = sanguine.llm.extract_provider_error_code(body)
+    .HttpStatus { status, body: body.clone(), retry_after, error_code }
+}
+
 /// Audited OS-TLS streaming transport layer over system `libcurl`.
 pub layer Live: sanguine.llm.LlmTransport needs { CurlSys, std.tasks.Tasks } {
     fn stream_into(
@@ -208,7 +224,7 @@ pub layer Live: sanguine.llm.LlmTransport needs { CurlSys, std.tasks.Tasks } {
                 let code = CurlSys.status(tr.handle)
                 if code >= 300 {
                     let body_txt = std.text.from_utf8_lossy(err_body.view_of())
-                    fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+                    fail http_status_error(tr.handle, code.to_u16(), body_txt)
                 }
                 break
             }
@@ -218,7 +234,7 @@ pub layer Live: sanguine.llm.LlmTransport needs { CurlSys, std.tasks.Tasks } {
             let code = CurlSys.status(tr.handle)
             if code >= 300 {
                 let body_txt = std.text.from_utf8_lossy(err_body.view_of())
-                fail sanguine.llm.TransportError.HttpStatus { status: code.to_u16(), body: body_txt }
+                fail http_status_error(tr.handle, code.to_u16(), body_txt)
             }
             fail sanguine.llm.TransportError.Network { message: read_error_string(tr.handle) }
         }
@@ -272,11 +288,18 @@ pub fn fetch_json(
     let status = CurlSys.status(tr.handle).to_u16()
     if read is .Err(_) && status >= 300u16 {
         // The refusal says more than the connection breaking off after it.
-        fail sanguine.llm.TransportError.HttpStatus { status, body: "" }
+        fail http_status_error(tr.handle, status, "")
     }
     let resp = move read?
     if resp.status >= 300u16 {
-        fail sanguine.llm.TransportError.HttpStatus { status: resp.status, body: resp.body }
+        let retry_after = resp.header("Retry-After")
+        let error_code = sanguine.llm.extract_provider_error_code(resp.body)
+        fail sanguine.llm.TransportError.HttpStatus {
+            status: resp.status,
+            body: resp.body,
+            retry_after,
+            error_code,
+        }
     }
     resp.body
 }

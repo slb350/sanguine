@@ -68,6 +68,7 @@ test "agent loop executes multi-step tool call, persists session tree, and prese
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -113,6 +114,7 @@ test "manual mode blocks mutating tool via ApprovalGate and sdd mode adds SDD pr
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -151,6 +153,7 @@ test "mid-turn UserSteer injects between tool steps and mid-stream cancel always
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         SpyHooks(spy),
@@ -222,6 +225,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -277,6 +281,7 @@ test "incomplete stream without terminal event fails instead of executing partia
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         SpyHooks(spy),
@@ -324,6 +329,7 @@ test "agent session honors configurable max_steps_per_turn cap" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -350,5 +356,163 @@ test "agent session honors configurable max_steps_per_turn cap" {
         }
         let sent_count = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert sent_count == 2
+    }
+}
+
+test "model step retries pre-stream 429 and 503 with status notice and succeeds on attempt 3" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let ok_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Recovered cleanly\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse {
+            error: .Some(.HttpStatus {
+                status: 429u16,
+                body: "{\"error\":{\"type\":\"rate_limit_error\"}}",
+                retry_after: .Some("0"),
+                error_code: .Some("rate_limit_error"),
+            }),
+        },
+        sanguine.llm.StubResponse {
+            error: .Some(.HttpStatus { status: 503u16, body: "overloaded" }),
+        },
+        sanguine.llm.StubResponse { chunks: [bytes_of(ok_sse)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_retry", "/w", "/sessions/s_retry.jsonl", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn(mut sess, "try again", inbox, ev_sink, cs.token())
+        assert outcome == .Completed
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert reqs == 3
+        let saw_1 = false
+        let saw_2 = false
+        let text = std.bytes.Bytes.new()
+        while ev_ch.try_recv() is .Ok(ev) {
+            match ev {
+                .StatusNotice { text: notice } => {
+                    if notice.contains("1/5") { saw_1 = true }
+                    if notice.contains("2/5") { saw_2 = true }
+                }
+                .TextDelta { text: t } => text.push_str(t)
+                _ => {}
+            }
+        }
+        assert saw_1 && saw_2
+        assert (text.to_str() ?? "") == "Recovered cleanly"
+    }
+}
+
+test "model step never retries after any output delta has streamed" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let partial = "data: {\"choices\":[{\"delta\":{\"content\":\"halfway\"}}]}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse {
+            chunks: [bytes_of(partial)],
+            error: .Some(.Network { message: "connection reset mid-stream" }),
+        },
+        sanguine.llm.StubResponse {
+            chunks: [bytes_of("data: {\"choices\":[{\"delta\":{\"content\":\"SHOULD_NOT_RUN\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")],
+        },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_noretry", "/w", "/sessions/s_noretry.jsonl", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn(mut sess, "stream once", inbox, ev_sink, cs.token())
+        assert outcome is .Failed { .. }
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert reqs == 1
+    }
+}
+
+test "model step aborts retry backoff promptly when cancel token fires" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse {
+            error: .Some(.HttpStatus {
+                status: 429u16,
+                body: "{\"error\":{\"type\":\"rate_limit_error\"}}",
+                retry_after: .Some("10"),
+                error_code: .Some("rate_limit_error"),
+            }),
+        },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess_shared = std.sync.Shared.new_mutex(
+            sanguine.agent.AgentSession.new("s_rcancel", "/w", "/sessions/s_rcancel.jsonl", spec, lvl, .Auto, "")
+        )
+        defer std.sync.Shared.release_mutex(move sess_shared)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        let start_ns = std.sys.Clock.now()
+        scope {
+            let worker = fork {
+                run_turn_locked_test(sess_shared, "cancel during wait", inbox, ev_sink, tok)
+            }
+            let _ = tok.wait_timeout(30_000_000)
+            cs.cancel()
+            let res = std.tasks.Task.join(move worker)
+            assert res is .Ok(.Cancelled)
+        }
+        let elapsed_ms = (std.sys.Clock.now() - start_ns) / 1_000_000
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert reqs == 1 && elapsed_ms < 2_000
     }
 }

@@ -181,7 +181,7 @@ test "curl Live rejects HTTP 302 redirects as HttpStatus and decodes invalid utf
             }
             let _ = std.tasks.Task.join(move srv)
             match res {
-                .Err(.HttpStatus { status, body }) => {
+                .Err(.HttpStatus { status, body, .. }) => {
                     assert status == 302u16 && body.contains("err:") && body.contains("tail")
                 }
                 _ => assert false
@@ -259,4 +259,48 @@ test "HttpResponse Show redacts body so OAuth tokens never leak into logs" {
     let shown = std.text.show(r)
     assert !shown.contains("eyJ_RAW_SECRET_TOKEN") && !shown.contains("secret_cookie")
     assert shown.contains("200")
+}
+
+test "curl Live stream_into captures Retry-After header and provider error_code on HTTP 429" {
+    provide { std.sys.Net.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.curl.Live } {
+        let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
+        defer close_fd_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let ch = std.sync.Channel.new<Vec<u8>>(16)
+        defer std.sync.Channel.release(move ch)
+        let sink = ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let srv = fork {
+                let conn = std.sys.Net.accept(listener)?
+                defer close_fd_quiet(move conn)
+                drain_http_request(conn)
+                let body = "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}"
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nRetry-After: 3\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                std.sys.Net.send(conn, resp)?
+            }
+            let req = sanguine.llm.StreamRequest {
+                url: "http://127.0.0.1:${port}/v1/messages",
+                headers: [],
+                body: "{}",
+                timeout_ms: 5000,
+            }
+            let res = try {
+                defer std.sync.Sink.close(sink)
+                sanguine.llm.LlmTransport.stream_into(req, tok, sink)?
+            }
+            let _ = std.tasks.Task.join(move srv)
+            match res {
+                .Err(.HttpStatus { status, retry_after, error_code, .. }) => {
+                    assert status == 429u16
+                    assert retry_after == .Some("3")
+                    assert error_code == .Some("rate_limit_error")
+                }
+                _ => assert false
+            }
+        }
+    }
 }

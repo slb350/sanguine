@@ -85,6 +85,7 @@ test "Esc in the turn_end hook of a failed turn drops the prompts behind it and 
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         EscAtTurnEnd,
@@ -126,6 +127,7 @@ test "a follow-up queued before a failing step goes back to the inbox" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,

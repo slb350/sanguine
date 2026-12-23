@@ -1,0 +1,135 @@
+namespace sanguine.llm.tests
+
+test "parse_retry_after_ms parses integer seconds and IMF-fixdate HTTP-date" {
+    let now_ms: u64 = 1_445_412_480_000 // Wed, 21 Oct 2015 07:28:00 GMT
+    assert sanguine.llm.parse_retry_after_ms("7", now_ms) == .Some(7_000u64)
+    assert sanguine.llm.parse_retry_after_ms("  0 ", now_ms) == .Some(0u64)
+    assert sanguine.llm.parse_retry_after_ms("Wed, 21 Oct 2015 07:28:10 GMT", now_ms) == .Some(10_000u64)
+    assert sanguine.llm.parse_retry_after_ms("Wed, 21 Oct 2015 07:27:50 GMT", now_ms) == .Some(0u64)
+    assert sanguine.llm.parse_retry_after_ms("not-a-date", now_ms) == .None
+    assert sanguine.llm.parse_retry_after_ms("", now_ms) == .None
+    assert sanguine.llm.parse_retry_after_ms("-5", now_ms) == .None
+}
+
+test "classify_retry retries 429 5xx network and honors Retry-After floor with backoff and jitter" {
+    let now_ms: u64 = 1_700_000_000_000
+    let err429 = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: "{\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}",
+        retry_after: .Some("4"),
+        error_code: .Some("rate_limit_error"),
+    }
+    for attempt in 1u64..sanguine.llm.MAX_RETRY_ATTEMPTS {
+        let dec = sanguine.llm.classify_retry(err429, attempt, now_ms, 32768u16)
+        match dec {
+            .Retry { delay_ms, .. } => assert delay_ms >= 4_000u64 && delay_ms <= sanguine.llm.MAX_RETRY_WAIT_MS
+            .Stop { .. } => assert false
+        }
+    }
+    assert sanguine.llm.classify_retry(err429, sanguine.llm.MAX_RETRY_ATTEMPTS, now_ms, 0u16) is .Stop { .. }
+
+    // 503 and Network and Timeout retry with exponential backoff + jitter
+    let e503 = sanguine.llm.TransportError.HttpStatus { status: 503u16, body: "unavailable" }
+    let d1_lo = sanguine.llm.classify_retry(e503, 1u64, now_ms, 0u16)
+    let d1_hi = sanguine.llm.classify_retry(e503, 1u64, now_ms, 65535u16)
+    match (d1_lo, d1_hi) {
+        (.Retry { delay_ms: lo, .. }, .Retry { delay_ms: hi, .. }) => assert lo == 500u64 && hi == 750u64
+        _ => assert false
+    }
+    assert sanguine.llm.classify_retry(.Network { message: "reset" }, 1u64, now_ms, 0u16) is .Retry { .. }
+    assert sanguine.llm.classify_retry(.Timeout {}, 2u64, now_ms, 0u16) is .Retry { .. }
+    assert sanguine.llm.classify_retry(.Cancelled {}, 1u64, now_ms, 0u16) is .Stop { .. }
+}
+
+test "classify_retry fails fast on non-retryable quota billing auth invalid_request and Retry-After over 60s" {
+    let now_ms: u64 = 1_700_000_000_000
+    let quota = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: "{\"error\":{\"code\":\"insufficient_quota\",\"message\":\"quota exceeded\"}}",
+        retry_after: .None,
+        error_code: .Some("insufficient_quota"),
+    }
+    assert sanguine.llm.classify_retry(quota, 1u64, now_ms, 0u16) is .Stop { .. }
+
+    let billing = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: "{\"error\":{\"code\":\"billing_hard_limit_reached\"}}",
+        retry_after: .None,
+        error_code: .Some("billing_hard_limit_reached"),
+    }
+    assert sanguine.llm.classify_retry(billing, 1u64, now_ms, 0u16) is .Stop { .. }
+
+    for st in [400u16, 401u16, 403u16] {
+        let e = sanguine.llm.TransportError.HttpStatus { status: st, body: "nope" }
+        assert sanguine.llm.classify_retry(e, 1u64, now_ms, 0u16) is .Stop { .. }
+    }
+
+    let long_wait = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: "{\"error\":{\"type\":\"rate_limit_error\"}}",
+        retry_after: .Some("90"),
+        error_code: .Some("rate_limit_error"),
+    }
+    match sanguine.llm.classify_retry(long_wait, 1u64, now_ms, 0u16) {
+        .Stop { message } => assert message.contains("90")
+        .Retry { .. } => assert false
+    }
+}
+
+test "classify_retry goes by the error code and reads Gemini's wait from the body" {
+    let now_ms: u64 = 1_700_000_000_000
+    let gem_short = "{\"error\":{\"code\":429,\"message\":\"Quota exceeded; check your plan and billing details.\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"14s\"}]}}"
+    assert sanguine.llm.extract_provider_error_code(gem_short) == .Some("RESOURCE_EXHAUSTED")
+    assert sanguine.llm.body_retry_delay_ms(gem_short) == .Some(14_000u64)
+
+    let err_short = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: gem_short,
+        retry_after: .None,
+        error_code: .Some("RESOURCE_EXHAUSTED"),
+    }
+    match sanguine.llm.classify_retry(err_short, 1u64, now_ms, 0u16) {
+        .Retry { delay_ms, .. } => assert delay_ms >= 14_000u64 && delay_ms <= sanguine.llm.MAX_RETRY_WAIT_MS
+        .Stop { .. } => assert false
+    }
+
+    let gem_long = "{\"error\":{\"code\":429,\"message\":\"Quota exceeded; check your plan and billing details.\",\"status\":\"RESOURCE_EXHAUSTED\",\"details\":[{\"@type\":\"type.googleapis.com/google.rpc.RetryInfo\",\"retryDelay\":\"39048s\"}]}}"
+    let err_long = sanguine.llm.TransportError.HttpStatus {
+        status: 429u16,
+        body: gem_long,
+        retry_after: .None,
+        error_code: .Some("RESOURCE_EXHAUSTED"),
+    }
+    match sanguine.llm.classify_retry(err_long, 1u64, now_ms, 0u16) {
+        .Stop { message } => assert message.contains("39048")
+        .Retry { .. } => assert false
+    }
+}
+
+test "is_retryable_sse_error and is_context_overflow classify provider errors accurately" {
+    assert sanguine.llm.is_retryable_sse_error("overloaded_error", "Overloaded")
+    assert sanguine.llm.is_retryable_sse_error("rate_limit_error", "slow down")
+    assert sanguine.llm.is_retryable_sse_error("server_error", "oops")
+    assert !sanguine.llm.is_retryable_sse_error("invalid_request_error", "bad tool")
+    assert !sanguine.llm.is_retryable_sse_error("insufficient_quota", "no credits")
+    assert !sanguine.llm.is_retryable_sse_error("authentication_error", "bad key")
+
+    let ant_overflow = sanguine.llm.TransportError.HttpStatus {
+        status: 400u16,
+        body: "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}",
+        error_code: .Some("invalid_request_error"),
+    }
+    let oai_overflow = sanguine.llm.TransportError.HttpStatus {
+        status: 400u16,
+        body: "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"This model's maximum context length is 128000 tokens\"}}",
+        error_code: .Some("context_length_exceeded"),
+    }
+    let normal_400 = sanguine.llm.TransportError.HttpStatus {
+        status: 400u16,
+        body: "{\"error\":{\"type\":\"invalid_request_error\",\"message\":\"missing required field\"}}",
+        error_code: .Some("invalid_request_error"),
+    }
+    assert sanguine.llm.is_context_overflow(ant_overflow)
+    assert sanguine.llm.is_context_overflow(oai_overflow)
+    assert !sanguine.llm.is_context_overflow(normal_400)
+}

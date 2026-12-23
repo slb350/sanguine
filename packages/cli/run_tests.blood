@@ -35,6 +35,7 @@ test "headless mode says when the reply hit the output limit" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
@@ -94,6 +95,7 @@ test "headless mode doesn't hang when an extension queues many prompts" {
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
         std.tasks.PoolTasks,
         sanguine.core.ArtifactStore.Fs("/sessions"),
         ChattyHooks(left),
@@ -142,7 +144,7 @@ test "headless mode names the queued prompts that a failed turn left behind" {
     let left = std.sync.Shared.new_atomic<u64>(3u64)
     defer std.sync.Shared.release_atomic(move left)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         ChattyHooks(left), sanguine.core.ApprovalGate.AutoAllow, EmptyTools, sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = sanguine.agent.AgentSession.new("left", "/w", "/sessions/left.jsonl", local_spec(""), .Off, .Auto, "")

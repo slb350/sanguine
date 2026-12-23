@@ -76,6 +76,7 @@ priv fn turn(mut sess: sanguine.agent.AgentSession, text: str) -> (sanguine.agen
     sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
 } {
     let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
@@ -126,7 +127,7 @@ test "tools enabled mid-turn leave system and tools untouched, and every signed 
     ]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_grow")?
@@ -159,7 +160,7 @@ test "call_tool cannot bypass manual mode approval" {
     ]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.DenyManual, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_manual")?
@@ -184,7 +185,7 @@ test "tool calls with cut-off or malformed arguments are reported to the model, 
     ]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_cut")?
@@ -205,7 +206,7 @@ test "skills, SDD mode, and edited AGENTS.md are appended across turns and a res
     ]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_resume")?
@@ -243,7 +244,7 @@ test "sessions saved before prompts were frozen drop thinking that can no longer
     let stub = std.sync.Shared.new_mutex(replies([DONE_TEXT]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_old")?
@@ -289,7 +290,7 @@ test "blocks around a tool call keep their order, and blank text is left out" {
     let stub = std.sync.Shared.new_mutex(replies([script, DONE_TEXT]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = opus_session("s_order")?
@@ -316,7 +317,7 @@ test "a cut-off call is recognised with a signature after it" {
     let stub = std.sync.Shared.new_mutex(replies([half, done]))
     defer std.sync.Shared.release_mutex(move stub)
     provide {
-        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
         RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
     } {
         let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?

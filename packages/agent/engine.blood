@@ -167,6 +167,7 @@ pub fn run_turn_live(
     sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
 } {
     let pending_prompts: Vec<QueuedPrompt> = [QueuedPrompt { text: user_text.clone(), typed: true }]
@@ -283,6 +284,7 @@ pub fn run_turn(
     sanguine.core.ApprovalGate,
     std.sys.Fs,
     std.sys.Clock,
+    std.sys.Random,
     std.tasks.Tasks,
 } {
     let lm = std.sync.Shared.new_atomic<u8>(sess.mode.to_u8())

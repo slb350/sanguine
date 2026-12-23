@@ -35,6 +35,7 @@ pub fn run_interactive(
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.sys.Random,
     std.sys.Env,
     std.sys.Stdio,
     std.tasks.Tasks,
