@@ -56,6 +56,53 @@ priv fn irregular(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+priv fn slice_utf8_text_lines(
+    text: str,
+    label: str,
+    offset: u64,
+    limit: u64,
+) -> sanguine.core.ToolOutput {
+    let lines = text.split("\n")
+    let total = if !lines.is_empty() && lines[lines.len() - 1].is_empty() && text.ends_with("\n") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    }
+    let start_idx = if offset > 0 { offset - 1 } else { 0 }
+    if start_idx >= total {
+        let unit = if total == 1 { "line" } else { "lines" }
+        return sanguine.core.ToolOutput.text("(nothing to show: `$label` has $total $unit)")
+    }
+    let end_idx = if limit > 0 {
+        let room = total - start_idx
+        if limit >= room { total } else { start_idx + limit }
+    } else {
+        total
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start_idx..end_idx {
+        let line = lines[i]
+        let remaining = if out.len() < MAX_TEXT_READ_BYTES { MAX_TEXT_READ_BYTES - out.len() } else { 0 }
+        if remaining == 0 {
+            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+        if line.len() > remaining {
+            let cut = line.floor_char_boundary(remaining)
+            out.push_str(line[0..cut])
+            out.push_str(" ... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        if i + 1 < end_idx && out.len() >= MAX_TEXT_READ_BYTES {
+            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            break
+        }
+    }
+    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+}
+
 pub fn run_read(
     cwd: str,
     session_id: str,
@@ -111,48 +158,46 @@ pub fn run_read(
     let .Ok(text) = move text_res else {
         return sanguine.core.ToolOutput.error("read: `$full` is not valid UTF-8 text")
     }
-    let lines = text.split("\n")
-    let total = if !lines.is_empty() && lines[lines.len() - 1].is_empty() && text.ends_with("\n") {
-        lines.len() - 1
-    } else {
-        lines.len()
+    slice_utf8_text_lines(text, full, offset, limit)
+}
+
+pub fn run_read_artifact(
+    session_id: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs { sanguine.core.ArtifactStore } {
+    let cur = std.json.Cursor.new(args_json)
+    let artifact_id = (try { cur.field("artifact_id")?.as_str()? }).ok() ?? ""
+    if artifact_id.trim().is_empty() {
+        return sanguine.core.ToolOutput.error("read_artifact: missing required field `artifact_id`")
     }
-    let start_idx = if offset > 0 { offset - 1 } else { 0 }
-    if start_idx >= total {
-        let unit = if total == 1 { "line" } else { "lines" }
-        return sanguine.core.ToolOutput.text("(nothing to show: `$full` has $total $unit)")
+    if !sanguine.core.is_safe_session_id(artifact_id) {
+        return sanguine.core.ToolOutput.error("read_artifact: invalid artifact_id `$artifact_id`")
     }
-    let end_idx = if limit > 0 {
-        let room = total - start_idx
-        if limit >= room { total } else { start_idx + limit }
-    } else {
-        total
+    let offset = (try { cur.field("offset")?.as_u64()? }).ok() ?? 1
+    let limit = (try { cur.field("limit")?.as_u64()? }).ok() ?? 0
+
+    let bytes_opt: Option<Vec<u8>> = try sanguine.core.ArtifactStore.get_bytes(session_id, artifact_id)
+    let .Some(data) = move bytes_opt else {
+        return sanguine.core.ToolOutput.error("read_artifact: artifact `$artifact_id` not found")
     }
-    let out = std.bytes.Bytes.new()
-    for i in start_idx..end_idx {
-        let line_no = i + 1
-        let line = lines[i]
-        let remaining = if out.len() < MAX_TEXT_READ_BYTES { MAX_TEXT_READ_BYTES - out.len() } else { 0 }
-        if remaining == 0 {
-            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
-            break
+    if sanguine.core.detect_image(data.view_of()) is .Some((media_type, width, height)) {
+        if data.len() > MAX_IMAGE_BYTES {
+            return sanguine.core.ToolOutput.error("read_artifact: image `$artifact_id` exceeds 10 MiB limit (${data.len()} bytes)")
         }
-        out.push_u64(line_no)
-        out.push_str(": ")
-        if line.len() > remaining {
-            let cut = line.floor_char_boundary(remaining)
-            out.push_str(line[0..cut])
-            out.push_str(" ... [truncated at 256 KiB; pass offset/limit]\n")
-            break
-        }
-        out.push_str(line)
-        out.push_byte('\n')
-        if out.len() >= MAX_TEXT_READ_BYTES {
-            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
-            break
+        return sanguine.core.ToolOutput {
+            blocks: [.Image { media_type, artifact_id, width, height }],
+            is_error: false,
+            diff_preview: .None,
         }
     }
-    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+    if looks_binary(data.view_of()) {
+        return sanguine.core.ToolOutput.error("read_artifact: refusing non-image binary artifact `$artifact_id` (${data.len()} bytes)")
+    }
+    let text_res = try std.text.from_utf8(data)
+    let .Ok(text) = move text_res else {
+        return sanguine.core.ToolOutput.error("read_artifact: `$artifact_id` is not valid UTF-8 text")
+    }
+    slice_utf8_text_lines(text, "artifact:${artifact_id}", offset, limit)
 }
 
 /// Whether `path` is an existing file in which every line ends with CRLF. Most files say no within

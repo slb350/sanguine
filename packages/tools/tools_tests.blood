@@ -17,7 +17,7 @@ test "read slices line ranges, attaches PNG image via ArtifactStore, and refuses
         std.sys.Fs.make_dir_all("/w")?
         std.sys.write_text("/w/a.txt", "l1\nl2\nl3\nl4\n")?
         let r1 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"a.txt\",\"offset\":2,\"limit\":2}")
-        assert !r1.is_error && r1.first_text() == "2: l2\n3: l3\n"
+        assert !r1.is_error && r1.first_text() == "l2\nl3\n"
         std.sys.Fs.write("/w/img.png", minimal_1x1_png())?
         let r2 = sanguine.tools.run_read("/w", "s1", "{\"path\":\"img.png\"}")
         assert !r2.is_error && r2.blocks.len() == 1
@@ -92,7 +92,7 @@ test "read rejects invalid utf8, bounds single huge lines, and handles overflow 
         // Huge offset+limit must not panic on integer overflow
         std.sys.write_text("/w/short.txt", "line1\nline2\n")?
         let r_ov = sanguine.tools.run_read("/w", "s1", "{\"path\":\"short.txt\",\"offset\":2,\"limit\":18446744073709551615}")
-        assert !r_ov.is_error && r_ov.first_text().contains("2: line2")
+        assert !r_ov.is_error && r_ov.first_text() == "line2\n"
     }
 }
 
@@ -401,4 +401,61 @@ test "lazy_discovery_specs provides non-mutating load_skill, mcp_search, and mcp
     assert specs[0].name == "load_skill" && !specs[0].mutating
     assert specs[1].name == "mcp_search" && !specs[1].mutating
     assert specs[2].name == "mcp_enable" && !specs[2].mutating
+}
+
+test "run_read emits raw lines without line-number prefixes across offset and limit" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/code.txt", "alpha\nbeta\ngamma\ndelta\n")?
+        let slice = sanguine.tools.run_read("/w", "s1", "{\"path\":\"code.txt\",\"offset\":2,\"limit\":2}")
+        assert !slice.is_error && slice.first_text() == "beta\ngamma\n"
+        // Exact text from read works directly as old_text for edit without stripping prefixes.
+        let edited = sanguine.tools.run_edit(
+            "/w",
+            "{\"path\":\"code.txt\",\"old_text\":${std.json.encode(slice.first_text())},\"new_text\":\"BETA\\nGAMMA\\n\"}",
+        )
+        assert !edited.is_error
+        assert std.sys.Fs.read_text("/w/code.txt")? == "alpha\nBETA\nGAMMA\ndelta\n"
+    }
+}
+
+test "run_write preserves CRLF when overwriting a CRLF file" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/win.txt", b"one\r\ntwo\r\n".to_vec())?
+        let w = sanguine.tools.run_write("/w", "{\"path\":\"win.txt\",\"content\":\"alpha\\nbeta\\n\"}")
+        assert !w.is_error
+        assert std.sys.Fs.read_text("/w/win.txt")? == "alpha\r\nbeta\r\n"
+    }
+}
+
+test "run_read_artifact reads text artifact with offset and limit without line prefixes" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let aid = sanguine.core.ArtifactStore.put_bytes("s1", "txt", b"alpha\nbeta\ngamma\ndelta\n")?
+        let out = sanguine.tools.run_read_artifact(
+            "s1",
+            "{\"artifact_id\":${std.json.encode(aid)},\"offset\":2,\"limit\":2}",
+        )
+        assert !out.is_error && out.first_text() == "beta\ngamma\n"
+        let specs = sanguine.tools.default_specs()
+        assert specs.any({ sp => sp.name == "read_artifact" && !sp.mutating })
+    }
+}
+
+test "run_read_artifact reloads image artifact as ContentBlock.Image and rejects traversal ids" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let img_id = sanguine.core.ArtifactStore.put_bytes("s1", "png", minimal_1x1_png().view_of())?
+        let out = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":${std.json.encode(img_id)}}")
+        assert !out.is_error && out.blocks.len() == 1
+        assert out.blocks[0] is .Image { media_type: .Png, width: 1u32, height: 1u32, .. }
+
+        let bin_id = sanguine.core.ArtifactStore.put_bytes("s1", "bin", [0x00u8, 0x01u8, 0x02u8])?
+        let bin_out = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":${std.json.encode(bin_id)}}")
+        assert bin_out.is_error
+
+        let trav = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":\"../secret\"}")
+        assert trav.is_error
+        let miss = sanguine.tools.run_read_artifact("s1", "{\"artifact_id\":\"does_not_exist.txt\"}")
+        assert miss.is_error
+    }
 }

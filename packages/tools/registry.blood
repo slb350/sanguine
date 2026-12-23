@@ -38,6 +38,12 @@ pub fn default_specs() -> Vec<sanguine.core.ToolSpec> {
             schema_json: "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"path\":{\"type\":\"string\"},\"include_hidden\":{\"type\":\"boolean\"}}}",
             mutating: false,
         },
+        sanguine.core.ToolSpec {
+            name: "read_artifact",
+            description: "Read a stored session artifact by ID (text line ranges or image re-attachment).",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"artifact_id\":{\"type\":\"string\"},\"offset\":{\"type\":\"integer\"},\"limit\":{\"type\":\"integer\"}},\"required\":[\"artifact_id\"]}",
+            mutating: false,
+        },
     ]
 }
 
@@ -76,6 +82,7 @@ pub fn run_builtin(
         "bash" => run_bash_with_env(place.cwd, place.session_id, args_json, cancel, env, DEFAULT_TERM_GRACE_MS)
         "grep" => run_grep(place.cwd, args_json, cancel)
         "find" => run_find(place.cwd, args_json, cancel)
+        "read_artifact" => run_read_artifact(place.session_id, args_json)
         _ => sanguine.core.ToolOutput.error("unknown tool: `$name`")
     }
 }
