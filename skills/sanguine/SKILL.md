@@ -23,10 +23,12 @@ Run:
    args = ["-u", "main.py"]
    scope = "user"         # set "infra" if it must stay active under --no-extensions
    commands = ["/mycmd"]
+   parallel_safe_tools = ["my_read_tool"]  # non-mutating tools safe for parallel waves
    timeout_ms = 5000
 
    [hooks]
    tool_call = "fail_open"
+   tool_result = "fail_closed"
    ```
 3. Implement newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (copy `extensions/examples/hello-widget-python/main.py` as a starter).
    - Always flush `stdout` after every line (`flush=True`).
@@ -35,7 +37,7 @@ Run:
    - Answer every request that has an `id`, including `ui.event` with `kind: "dismiss"`, which reports that the user closed your modal.
    - Use `ui.set_widget` notifications to render `status_item`, `above_input`, `below_transcript`, `modal`, or `tool_renderer` widgets. They appear while your tool is still running.
    - Keep reading `stdin` while you work, and stop on `$/cancelRequest` (the user pressed `Esc`).
-   - Answer hooks with an `action`: `continue`, `deny`, or `rewrite_args`. Anything else counts as a failure, and a `fail_closed` hook then denies.
+   - Answer hooks with an `action`: `continue`, `deny`, `rewrite_args` (`tool_call`), or `replace_output` (`tool_result`, with `"text"`). Anything else counts as a failure, and a `fail_closed` hook then denies (withholding raw output and `diff_preview` on `tool_result`).
    - Keep data that changes outside the repository. Files in a repo-local extension are part of what the user approved, so a changed one asks for approval again.
    - Persist branch-scoped state via `session.append_state` and handle `state.restore` on `/tree` and `/reload`.
 4. Run `/reload` inside Sanguine to hot-restart extensions and replay active-branch state without restarting your session.

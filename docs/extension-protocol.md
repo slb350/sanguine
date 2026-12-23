@@ -18,10 +18,12 @@ command = "python3"
 args = ["-u", "main.py"]
 scope = "user"          # "user" (disabled by --no-extensions) or "infra" (always active)
 commands = ["/hello"]
+parallel_safe_tools = ["greet"]  # read-only tools safe to run in parallel waves (mutating: true always overrides to false)
 timeout_ms = 5000
 
 [hooks]
 tool_call = "fail_open" # "fail_open" (toast & continue) or "fail_closed" (deny on error/timeout)
+tool_result = "fail_closed"
 pre_request = "fail_closed"
 ```
 
@@ -58,21 +60,23 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
 ### `hook.fire`
 - **Hook names:** `session_start`, `turn_start`, `context_build`, `pre_request`, `post_request`, `tool_call`, `tool_result`, `pre_compact`, `post_compact`, `turn_end`, `session_end`
 - **Params:** `{"hook": "tool_call", "payload": "<json-string>"}`
+  - `tool_result` payload: `{"name": "<tool>", "args": {...}, "output": "<text>", "is_error": false}`. Output is delivered before oversized spilling (so no artifact holds bytes rejected by a hook) and capped at 512 KiB when a hook subscribes so double-encoded frames stay under the 4 MiB limit.
 - **Result:**
   - `{"action": "continue"}`
   - `{"action": "deny", "reason": "..."}`
-  - `{"action": "rewrite_args", "args_json": "{...}"}`, where `args_json` is a string that holds a JSON object
+  - `{"action": "rewrite_args", "args_json": "{...}"}` (`tool_call` only; `args_json` is a JSON-encoded object string)
+  - `{"action": "replace_output", "text": "..."}` (`tool_result` only; replaces model-visible output, clears `diff_preview`, and feeds the updated `output` into any downstream `tool_result` hooks)
 
-Only `tool_call` and `pre_request` can be denied, and only `tool_call` can be rewritten. For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
+Only `tool_call`, `tool_result`, and `pre_request` are awaited sequentially and can deny or rewrite (`tool_call` -> `rewrite_args`, `tool_result` -> `replace_output`; a `fail_closed` `tool_result` deny or failure withholds raw output and `diff_preview` from the model and stores no artifact). For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
 
 ### `tool.call`
 - **Params:** `{"name": "<short_tool_name>", "args": {...}}`
 - **Result:** `{"text": "...", "is_error": false}`
 
-A tool registered after the session's first request, for example by `/reload`, is announced to the model in a message and arrives here like any other call.
+A tool registered after the session's first request, for example by `/reload`, is announced to the model in a message and arrives here like any other call. Tools listed in `parallel_safe_tools` in `extension.toml` that declare `"mutating": false` may run concurrently with other parallel-safe tools in waves of up to 16 calls; each extension uses its own connection lock so parallel calls across extensions never serialize on the host mutex.
 
 ### `$/cancelRequest`
-A notification, sent when the user presses `Esc` during `tool.call`, `command.run`, `ui.event`, or a `tool_call` or `pre_request` hook, or quits during one of those. Other hooks only report something, so they run to their end, and Sanguine stops waiting for them. A call that the extension hasn't started to receive is withdrawn without one.
+A notification, sent when the user presses `Esc` during `tool.call`, `command.run`, `ui.event`, or a `tool_call`, `tool_result`, or `pre_request` hook, or quits during one of those. Other hooks only report something, so they run to their end, and Sanguine stops waiting for them. A call that the extension hasn't started to receive is withdrawn without one.
 - **Params:** `{"id": <id of the request to stop>}`
 
 Stop the work if you can, and answer the request either way. The content of that reply is ignored, but until it arrives, `host.steer` and `host.follow_up` prompts are held back. They are dropped with a toast if that reply comes next or the call's `timeout_ms` runs out, and run if a reply to a later request comes first. An extension that is still busy with a cancelled call may miss the deadline of the next one once before it is stopped.

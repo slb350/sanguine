@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.0-m3a (2026-12-23)
+
+- **Pre-stream transport retries (`packages/llm/retry.blood`, `packages/curl/curl.blood`):** Retries transient HTTP 408/429/5xx, network, timeout, and pre-output retryable SSE errors up to 5 attempts with exponential backoff + jitter, respecting `Retry-After` (seconds and RFC 9110 IMF-fixdate) and Gemini `RetryInfo.retryDelay`. Fails fast on non-retryable quota/billing/auth/invalid-request error codes and waits over 60 seconds, aborts waits promptly on `Esc`, and never retries after any output delta has streamed.
+- **Prefix-free `read` & `read_artifact` (`packages/tools/fs_tools.blood`):** `read` now emits raw lines without `"N: "` prefixes; added `read_artifact` to page text artifacts and reload image artifacts safely.
+- **Output-replacing `tool_result` hooks & post-hook spilling (`packages/ext/host.blood`, `packages/agent/tool_output.blood`):** `tool_result` hooks now run sequentially with full `{name, args, output, is_error}` (capped at 512 KiB when subscribed) before `>32 KiB` artifact spilling, supporting `replace_output` chaining and `fail_closed` output/diff withholding.
+- **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** Manual-mode `bash` session approvals scope either to the exact command line or to a metacharacter-free script's canonical path + SHA-256 hash (invalidated on any edit).
+- **16-wide parallel tool waves & split host locks (`packages/agent/tool_calls.blood`, `packages/ext/mcp_conn.blood`, `packages/ext/host.blood`):** Consecutive parallel-safe calls (`read`, `grep`, `find`, `read_artifact`, `readOnlyHint` MCP tools after approval, and non-mutating `parallel_safe_tools` extension tools) run up to 16 concurrently in exact request order across per-server/per-extension mutexes and lock-free Streamable HTTP; TUI displays overlapping active tools.
+
 ## Unreleased
 
 ### 2026-12-23: fixes after the M2 review

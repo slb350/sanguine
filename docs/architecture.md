@@ -8,7 +8,7 @@ Sanguine is organized as a strictly acyclic 10-package **Blood `0.0.19`** worksp
 sanguine.core      (caps: []) — messages, .jsonl SessionTree, ArtifactStore, HookBus, ExecutionMode, pure MCP specs
   ├── sanguine.auth    (caps: [.Env, .Process, .Fs, .Net, .Random, .Clock, .Scheduler])
   │     └── env/cmd resolver, file-locked 0600 auth.json, RFC 7636 PKCE OAuth 2.0/2.1
-  ├── sanguine.llm     (caps: []) — ModelRegistry, TOML config, WHATWG SSE, Anthropic & OpenAI/Local codecs
+  ├── sanguine.llm     (caps: []) — ModelRegistry, TOML config, WHATWG SSE, Anthropic & OpenAI/Local codecs, Retry-After pre-stream retries
   │     └── sanguine.curl (FFI: system libcurl) — audited OS TLS streaming + response header capture
   ├── sanguine.ext     (deps: core, auth, llm, curl, jsonrpc, toml)
   │     ├── trust.blood          — SHA-256 ~/.sanguine/trusted-repos.json gate (trust_refs.blood finds the files configs run)
@@ -16,15 +16,15 @@ sanguine.core      (caps: []) — messages, .jsonl SessionTree, ArtifactStore, H
   │     ├── skills.blood         — lazy YAML-frontmatter SKILL.md index
   │     ├── widget_schema.blood  — bounded declarative TUI widget AST
   │     ├── rpc_transport.blood  — full-duplex newline JSON-RPC 2.0 over linear std.sys.IoChild
-  │     ├── host.blood           — Tier A extension host, hooks, /reload (manifest.blood, host_rpc.blood)
-  │     └── mcp.blood            — lazy MCP client (mcp_http.blood, mcp_decode.blood)
+  │     ├── host.blood           — Tier A extension host, per-extension lock split, hooks, /reload (manifest.blood, host_rpc.blood)
+  │     └── mcp.blood            — lazy MCP client with per-server lock split & lock-free HTTP (mcp_conn.blood, mcp_http.blood, mcp_decode.blood)
   ├── sanguine.interop (caps: [.Fs, .Env] ONLY — compile-time proof of zero Net/Process/FFI!)
   │     └── strictly read-only discovery of Antigravity (~/.gemini/), pi (~/.pi/agent/), Codex (~/.codex/)
-  ├── sanguine.tools   (deps: core, diff, pty, regex, walk) — read, write, edit, bash, grep, find, lazy discovery specs
-  ├── sanguine.agent   (deps: core, llm) — append-only model context, cancellable/steerable agent loop
+  ├── sanguine.tools   (deps: core, diff, pty, regex, walk) — prefix-free read, read_artifact, write, edit, bash, grep, find, lazy discovery specs
+  ├── sanguine.agent   (deps: core, llm; caps: [.Fs, .Clock, .Scheduler, .Random]) — append-only context, 16-wide parallel tool waves, output hooks & spilling, scoped bash approvals
   ├── sanguine.tui     (deps: core, auth, llm, agent, ext, interop, tui, terminal, md, fuzzy)
-  │     └── inline-first + fullscreen TUI, declarative widget renderer, /reload, /skill, /interop, trust modal
-  └── sanguine.cli     (entry binary: target/sanguine) — CompositeTools, auth/interop/docs/models/doctor CLI
+  │     └── inline-first + fullscreen TUI, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
+  └── sanguine.cli     (entry binary: target/sanguine) — lock-split CompositeTools, auth/interop/docs/models/doctor CLI
 ```
 
 ## Security & Safety Guarantees
@@ -63,3 +63,11 @@ Quitting cancels the scope that `worker_loop` runs in. Every RPC wait checks `st
 ## File Tool Limits
 
 `read`, `write`, `edit`, and `grep` refuse the credential stores listed in `packages/core/protected.blood` (Sanguine, Codex, `pi`, Gemini CLI, and Antigravity CLI), after resolving symlinks and also where a store is itself a link to another place in your home directory, and `write` and `edit` refuse `trusted-repos.json`. They also refuse pipes and devices. `AGENTS.md` and a repository's skills are not read when they are symlinks to somewhere outside it. `bash` is not sandboxed: it runs with your permissions and can read those files, but it doesn't inherit API key variables. `McpManager.child_env` is the environment of every child process: `bash`, extensions, and MCP servers.
+
+## Tool Execution, Retries & Lock Hierarchy
+
+- **Pre-stream retries (`packages/llm/retry.blood`):** Transient HTTP 408/429/5xx, network, timeout, and pre-output retryable SSE errors retry up to 5 attempts with exponential backoff + jitter, honoring `Retry-After` (seconds or RFC 9110 HTTP-date) and Gemini `RetryInfo.retryDelay`. Non-retryable error codes (quota, billing, auth, invalid request) and waits over 60 seconds fail fast; once any output delta has streamed, no retry occurs.
+- **Parallel tool waves (`packages/agent/tool_calls.blood`):** Consecutive `parallel_safe` calls (`read`, `grep`, `find`, `read_artifact`, `readOnlyHint` MCP tools once approved, and non-mutating extension tools listed in `parallel_safe_tools`) execute in bounded waves of up to 16 concurrent workers while preserving exact model request order and treating non-parallel or approval-gated calls as barriers. MCP `readOnlyHint` never lowers manual-mode approval.
+- **Strict lock hierarchy:** `CompositeTools` prepares MCP/extension calls under the outer host mutex, drops it, and executes against per-server/per-extension `Shared<Mutex<...>>` connections (with Streamable HTTP POST I/O completely lock-free across `libcurl`). Lock acquisition always flows `outer -> per-child conn -> outbox/notices`, never in reverse.
+- **Post-hook artifact spilling (`packages/agent/tool_output.blood`):** `tool_result` hooks inspect full output (capped at 512 KiB when a hook subscribes) before `spill_oversized` writes `>32 KiB` text to `ArtifactStore`, ensuring redacted or withheld output is never persisted to artifacts.
+- **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** In manual mode, approving a `bash` call for the session scopes either to the exact command string or to a simple metacharacter-free script's canonical path + SHA-256 content hash (invalidated immediately on any 1-byte edit to the script).
