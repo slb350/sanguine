@@ -100,6 +100,10 @@ priv fn SseParser.process_line(mut p: SseParser, mut out: Vec<SseEvent>) {
         } else {
             let ev = std.text.from_utf8_lossy(val_bytes)
             p.event_type = if ev.is_empty() { "message" } else { ev }
+            if p.buffered_bytes() > MAX_SSE_EVENT_BYTES {
+                p.trigger_overflow(mut out, true)
+                return
+            }
         }
     } else if field == "data" {
         let extra = if p.has_data { 1u64 } else { 0u64 }

@@ -205,33 +205,44 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         id: "google/gemini-4-carbon",
         kind: .OpenRouter,
         base_url: "https://openrouter.ai/api/v1",
-        n_ctx: 1_000_000,
-        max_output_tokens: 32_768,
+        n_ctx: 1_048_576,
+        max_output_tokens: 65_536,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: [.Low, .Medium, .High],
         api_key_env: "OPENROUTER_API_KEY",
     })
-    // Google Gemini frontier models
+    // Google Gemini 4 frontier models (OpenAI-compatible endpoint)
     r.register(ModelSpec {
         provider: "google",
         id: "gemini-4-carbon",
         kind: .OpenAiChat,
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        n_ctx: 1_000_000,
+        n_ctx: 1_048_576,
         max_output_tokens: 65_536,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: [.Low, .Medium, .High],
         api_key_env: "GEMINI_API_KEY",
     })
     r.register(ModelSpec {
         provider: "google",
-        id: "gemini-4-flash",
+        id: "gemini-4-neon",
         kind: .OpenAiChat,
         base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
-        n_ctx: 1_000_000,
+        n_ctx: 1_048_576,
         max_output_tokens: 65_536,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: [.Low, .Medium, .High, .XHigh],
+        api_key_env: "GEMINI_API_KEY",
+    })
+    r.register(ModelSpec {
+        provider: "google",
+        id: "gemini-4-hydrogen",
+        kind: .OpenAiChat,
+        base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        n_ctx: 1_048_576,
+        max_output_tokens: 65_536,
+        supports_images: true,
+        thinking_levels: [.Low, .Medium, .High, .XHigh],
         api_key_env: "GEMINI_API_KEY",
     })
     // Coding-plan providers (Kimi/Moonshot & Z.ai)
@@ -239,22 +250,22 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         provider: "kimi-coding",
         id: "k3.1-pro",
         kind: .OpenAiChat,
-        base_url: "https://api.kimi.com/coding/v1",
+        base_url: "https://api.kimi.ai/coding/v1",
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: [.Low, .High, .Max],
         api_key_env: "KIMI_API_KEY",
     })
     r.register(ModelSpec {
         provider: "kimi-coding",
         id: "k3.2-flash",
         kind: .OpenAiChat,
-        base_url: "https://api.kimi.com/coding/v1",
+        base_url: "https://api.kimi.ai/coding/v1",
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: [.Low, .High, .Max],
         api_key_env: "KIMI_API_KEY",
     })
     r.register(ModelSpec {
@@ -262,10 +273,10 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         id: "glm-5.4",
         kind: .OpenAiChat,
         base_url: "https://api.z.ai/api/coding/paas/v4",
-        n_ctx: 200_000,
-        max_output_tokens: 64_000,
+        n_ctx: 1_048_576,
+        max_output_tokens: 131_072,
         supports_images: true,
-        thinking_levels: [.Low, .Medium, .High, .XHigh, .Max],
+        thinking_levels: [.Low, .High, .Max],
         api_key_env: "ZAI_API_KEY",
     })
     r.register(ModelSpec {
@@ -273,10 +284,10 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         id: "glm-5.3-flash",
         kind: .OpenAiChat,
         base_url: "https://api.z.ai/api/coding/paas/v4",
-        n_ctx: 200_000,
-        max_output_tokens: 64_000,
+        n_ctx: 1_048_576,
+        max_output_tokens: 131_072,
         supports_images: true,
-        thinking_levels: [.Off, .Low, .Medium, .High, .XHigh, .Max],
+        thinking_levels: [.Low, .High, .Max],
         api_key_env: "ZAI_API_KEY",
     })
     r

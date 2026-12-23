@@ -16,12 +16,23 @@ pub enum EventOutcome {
     Approval { decision: sanguine.core.ApprovalDecision }
 }
 
+/// ANSI sequence that moves back up over the `rows`-line inline viewport left by
+/// `terminal.host_inline_off(rows)` and clears it before writing permanent scrollback.
+pub fn erase_inline_region_seq(rows: u16) -> str {
+    if rows == 0u16 {
+        return ""
+    }
+    "\r\u{1b}[${rows}A\u{1b}[J"
+}
+
 /// Formats newly completed transcript items for native inline terminal scrollback,
 /// sanitizing all control/escape sequences and advancing `st.flushed_transcript_count`
-/// while retaining the full history in `st.transcript` (e.g. for `Ctrl+F` fullscreen).
+/// and `st.flushed_display_line_count` while retaining full history in `st.transcript`
+/// and `st.display_lines` for `Ctrl+F` fullscreen.
 pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
     if st.flushed_transcript_count >= st.transcript.len() {
         st.flushed_transcript_count = st.transcript.len()
+        st.flushed_display_line_count = st.display_lines.len()
         return ""
     }
     let out = std.bytes.Bytes.new()
@@ -48,6 +59,44 @@ pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
         }
     }
     st.flushed_transcript_count = st.transcript.len()
+    st.flushed_display_line_count = st.display_lines.len()
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum InlineTransition {
+    InlineTurnFlush { erase_rows: u16 }
+    InlineToFullscreen { erase_rows: u16 }
+    FullscreenToInline
+    ExitFromInline { erase_rows: u16 }
+    ExitFromFullscreen
+}
+
+/// Builds the exact stdout payload emitted when exiting a `tui.run` pass:
+/// - Inline exits erase the stale `erase_rows`-line inline viewport before optionally flushing turns.
+/// - Fullscreen exits omit the erase sequence (alt-screen already restored the primary screen)
+///   and flush any turns completed while in fullscreen.
+pub fn format_inline_transition_output(
+    mut st: AppState,
+    transition: InlineTransition,
+) -> str {
+    let (erase_rows, flush_turns): (u16, bool) = match transition {
+        .InlineTurnFlush { erase_rows } => (erase_rows, true)
+        .InlineToFullscreen { erase_rows } => (erase_rows, false)
+        .FullscreenToInline => (0u16, true)
+        .ExitFromInline { erase_rows } => (erase_rows, true)
+        .ExitFromFullscreen => (0u16, true)
+    }
+    let out = std.bytes.Bytes.new()
+    if erase_rows > 0u16 {
+        out.push_str(erase_inline_region_seq(erase_rows))
+    }
+    if flush_turns {
+        let chunk = take_unflushed_inline_turns(mut st)
+        if !chunk.is_empty() {
+            out.push_str(chunk)
+        }
+    }
     out.to_str() ?? ""
 }
 
@@ -67,16 +116,36 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
             draw_overlay(s, mut v)
         }
 
-        // Scrollable transcript area backed by `tui.VList` (works in BOTH inline and fullscreen!)
+        // Transcript area: fullscreen shows full scrollable VList history; inline shows ONLY
+        // unflushed active-turn lines so already-flushed scrollback turns are never duplicated.
         let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
         v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            if s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_)) {
-                let tail_hist = if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
-                let vr = s.vlist.visible_range(tail_hist, 0u64)
+            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_))
+            if s.fullscreen {
+                let hist_rows = if has_live {
+                    if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
+                } else {
+                    vis_h
+                }
+                let vr = s.vlist.visible_range(hist_rows, 0u64)
                 let end = std.num.min<u64>(vr.end, s.display_lines.len())
                 for i in vr.first..end {
                     v.text_untrusted(s.display_lines[i])
                 }
+            } else {
+                let base = std.num.min<u64>(s.flushed_display_line_count, s.display_lines.len())
+                let active_len = s.display_lines.len() - base
+                let max_rows = if has_live {
+                    if vis_h > 6i64 { (vis_h - 6i64).to_u64() } else { 2u64 }
+                } else {
+                    vis_h.to_u64()
+                }
+                let start = if active_len > max_rows { s.display_lines.len() - max_rows } else { base }
+                for i in start..s.display_lines.len() {
+                    v.text_untrusted(s.display_lines[i])
+                }
+            }
+            if has_live {
                 if s.live_thinking.len() > 0 {
                     v.text("... thinking ...")
                 }
@@ -94,12 +163,6 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
                     for i in start..lines.len() {
                         v.text_untrusted(lines[i])
                     }
-                }
-            } else {
-                let vr = s.vlist.visible_range(vis_h, 0u64)
-                let end = std.num.min<u64>(vr.end, s.display_lines.len())
-                for i in vr.first..end {
-                    v.text_untrusted(s.display_lines[i])
                 }
             }
         }
@@ -133,6 +196,10 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             let clean_args = sanitize_display_text(args_preview)
             let cut = utf8_floor_boundary(clean_args, 160)
             s.pending_approval_args = clean_args[0..cut].clone()
+            .Redraw
+        }
+        .WorkerIdle => {
+            s.busy = false
             .Redraw
         }
         .ToggleFullscreen => {
@@ -184,6 +251,10 @@ pub fn handle_terminal_event(
         .Resize { rows, .. } => {
             let r = rows.to_i64()
             st.viewport_rows = if r > 5i64 { r - 4i64 } else { 4i64 }
+            if rows > 0u32 {
+                let r16 = if rows > 65535u32 { 65535u16 } else { rows.to_u16() }
+                st.last_inline_rows = std.num.max<u16>(1u16, std.num.min<u16>(st.configured_inline_rows, r16))
+            }
             .Redraw
         }
         .Paste { span } => {
@@ -313,6 +384,11 @@ pub fn handle_terminal_event(
                 let was_fs = st.fullscreen
                 let as_followup = (mods & 2u8) != 0
                 let act = submit_input(mut st, txt, as_followup)
+                if st.pending_unknown_slash {
+                    st.pending_unknown_slash = false
+                    let _ = st.input.paste(txt)
+                    return .Redraw
+                }
                 if st.fullscreen != was_fs {
                     return .ToggleFullscreen
                 }
@@ -440,7 +516,7 @@ priv fn worker_switch_mode(
     shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
     mode: sanguine.core.ExecutionMode,
 ) needs { std.sys.Fs, std.sys.Clock } {
-    let ts = std.sys.Clock.now() / 1_000_000
+    let ts = sanguine.agent.wall_now_ms()
     std.sync.Shared.with_mutex(shared_sess) { mut s =>
         s.set_mode(mode, ts)
         let _ = s.persist()
@@ -453,7 +529,7 @@ priv fn worker_switch_model(
     thinking: sanguine.llm.ThinkingLevel,
     api_key: str,
 ) -> (str, Vec<sanguine.core.TreeRowSnapshot>) needs { std.sys.Fs, std.sys.Clock } {
-    let ts = std.sys.Clock.now() / 1_000_000
+    let ts = sanguine.agent.wall_now_ms()
     std.sync.Shared.with_mutex(shared_sess) { mut s =>
         s.set_model(move spec, thinking, api_key, ts)
         let _ = s.persist()
@@ -507,7 +583,6 @@ priv fn worker_loop(
                 let _ = waker.wake()
             }
             .RunTurn { text } => {
-                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, false, .SeqCst) }
                 let cs = std.tasks.CancelSource.new()
                 defer std.tasks.CancelSource.close(move cs)
                 let tok = cs.token()
@@ -543,6 +618,8 @@ priv fn worker_loop(
                     let _ = std.tasks.Task.join(move runner)
                     let _ = std.tasks.Task.join(move cancel_watch)
                 }
+                let _ = rx_sink.send(.WorkerIdle)
+                let _ = waker.wake()
             }
         }
     }
@@ -623,6 +700,9 @@ pub fn run_interactive(
         }
     }
     state.flushed_transcript_count = state.transcript.len()
+    state.flushed_display_line_count = state.display_lines.len()
+    state.configured_inline_rows = cfg.inline_rows
+    state.last_inline_rows = cfg.inline_rows
 
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
@@ -635,6 +715,7 @@ pub fn run_interactive(
             }
 
             loop {
+                let was_fullscreen = state.fullscreen
                 let reenter_screen = false
                 let flush_inline = false
                 let run_cfg = tui.RunConfig {
@@ -651,9 +732,9 @@ pub fn run_interactive(
                     rx_ch,
                     { mut st, mut v => draw_frame(mut st, mut v) },
                     { mut st, move m =>
-                        let is_turn_done = m is .AgentEv { ev: .TurnDone { .. } }
+                        let is_worker_idle = m is .WorkerIdle
                         let act = handle_msg(mut st, move m)
-                        if is_turn_done && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
+                        if is_worker_idle && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
                             flush_inline = true
                             .Quit
                         } else {
@@ -717,6 +798,9 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .StartTurn { text } => {
+                                // Reset cancel_req on the UI thread before dispatching RunTurn so an
+                                // immediate Esc or /quit cannot be erased by the worker starting up.
+                                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, false, .SeqCst) }
                                 st.busy = true
                                 let _ = cmd_ch.send(.RunTurn { text })
                                 .Redraw
@@ -732,12 +816,38 @@ pub fn run_interactive(
                         }
                     },
                 )
-                if rc == 0 && flush_inline && !state.fullscreen {
-                    let chunk = take_unflushed_inline_turns(mut state)
-                    if !chunk.is_empty() {
-                        if (try std.sys.Stdio.write_out(chunk)) is .Err(_) {}
+                if rc == 0 {
+                    let erase_rows = state.last_inline_rows
+                    if flush_inline && !state.fullscreen {
+                        let out = format_inline_transition_output(mut state, .InlineTurnFlush { erase_rows })
+                        if !out.is_empty() {
+                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
+                        }
+                        reenter_screen = true
+                    } else if reenter_screen && was_fullscreen && !state.fullscreen {
+                        // Leaving fullscreen -> flush any turns completed while in alt-screen to primary scrollback
+                        let out = format_inline_transition_output(mut state, .FullscreenToInline)
+                        if !out.is_empty() {
+                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
+                        }
+                    } else if reenter_screen && !was_fullscreen && state.fullscreen {
+                        // Entering fullscreen from inline -> erase stale inline frame on primary screen
+                        let out = format_inline_transition_output(mut state, .InlineToFullscreen { erase_rows })
+                        if !out.is_empty() {
+                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
+                        }
+                    } else if !reenter_screen {
+                        // Exiting cleanly -> erase inline chrome (if inline) and flush any remaining turns
+                        let tr: InlineTransition = if was_fullscreen {
+                            .ExitFromFullscreen
+                        } else {
+                            .ExitFromInline { erase_rows }
+                        }
+                        let out = format_inline_transition_output(mut state, tr)
+                        if !out.is_empty() {
+                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
+                        }
                     }
-                    reenter_screen = true
                 }
                 if !reenter_screen || rc != 0 {
                     break

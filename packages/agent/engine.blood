@@ -169,13 +169,17 @@ pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot>
     rows
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
+pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
     let ns = std.time.wall_ns()
     if ns <= 0 {
         0u64
     } else {
         ns.to_u64() / 1_000_000
     }
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    wall_now_ms()
 }
 
 priv fn emit(out: std.sync.Sink<sanguine.core.AgentEvent>, move ev: sanguine.core.AgentEvent) {

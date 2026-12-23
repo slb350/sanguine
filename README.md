@@ -24,14 +24,14 @@ Modern AI coding agent harnesses spend most of their time juggling concurrent st
 
 ## Highlights (Milestone 1)
 
-- **Multi-provider streaming:** Anthropic Messages (with adaptive thinking + `output_config.effort`, signed thinking replay, prompt-cache breakpoints, and base64 image hydration), OpenAI Chat Completions, OpenRouter, and local inference servers (Strata, oMLX, llama.cpp, Ollama) with custom per-model `extra_body` fields (`chat_template_kwargs`, `samplingParams`), exact `provider/model:thinking` fail-closed selectors, strict mid-session pinning, and **zero artificial `max_tokens` caps**.
+- **Multi-provider streaming:** Anthropic Messages (with adaptive thinking + `output_config.effort`, signed thinking replay, prompt-cache breakpoints, and base64 image hydration), OpenAI Chat Completions, Google Gemini 4 (`GEMINI_API_KEY`), OpenRouter, Kimi/Z.ai coding plans, and local inference servers (Strata, oMLX, llama.cpp, Ollama — probed & cached via `sanguine models refresh`) with custom per-model `extra_body` fields (`chat_template_kwargs`, `samplingParams`), exact `provider/model:thinking` fail-closed selectors, configurable `max_steps_per_turn`, strict mid-session pinning, and **zero artificial `max_tokens` caps**.
 - **Three execution modes:**
   - `auto` *(default)* — frictionless autonomous daily-driver execution
   - `sdd` — Spec-Driven Development + software-factory mode (multi-process orchestration lands in Milestone 4)
   - `manual` — interactive `[y] once / [a] session / [n/Esc] deny` confirmation gate before mutating tools (`write`, `edit`, `bash`), enforceable immediately mid-turn via `/mode manual`
 - **Multimodal core tools:** `read` (text ranges + PNG/JPEG/WebP base64 image attachment), `write` & `edit` (atomic, symlink- and mode-preserving, powered by Blood's `pkg/diff`), `bash` (secret-stripped `pkg/pty` with `PAGER=cat`, idle-stall timeout, `>32 KiB` artifact spilling, and `SIGTERM -> SIGKILL` process-group `Esc` kill), `grep` (`.gitignore`-aware `pkg/regex` + `pkg/walk` with `CancelToken`), and `find`.
 - **Tree-structured `.jsonl` sessions:** Project-scoped branchable session history (`--continue` / `--session ID`) with byte-level UTF-8 truncated-tail crash recovery, interactive `/tree` navigation, and live `/context` token-budget HUD.
-- **Inline-first + fullscreen TUI:** Default inline mode (`pkg/tui` `alt_screen: false`) with `Ctrl+F` switching cleanly into real `alt_screen` fullscreen, virtualized `tui.VList` scrolling (`PgUp`/`PgDn`), Kitty keyboard protocol + bracketed paste support, mid-turn steering/follow-up queueing, and instant `Esc` cancellation.
+- **Inline-first + fullscreen TUI:** Default inline mode (`pkg/tui` `alt_screen: false`) flushing completed turns cleanly into native terminal scrollback, `Ctrl+F` switching cleanly into real `alt_screen` fullscreen, virtualized `tui.VList` scrolling (`PgUp`/`PgDn`), slash commands (`/context`, `/tree`, `/model`, `/mode`, `/fullscreen`, `/help`, `/quit`), Kitty keyboard protocol + bracketed paste support, mid-turn steering/follow-up queueing, and instant `Esc` cancellation.
 
 ## Roadmap
 
@@ -59,12 +59,13 @@ blood build sanguine.cli.main -o ./target/sanguine
 ### Run
 
 ```sh
-export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / OPENROUTER_API_KEY
+export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY / KIMI_API_KEY / ZAI_API_KEY
 ./target/sanguine                   # inline interactive TUI (auto mode)
 ./target/sanguine --mode manual     # explicit approval before mutating tools
 ./target/sanguine --mode sdd        # spec-driven development mode
 ./target/sanguine -p "inspect README.md"
 ./target/sanguine models list
+./target/sanguine models refresh    # refresh OpenRouter + local OpenAI-compatible servers
 ```
 
 ## Workspace Architecture

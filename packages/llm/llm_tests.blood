@@ -379,40 +379,71 @@ test "sse parser caps event buffers at 4 MiB, emits overflow error, and recovers
     assert errs2.len() == 2
     assert errs2[0].event_type == "error" && errs2[0].data.contains("sse_overflow")
     assert errs2[1].event_type == "message" && errs2[1].data == "ok_after_multiline"
+    // Invalid UTF-8 bytes in `event:` expand 3x under lossy decode and must still honor 4 MiB cap
+    let p3 = sanguine.llm.SseParser.new()
+    let bad_ev = std.bytes.Bytes.with_capacity(65_536)
+    for _ in 0..65_536u64 {
+        bad_ev.push_byte(0xffu8)
+    }
+    let errs3: Vec<sanguine.llm.SseEvent> = []
+    let _ = p3.feed(b"event: ")
+    // 25 * 64 KiB = 1.6 MiB raw bytes -> 4.8 MiB after 3x U+FFFD lossy expansion (> 4 MiB)
+    for _ in 0..25u64 {
+        let evs = p3.feed(bad_ev.view_of())
+        for ev in move evs { errs3.push(move ev) }
+    }
+    let after_ev = p3.feed(b"\n\ndata: ok_after_bad_event\n\n")
+    for ev in move after_ev { errs3.push(move ev) }
+    assert errs3.len() == 2
+    assert errs3[0].event_type == "error" && errs3[0].data.contains("sse_overflow")
+    assert errs3[1].event_type == "message" && errs3[1].data == "ok_after_bad_event"
 }
 
-test "builtin model registry includes google gemini-4, zai glm-5.3-flash, and coding-plan endpoints" {
+test "builtin model registry matches official Gemini 4, Z.ai GLM-5, and Kimi coding-plan specs" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
 
-    let (gc, gc_lvl) = reg.resolve("google/gemini-4-carbon:xhigh")?
+    let (gc, gc_lvl) = reg.resolve("google/gemini-4-carbon:high")?
     assert gc.provider == "google" && gc.id == "gemini-4-carbon" && gc.kind == .OpenAiChat
     assert gc.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
-    assert gc.n_ctx == 1_000_000 && gc.max_output_tokens == 65_536 && gc.supports_images
-    assert gc.api_key_env == "GEMINI_API_KEY" && gc_lvl == .XHigh
-    assert gc.supports_thinking(.Off) && gc.supports_thinking(.Minimal) && gc.supports_thinking(.Max)
+    assert gc.n_ctx == 1_048_576 && gc.max_output_tokens == 65_536 && gc.supports_images
+    assert gc.api_key_env == "GEMINI_API_KEY" && gc_lvl == .High
+    assert gc.supports_thinking(.Low) && gc.supports_thinking(.Medium) && gc.supports_thinking(.High)
+    assert !gc.supports_thinking(.Off) && !gc.supports_thinking(.XHigh) && !gc.supports_thinking(.Max)
+    assert (try reg.resolve("google/gemini-4-carbon:xhigh")) is .Err
+    assert (try reg.resolve("google/gemini-4-carbon:off")) is .Err
 
-    let (gf, gf_lvl) = reg.resolve("google/gemini-4-flash:low")?
-    assert gf.provider == "google" && gf.id == "gemini-4-flash" && gf.kind == .OpenAiChat
-    assert gf.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
-    assert gf.n_ctx == 1_000_000 && gf.max_output_tokens == 65_536 && gf.supports_images
-    assert gf.api_key_env == "GEMINI_API_KEY" && gf_lvl == .Low
-    assert gf.supports_thinking(.Off) && gf.supports_thinking(.Minimal) && gf.supports_thinking(.Max)
+    let (gn, gn_lvl) = reg.resolve("google/gemini-4-neon:xhigh")?
+    assert gn.provider == "google" && gn.id == "gemini-4-neon" && gn.n_ctx == 1_048_576 && gn_lvl == .XHigh
+    assert gn.supports_thinking(.Low) && gn.supports_thinking(.XHigh) && !gn.supports_thinking(.Off) && !gn.supports_thinking(.Max)
 
-    let (zf, zf_lvl) = reg.resolve("zai/glm-5.3-flash:off")?
+    let (gh, gh_lvl) = reg.resolve("google/gemini-4-hydrogen:low")?
+    assert gh.provider == "google" && gh.id == "gemini-4-hydrogen" && gh.kind == .OpenAiChat
+    assert gh.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"
+    assert gh.n_ctx == 1_048_576 && gh.max_output_tokens == 65_536 && gh.supports_images
+    assert gh.api_key_env == "GEMINI_API_KEY" && gh_lvl == .Low
+    assert gh.supports_thinking(.XHigh) && !gh.supports_thinking(.Off) && !gh.supports_thinking(.Max)
+    assert (try reg.resolve("google/gemini-4-flash:low")) is .Err
+
+    let (zf, zf_lvl) = reg.resolve("zai/glm-5.3-flash:high")?
     assert zf.provider == "zai" && zf.id == "glm-5.3-flash" && zf.kind == .OpenAiChat
     assert zf.base_url == "https://api.z.ai/api/coding/paas/v4"
-    assert zf.n_ctx == 200_000 && zf.max_output_tokens == 64_000 && zf.supports_images
-    assert zf.api_key_env == "ZAI_API_KEY" && zf_lvl == .Off
-    assert zf.supports_thinking(.High) && zf.supports_thinking(.Max) && !zf.supports_thinking(.Minimal)
-    assert (try reg.resolve("zai/glm-5.3-flash:minimal")) is .Err
+    assert zf.n_ctx == 1_048_576 && zf.max_output_tokens == 131_072 && zf.supports_images
+    assert zf.api_key_env == "ZAI_API_KEY" && zf_lvl == .High
+    assert zf.supports_thinking(.Low) && zf.supports_thinking(.High) && zf.supports_thinking(.Max)
+    assert !zf.supports_thinking(.Off) && !zf.supports_thinking(.Minimal)
+    assert (try reg.resolve("zai/glm-5.3-flash:off")) is .Err
 
-    let (k1, _) = reg.resolve("kimi-coding/k3.1-pro:high")?
-    let (k2, _) = reg.resolve("kimi-coding/k3.2-flash:high")?
-    assert k1.base_url == "https://api.kimi.com/coding/v1"
-    assert k2.base_url == "https://api.kimi.com/coding/v1"
-
-    let (z54, _) = reg.resolve("zai/glm-5.4:high")?
+    let (z54, _) = reg.resolve("zai/glm-5.4:max")?
     assert z54.base_url == "https://api.z.ai/api/coding/paas/v4"
+    assert z54.n_ctx == 1_048_576 && z54.max_output_tokens == 131_072
+    assert z54.supports_thinking(.Low) && z54.supports_thinking(.High) && z54.supports_thinking(.Max) && !z54.supports_thinking(.Off)
+
+    let (k1, k1_lvl) = reg.resolve("kimi-coding/k3.1-pro:max")?
+    let (k2, _) = reg.resolve("kimi-coding/k3.2-flash:low")?
+    assert k1.base_url == "https://api.kimi.ai/coding/v1" && k1_lvl == .Max
+    assert k2.base_url == "https://api.kimi.ai/coding/v1"
+    assert k1.supports_thinking(.Low) && k1.supports_thinking(.High) && k1.supports_thinking(.Max)
+    assert !k1.supports_thinking(.Off) && !k1.supports_thinking(.Medium) && !k1.supports_thinking(.XHigh)
 }
 
 test "toml config parses max_steps_per_turn and rejects non-positive or non-integer values" {

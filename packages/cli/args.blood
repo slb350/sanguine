@@ -14,6 +14,7 @@ pub enum CliCommand {
         model: Option<str>
         mode: Option<sanguine.core.ExecutionMode>
         session_id: Option<str>
+        continue_last: bool = false
     }
     ModelsList
     ModelsRefresh
@@ -45,10 +46,10 @@ priv fn join_words(words: [str]) -> str {
 pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     if argv.len() >= 1 {
         let first = argv[0]
-        if first == "-h" || first == "--help" || first == "help" {
+        if first == "-h" || first == "--help" || (first == "help" && argv.len() == 1) {
             return .Help
         }
-        if first == "-V" || first == "--version" || first == "version" {
+        if first == "-V" || first == "--version" || (first == "version" && argv.len() == 1) {
             return .Version
         }
         if first == "doctor" {
@@ -83,10 +84,21 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     let session_id: Option<str> = .None
     let continue_last = false
     let prompt_parts: Vec<str> = []
+    let after_dd = false
 
     let i: u64 = 0
     while i < argv.len() {
         let a = argv[i]
+        if after_dd {
+            prompt_parts.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
         if a == "--fullscreen" {
             fullscreen = true
             i += 1
@@ -135,7 +147,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     }
 
     if !prompt_parts.is_empty() {
-        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id }
+        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id, continue_last }
     }
     .Interactive { model, mode, fullscreen, session_id, continue_last }
 }

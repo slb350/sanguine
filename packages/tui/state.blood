@@ -49,6 +49,7 @@ pub enum InputSubmitAction {
 pub enum UiMsg {
     AgentEv { ev: sanguine.core.AgentEvent }
     RequestApproval { tool_name: str, args_preview: str }
+    WorkerIdle
     ToggleFullscreen
     CloseOverlay
     SelectTreeNode { id: str }
@@ -96,7 +97,11 @@ pub struct AppState {
     pub model_picker_idx: u64
     pub tree_picker_idx: u64
     pub flushed_transcript_count: u64 = 0
+    pub flushed_display_line_count: u64 = 0
+    pub configured_inline_rows: u16 = 16u16
+    pub last_inline_rows: u16 = 16u16
     pub pending_quit: bool = false
+    pub pending_unknown_slash: bool = false
 }
 
 pub fn AppState.new(
@@ -140,7 +145,11 @@ pub fn AppState.new(
         model_picker_idx: 0,
         tree_picker_idx: 0,
         flushed_transcript_count: 0,
+        flushed_display_line_count: 0,
+        configured_inline_rows: 16u16,
+        last_inline_rows: 16u16,
         pending_quit: false,
+        pending_unknown_slash: false,
     }
 }
 
@@ -219,6 +228,14 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             s.live_thinking.push_str(sanitize_display_text(text))
         }
         .ToolCallStart { name, args_json, .. } => {
+            // Preserve chronological order: flush any assistant preamble emitted before this tool call
+            if s.live_text.len() > 0 {
+                let pre = s.live_text.to_str() ?? ""
+                if !pre.trim().is_empty() {
+                    s.push_transcript_line("assistant", pre)
+                }
+                s.live_text.clear()
+            }
             let cname = sanitize_display_text(name)
             let cargs = sanitize_display_text(args_json)
             let cut = utf8_floor_boundary(cargs, 120)
@@ -330,10 +347,30 @@ pub fn filter_models_fuzzy(models: [str], query: str) -> Vec<str> {
     out
 }
 
+priv fn is_slash_command_candidate(trimmed: str) -> bool {
+    if !trimmed.starts_with("/") || trimmed.len() <= 1 {
+        return false
+    }
+    let first_end = trimmed.len()
+    for i in 1..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
+            first_end = i
+            break
+        }
+        // A second `/` inside the first token (e.g. `/Users/...`, `/tmp/a.log`, `//...`) is a path/comment, not a command
+        if b == '/' {
+            return false
+        }
+    }
+    first_end > 1
+}
+
 pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     s.pending_quit = false
+    s.pending_unknown_slash = false
     let cmd = raw.trim()
-    if !cmd.starts_with("/") {
+    if !is_slash_command_candidate(cmd) {
         return false
     }
     if cmd == "/context" {
@@ -383,6 +420,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         s.pending_quit = true
         return true
     }
+    s.pending_unknown_slash = true
     s.status_notice = "unknown command: ${sanitize_display_text(cmd)} (try /help)"
     true
 }
@@ -400,6 +438,7 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
         return .SlashHandled
     }
     if s.busy {
+        s.push_transcript_line("user", trimmed)
         if as_followup {
             s.queued_followups.push(trimmed.clone())
             return .QueueFollowUp { text: trimmed }

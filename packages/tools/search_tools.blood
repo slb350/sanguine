@@ -5,6 +5,15 @@ priv const MAX_GREP_LINE_BYTES: u64 = 512
 priv const MAX_FIND_RESULTS: u64 = 500
 priv const MAX_GREP_FILE_BYTES: u64 = 2_097_152
 
+priv enum GlobAtom {
+    Literal { ch: u32 }
+    AnyChar
+    Star
+    DoubleStar
+    DoubleStarSlash
+    Class { negated: bool, chars: Vec<u32>, ranges: Vec<(u32, u32)> }
+}
+
 priv fn to_scalars(s: str) -> Vec<u32> {
     let out: Vec<u32> = []
     for c: u32 in std.text.chars(s) {
@@ -22,60 +31,253 @@ priv fn make_bool_row(len: u64) -> Vec<bool> {
     row
 }
 
-priv fn glob_match(pat: str, text: str) -> bool {
-    let p = to_scalars(pat)
-    let t = to_scalars(text)
-    let m = p.len()
-    let n = t.len()
-    let dp0 = make_bool_row(n + 1)
-    let dp1 = make_bool_row(n + 1)
-    let dp2 = make_bool_row(n + 1)
-    let dp3 = make_bool_row(n + 1)
-    dp0[0] = true
-    for i in 0..m {
-        // Support `**/` matching zero directories at the start or after `/`
-        if i + 3 <= m && (i == 0 || p[i - 1] == 47u32)
-            && p[i] == 42u32 && p[i + 1] == 42u32 && p[i + 2] == 47u32 {
-            for j in 0..n + 1 {
-                if dp0[j] {
-                    dp3[j] = true
+priv fn expand_braces(pat: str) -> Vec<str> {
+    let variants: Vec<str> = [pat.clone()]
+    let rounds: u64 = 0
+    while rounds < 8 {
+        rounds += 1
+        let expanded_any = false
+        let next: Vec<str> = []
+        for cur in move variants {
+            let open_pos: Option<u64> = .None
+            let close_pos: Option<u64> = .None
+            let depth: u64 = 0
+            let i: u64 = 0
+            while i < cur.len() {
+                let b = cur.byte(i)
+                if b == '\\' && i + 1 < cur.len() {
+                    i += 2
+                    continue
                 }
+                if b == '{' {
+                    if depth == 0 && open_pos is .None {
+                        open_pos = .Some(i)
+                    }
+                    depth += 1
+                } else if b == '}' && depth > 0 {
+                    depth -= 1
+                    if depth == 0 && open_pos is .Some(_) {
+                        close_pos = .Some(i)
+                        break
+                    }
+                }
+                i += 1
+            }
+            if open_pos is .Some(op) && close_pos is .Some(cp) && next.len() < 64 {
+                let inner = cur[op + 1..cp]
+                let alts: Vec<str> = []
+                let seg_start: u64 = 0
+                let d2: u64 = 0
+                let j: u64 = 0
+                while j < inner.len() {
+                    let b = inner.byte(j)
+                    if b == '\\' && j + 1 < inner.len() {
+                        j += 2
+                        continue
+                    }
+                    if b == '{' { d2 += 1 }
+                    else if b == '}' && d2 > 0 { d2 -= 1 }
+                    else if b == ',' && d2 == 0 {
+                        alts.push(inner[seg_start..j].clone())
+                        seg_start = j + 1
+                    }
+                    j += 1
+                }
+                alts.push(inner[seg_start..inner.len()].clone())
+                if alts.len() >= 2 {
+                    let prefix = cur[0..op]
+                    let suffix = cur[cp + 1..cur.len()]
+                    for alt in move alts {
+                        if next.len() < 64 {
+                            next.push("${prefix}${alt}${suffix}")
+                        }
+                    }
+                    expanded_any = true
+                    continue
+                }
+            }
+            if next.len() < 64 {
+                next.push(cur)
             }
         }
-        let pc = p[i]
-        if pc == 42u32 {
-            let seen = false
-            for j in 0..n + 1 {
-                if dp0[j] {
-                    seen = true
-                }
-                if seen {
-                    dp1[j] = true
-                }
-            }
-        } else if pc == 63u32 {
-            for j in 0..n {
-                if dp0[j] {
-                    dp1[j + 1] = true
-                }
-            }
-        } else {
-            for j in 0..n {
-                if dp0[j] && t[j] == pc {
-                    dp1[j + 1] = true
-                }
-            }
+        variants = move next
+        if !expanded_any {
+            break
         }
-        let recycled = move dp0
-        for j in 0..n + 1 {
-            recycled[j] = false
-        }
-        dp0 = move dp1
-        dp1 = move dp2
-        dp2 = move dp3
-        dp3 = move recycled
     }
-    dp0[n]
+    variants
+}
+
+priv fn parse_glob_atoms(pat: str) -> Vec<GlobAtom> {
+    let p = to_scalars(pat)
+    let m = p.len()
+    let atoms: Vec<GlobAtom> = []
+    let i: u64 = 0
+    while i < m {
+        let c = p[i]
+        if c == 92u32 && i + 1 < m {
+            atoms.push(.Literal { ch: p[i + 1] })
+            i += 2
+            continue
+        }
+        if c == 42u32 && i + 1 < m && p[i + 1] == 42u32 {
+            let at_seg_start = i == 0 || p[i - 1] == 47u32
+            let k = i + 2
+            while k < m && p[k] == 42u32 {
+                k += 1
+            }
+            if at_seg_start && k < m && p[k] == 47u32 {
+                atoms.push(.DoubleStarSlash)
+                i = k + 1
+            } else {
+                atoms.push(.DoubleStar)
+                i = k
+            }
+            continue
+        }
+        if c == 42u32 {
+            atoms.push(.Star)
+            i += 1
+            continue
+        }
+        if c == 63u32 {
+            atoms.push(.AnyChar)
+            i += 1
+            continue
+        }
+        if c == 91u32 {
+            let j = i + 1
+            let negated = false
+            if j < m && (p[j] == 33u32 || p[j] == 94u32) {
+                negated = true
+                j += 1
+            }
+            let chars: Vec<u32> = []
+            let ranges: Vec<(u32, u32)> = []
+            let found_close = false
+            let first = true
+            while j < m {
+                if !first && p[j] == 93u32 {
+                    found_close = true
+                    j += 1
+                    break
+                }
+                first = false
+                let ch = p[j]
+                if j + 2 < m && p[j + 1] == 45u32 && p[j + 2] != 93u32 {
+                    ranges.push((ch, p[j + 2]))
+                    j += 3
+                } else {
+                    chars.push(ch)
+                    j += 1
+                }
+            }
+            if found_close {
+                atoms.push(.Class { negated, chars, ranges })
+                i = j
+                continue
+            }
+        }
+        atoms.push(.Literal { ch: c })
+        i += 1
+    }
+    atoms
+}
+
+priv fn class_matches(negated: bool, chars: [u32], ranges: [(u32, u32)], ch: u32) -> bool {
+    let hit_char = for x in chars {
+        if x == ch { break true }
+    } else {
+        false
+    }
+    let hit = if hit_char {
+        true
+    } else {
+        for r in ranges {
+            if ch >= r.0 && ch <= r.1 { break true }
+        } else {
+            false
+        }
+    }
+    if negated { !hit } else { hit }
+}
+
+priv fn glob_match_single(pat: str, t: [u32]) -> bool {
+    let atoms = parse_glob_atoms(pat)
+    let n = t.len()
+    let dp = make_bool_row(n + 1)
+    let next = make_bool_row(n + 1)
+    dp[0] = true
+    for atom in atoms {
+        for j in 0..n + 1 {
+            next[j] = false
+        }
+        match atom {
+            .DoubleStarSlash => {
+                let active = false
+                for j in 0..n + 1 {
+                    if dp[j] {
+                        next[j] = true
+                        active = true
+                    }
+                    if active && j < n && t[j] == 47u32 {
+                        next[j + 1] = true
+                    }
+                }
+            }
+            .DoubleStar => {
+                let seen = false
+                for j in 0..n + 1 {
+                    if dp[j] { seen = true }
+                    if seen { next[j] = true }
+                }
+            }
+            .Star => {
+                let seen = false
+                for j in 0..n + 1 {
+                    if dp[j] { seen = true }
+                    if seen { next[j] = true }
+                    if j < n && t[j] == 47u32 { seen = false }
+                }
+            }
+            .AnyChar => {
+                for j in 0..n {
+                    if dp[j] && t[j] != 47u32 {
+                        next[j + 1] = true
+                    }
+                }
+            }
+            .Class { negated, chars, ranges } => {
+                for j in 0..n {
+                    if dp[j] && t[j] != 47u32 && class_matches(negated, chars.view_of(), ranges.view_of(), t[j]) {
+                        next[j + 1] = true
+                    }
+                }
+            }
+            .Literal { ch } => {
+                for j in 0..n {
+                    if dp[j] && t[j] == ch {
+                        next[j + 1] = true
+                    }
+                }
+            }
+        }
+        let tmp = move dp
+        dp = move next
+        next = move tmp
+    }
+    dp[n]
+}
+
+priv fn glob_match(pat: str, text: str) -> bool {
+    let t = to_scalars(text)
+    let variants = expand_braces(pat)
+    for v in variants {
+        if glob_match_single(v, t.view_of()) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn references_dot_segment(s: str) -> bool {
@@ -86,6 +288,26 @@ priv fn references_dot_segment(s: str) -> bool {
         }
     }
     false
+}
+
+priv fn path_has_hidden_segment(cwd: str, rel_root: str, root: str) -> bool {
+    if !rel_root.starts_with("/") {
+        return references_dot_segment(rel_root)
+    }
+    let norm_cwd = std.path.normalize(cwd)
+    if root == norm_cwd {
+        return false
+    }
+    let prefix = if norm_cwd == "/" { "/" } else { "${norm_cwd}/" }
+    if root.starts_with(prefix) {
+        return references_dot_segment(root[prefix.len()..root.len()])
+    }
+    let parts = root.split("/")
+    if parts.is_empty() {
+        return false
+    }
+    let last = parts[parts.len() - 1]
+    last.starts_with(".") && last != "." && last != ".."
 }
 
 pub fn run_grep(
@@ -116,9 +338,10 @@ pub fn run_grep(
     let .Ok(matcher) = move matcher_res else {
         return sanguine.core.ToolOutput.error("grep: invalid regex pattern `$pat`")
     }
+    let allow_hidden = include_hidden || path_has_hidden_segment(cwd, rel_root, root)
     let opts = walk.Options.new([root])
     opts.gitignore = .Always
-    opts.hidden = include_hidden || references_dot_segment(rel_root)
+    opts.hidden = allow_hidden
     let w = walk.Walk.new(opts)
     let out = std.bytes.Bytes.new()
     let hits: u64 = 0
@@ -190,9 +413,10 @@ pub fn run_find(
     if !exists {
         return sanguine.core.ToolOutput.error("find: path does not exist: `$root`")
     }
+    let allow_hidden = include_hidden || path_has_hidden_segment(cwd, rel_root, root) || references_dot_segment(pat)
     let opts = walk.Options.new([root])
     opts.gitignore = .Always
-    opts.hidden = include_hidden || references_dot_segment(rel_root) || references_dot_segment(pat)
+    opts.hidden = allow_hidden
     let w = walk.Walk.new(opts)
     let out = std.bytes.Bytes.new()
     let count: u64 = 0

@@ -23,11 +23,57 @@ priv fn slug_hash(s: str) -> u64 {
 }
 
 pub fn format_wall_session_id(wall_ns: i64) -> str {
-    let dt = std.time.utc(std.time.Timestamp { ns: wall_ns })
+    let clamped = if wall_ns < 0i64 { 0i64 } else { wall_ns }
+    let dt = std.time.utc(std.time.Timestamp { ns: clamped })
     let base = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
     let nanos = std.time.format_civil(dt, "%N")
-    let ms = if nanos.len() >= 3 { nanos[0..3].clone() } else { "000" }
-    "session-${base}-${ms}"
+    let sub = if nanos.len() >= 9 { nanos[0..9].clone() } else { "000000000" }
+    "session-${base}-${sub}"
+}
+
+pub fn redact_url_userinfo(url: str) -> str {
+    let scheme_idx: Option<u64> = .None
+    if url.len() >= 3 {
+        for i in 0..url.len() - 2 {
+            if url.byte(i) == ':' && url.byte(i + 1) == '/' && url.byte(i + 2) == '/' {
+                scheme_idx = .Some(i + 3)
+                break
+            }
+        }
+    }
+    let .Some(auth_start) = scheme_idx else {
+        return url.clone()
+    }
+    let auth_end = url.len()
+    for i in auth_start..url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            auth_end = i
+            break
+        }
+    }
+    let at_pos: Option<u64> = .None
+    for i in auth_start..auth_end {
+        if url.byte(i) == '@' {
+            at_pos = .Some(i)
+        }
+    }
+    if at_pos is .Some(at) {
+        return "${url[0..auth_start]}***${url[at..url.len()]}"
+    }
+    url.clone()
+}
+
+pub fn format_local_refresh_error(raw: str, secret: str) -> str {
+    let clean = terminal.sanitize(sanguine.agent.redact_secret(raw, secret))
+    if clean.len() <= 256 {
+        return clean
+    }
+    let cut: u64 = 256
+    while cut > 0 && (clean.byte(cut) & 0xc0u8) == 0x80u8 {
+        cut -= 1
+    }
+    "${clean[0..cut]}...[truncated]"
 }
 
 priv fn trim_trailing_slashes(s: str) -> str {
@@ -96,6 +142,7 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     out.push_str("  credentials (redacted):\n")
     out.push_str("    ANTHROPIC_API_KEY:  ${check_env_status("ANTHROPIC_API_KEY")}\n")
     out.push_str("    OPENAI_API_KEY:     ${check_env_status("OPENAI_API_KEY")}\n")
+    out.push_str("    GEMINI_API_KEY:     ${check_env_status("GEMINI_API_KEY")}\n")
     out.push_str("    OPENROUTER_API_KEY: ${check_env_status("OPENROUTER_API_KEY")}\n")
     out.push_str("    KIMI_API_KEY:       ${check_env_status("KIMI_API_KEY")}\n")
     out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
@@ -376,22 +423,39 @@ pub fn refresh_local_providers(
             continue
         }
         let headers: Vec<sanguine.llm.HttpHeader> = []
+        let resolved_key = ""
         if !p.api_key_cmd.is_empty() {
-            if (try sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })) is .Ok(sec) {
-                let k = sec.expose().to_owned()
-                if !k.is_empty() {
-                    headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+            let kres = try sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })
+            match move kres {
+                .Ok(sec) => {
+                    let k = sec.expose().to_owned()
+                    if !k.is_empty() {
+                        resolved_key = k.clone()
+                        headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+                    }
+                }
+                .Err(ae) => {
+                    let ae_msg = format_local_refresh_error(std.text.show(ae), "")
+                    write_stderr("sanguine: warning: credential command failed for local provider `${p.name}`: $ae_msg")
                 }
             }
         } else if !p.api_key_env.is_empty() {
-            if (try sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })) is .Ok(sec) {
-                let k = sec.expose().to_owned()
-                if !k.is_empty() {
-                    headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+            let kres = try sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })
+            match move kres {
+                .Ok(sec) => {
+                    let k = sec.expose().to_owned()
+                    if !k.is_empty() {
+                        resolved_key = k.clone()
+                        headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $k" })
+                    }
+                }
+                .Err(_) => {
+                    write_stderr("sanguine: warning: env var `${p.api_key_env}` unset for local provider `${p.name}`; probing without auth")
                 }
             }
         }
         let url = "${base_trimmed}/models"
+        let safe_url = redact_url_userinfo(url)
         let res = try sanguine.curl.fetch_json(url, headers, 5_000)
         match move res {
             .Ok(json) => {
@@ -408,12 +472,13 @@ pub fn refresh_local_providers(
                         }
                     }
                     .Err(_) => {
-                        write_stderr("sanguine: warning: local provider `${p.name}` ($url) returned unexpected JSON format")
+                        write_stderr("sanguine: warning: local provider `${p.name}` ($safe_url) returned unexpected JSON format")
                     }
                 }
             }
             .Err(e) => {
-                write_stderr("sanguine: warning: unable to probe local provider `${p.name}` ($url): ${std.text.show(e)}")
+                let safe_err = format_local_refresh_error(std.text.show(e), resolved_key)
+                write_stderr("sanguine: warning: unable to probe local provider `${p.name}` ($safe_url): $safe_err")
             }
         }
     }
@@ -523,7 +588,7 @@ pub fn main() -> u8 {
                     }
                     exit_code
                 }
-                .Print { prompt, model, mode, session_id } => {
+                .Print { prompt, model, mode, session_id, continue_last } => {
                     let loaded = try load_config_and_registry()
                     let .Ok((cfg, reg)) = move loaded else {
                         write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
@@ -542,13 +607,17 @@ pub fn main() -> u8 {
                     }
                     let req_sid: Option<str> = match session_id {
                         .Some(id) => .Some(id)
-                        .None => .Some(format_wall_session_id(std.time.wall_ns()))
+                        .None => if continue_last {
+                            .None
+                        } else {
+                            .Some(format_wall_session_id(std.time.wall_ns()))
+                        }
                     }
                     let sess_res = try open_or_resume_session(
                         sessions_dir,
                         cwd,
                         req_sid,
-                        false,
+                        continue_last,
                         move spec,
                         lvl,
                         mode,

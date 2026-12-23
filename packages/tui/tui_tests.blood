@@ -281,47 +281,85 @@ test "/quit and /exit exit cleanly and unknown slash commands are rejected local
     assert out_u == .Redraw
     assert st_u2.status_notice == "unknown command: /typo (try /help)"
     assert st_u2.transcript.is_empty()
+    // Unknown command preserves the user's input so they can fix the typo instead of losing text
+    assert st_u2.input.text() == "/typo"
+
+    // Prompts starting with POSIX paths (containing a second `/`) are NOT rejected as slash commands
+    let st_path = sample_state()
+    let _ = st_path.input.paste("/tmp/app.log why does this fail")
+    let out_p = sanguine.tui.handle_terminal_event(
+        mut st_path,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_p is .StartTurn { text: "/tmp/app.log why does this fail" }
+    assert st_path.input.text() == ""
+    assert st_path.transcript.len() == 1
 }
 
-test "take_unflushed_inline_turns flushes newly completed turns once, sanitizes ANSI, and retains full transcript for Ctrl+F" {
+test "inline transition erases stale viewport, avoids duplicate inline render, flushes fullscreen exit, and preserves tool ordering" {
     let st = sample_state()
     assert st.flushed_transcript_count == 0
     assert sanguine.tui.take_unflushed_inline_turns(mut st) == ""
 
+    // Tool ordering: assistant text before ToolCallStart is recorded BEFORE the tool result
     st.push_transcript_line("user", "first prompt")
-    st.push_transcript_line("assistant", "hello **world**\nsecond line")
-    let chunk1 = sanguine.tui.take_unflushed_inline_turns(mut st)
-    assert chunk1.contains("[user] first prompt")
-    assert chunk1.contains("[assistant]") && chunk1.contains("hello") && chunk1.contains("world") && chunk1.contains("second line")
-    assert chunk1.ends_with("\n")
-    for line in chunk1.split("\n") {
-        assert !terminal.has_term_hazard(line)
-    }
-    assert st.flushed_transcript_count == 2
+    st.apply_agent_event(.TextDelta { text: "Checking file first." })
+    st.apply_agent_event(.ToolCallStart { id: "t1", name: "read", args_json: "{\"path\":\"a.txt\"}" })
+    st.apply_agent_event(.ToolCallEnd { id: "t1", name: "read", is_error: false, diff_preview: .None })
+    st.apply_agent_event(.TextDelta { text: "All done!" })
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert st.transcript.len() == 4
+    assert st.transcript[1].role == "assistant" && st.transcript[1].body.contains("Checking file first.")
+    assert st.transcript[2].role == "tool"
+    assert st.transcript[3].role == "assistant" && st.transcript[3].body.contains("All done!")
 
-    // Subsequent call without new items returns empty string (no duplicate flushing)
-    assert sanguine.tui.take_unflushed_inline_turns(mut st) == ""
+    // Inline transition output erases the n-row inline viewport before printing sanitized turns
+    let seq = sanguine.tui.erase_inline_region_seq(16u16)
+    assert seq == "\r\u{1b}[16A\u{1b}[J"
+    let flushed = sanguine.tui.format_inline_transition_output(mut st, .InlineTurnFlush { erase_rows: 16u16 })
+    assert flushed.starts_with("\r\u{1b}[16A\u{1b}[J")
+    assert flushed.contains("[user] first prompt")
+    assert flushed.contains("Checking file first.") && flushed.contains("All done!")
+    assert st.flushed_transcript_count == 4 && st.flushed_display_line_count == st.display_lines.len()
 
-    // Even raw unsanitized ANSI sequences pushed directly into transcript are sanitized on flush
-    st.transcript.push(sanguine.tui.TranscriptItem {
-        role: "tool",
-        body: "\x1b]52;c;SGVsbG8=\x07\x1b[2Jsafe_tool_line",
-        collapsed: false,
-    })
-    let chunk2 = sanguine.tui.take_unflushed_inline_turns(mut st)
-    assert !chunk2.contains("first prompt")
-    assert chunk2.contains("[tool]") && chunk2.contains("safe_tool_line")
-    assert !chunk2.contains("SGVsbG8=") && chunk2.ends_with("\n")
-    for line in chunk2.split("\n") {
-        assert !terminal.has_term_hazard(line)
-    }
-    assert st.flushed_transcript_count == 3
+    // Inline draw_frame MUST NOT re-render already-flushed turns (no duplication below scrollback!)
+    let app_inline = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 16u16)
+    let _ = app_inline.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    let inline_screen = app_inline.text()
+    assert !inline_screen.contains("first prompt") && !inline_screen.contains("All done!")
 
-    // Full history remains retained in st.transcript for Ctrl+F fullscreen mode
-    assert st.transcript.len() == 3
+    // Ctrl+F fullscreen STILL shows full history from turn 1
     let _ = sanguine.tui.handle_msg(mut st, .ToggleFullscreen)
     assert st.fullscreen
-    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
-    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
-    assert app.text().contains("first prompt")
+    let app_full = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    let _ = app_full.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app_full.text().contains("first prompt") && app_full.text().contains("All done!")
+
+    // Turns completed in fullscreen flush cleanly without erase sequence when leaving fullscreen
+    st.push_transcript_line("user", "fullscreen question")
+    st.push_transcript_line("assistant", "fullscreen answer")
+    let fs_exit = sanguine.tui.format_inline_transition_output(mut st, .FullscreenToInline)
+    assert !fs_exit.starts_with("\r\u{1b}[")
+    assert fs_exit.contains("fullscreen question") && fs_exit.contains("fullscreen answer")
+    assert !fs_exit.contains("first prompt")
+    for line in fs_exit.split("\n") {
+        assert !terminal.has_term_hazard(line)
+    }
+
+    // Queued follow-up while busy records user prompt in transcript so it is not omitted from scrollback
+    st.busy = true
+    let q_act = sanguine.tui.submit_input(mut st, "follow up prompt", true)
+    assert q_act is .QueueFollowUp { text: "follow up prompt" }
+    let q_flushed = sanguine.tui.take_unflushed_inline_turns(mut st)
+    assert q_flushed.contains("follow up prompt")
+
+    // WorkerIdle clears busy cleanly
+    let idle_act = sanguine.tui.handle_msg(mut st, .WorkerIdle)
+    assert idle_act == .Redraw && !st.busy
+
+    // Wall-clock helper uses real epoch ms under Clock.Live (matching engine timestamps)
+    provide { std.sys.Clock.Live } {
+        assert sanguine.agent.wall_now_ms() > 1_700_000_000_000u64
+    }
 }

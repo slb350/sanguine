@@ -27,17 +27,26 @@ test "cli parser joins bare positional prompt words, handles -p with trailing wo
     let models_bare = sanguine.cli.parse_args(["models"])?
     assert models_bare is .ModelsList
 
+    // `help` with trailing words is treated as a prompt, not usage; `--` ends flags; `-c` works on print prompts
+    let help_prompt = sanguine.cli.parse_args(["help", "me", "fix", "the", "build"])?
+    assert help_prompt is .Print { prompt: "help me fix the build", .. }
+    let sep_prompt = sanguine.cli.parse_args(["--", "-v", "explain"])?
+    assert sep_prompt is .Print { prompt: "-v explain", .. }
+    let cont_print = sanguine.cli.parse_args(["-c", "-p", "keep going"])?
+    assert cont_print is .Print { prompt: "keep going", continue_last: true, .. }
+
     assert (try sanguine.cli.parse_args(["doctor", "extra"])) is .Err
     assert (try sanguine.cli.parse_args(["models", "list", "extra"])) is .Err
     assert (try sanguine.cli.parse_args(["models", "refresh", "extra"])) is .Err
 }
 
-test "format_wall_session_id formats UTC wall-clock timestamps chronologically with zero-padded millis" {
-    assert sanguine.cli.format_wall_session_id(0i64) == "session-19700101-000000-000"
-    let early = sanguine.cli.format_wall_session_id(1_797_977_236_005_000_000i64)
-    let late = sanguine.cli.format_wall_session_id(1_797_977_236_123_456_789i64)
-    assert early == "session-20261222-220716-005"
-    assert late == "session-20261222-220716-123"
+test "format_wall_session_id clamps negative timestamps and preserves sub-millisecond uniqueness" {
+    assert sanguine.cli.format_wall_session_id(-500i64) == "session-19700101-000000-000000000"
+    assert sanguine.cli.format_wall_session_id(0i64) == "session-19700101-000000-000000000"
+    let early = sanguine.cli.format_wall_session_id(1_797_977_236_005_000_001i64)
+    let late = sanguine.cli.format_wall_session_id(1_797_977_236_005_000_999i64)
+    assert early == "session-20261222-220716-005000001"
+    assert late == "session-20261222-220716-005000999"
     assert early < late
     assert sanguine.core.is_safe_session_id(early) && sanguine.core.is_safe_session_id(late)
 }
@@ -143,14 +152,25 @@ test "refresh_local_providers probes loopback /models, caches json, and warns no
     }
 }
 
-test "doctor redacts API keys and checks readiness cleanly" {
+test "doctor redacts API keys, lists GEMINI_API_KEY, and local refresh redacts secrets and URL userinfo" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.TestControl.set("ANTHROPIC_API_KEY", "sk-ant-do-not-print-secret")
+        std.sys.Env.TestControl.set("GEMINI_API_KEY", "AIza-secret-gemini-key")
         std.sys.Env.TestControl.set("HOME", "/home/tester")
         let report = sanguine.cli.build_doctor_report()
         assert !report.contains("sk-ant-do-not-print-secret")
+        assert !report.contains("AIza-secret-gemini-key")
         assert report.contains("ANTHROPIC_API_KEY") && report.contains("configured")
+        assert report.contains("GEMINI_API_KEY")
     }
+    assert sanguine.cli.redact_url_userinfo("http://admin:superpass@127.0.0.1:8080/v1/models") == "http://***@127.0.0.1:8080/v1/models"
+    assert sanguine.cli.redact_url_userinfo("http://127.0.0.1:8080/v1/models") == "http://127.0.0.1:8080/v1/models"
+    let huge_body = std.bytes.Bytes.new()
+    huge_body.push_str("unauthorized token sk-local-secret-999 ")
+    for _ in 0..400u64 { huge_body.push_byte('x') }
+    let formatted = sanguine.cli.format_local_refresh_error(huge_body.to_str() ?? "", "sk-local-secret-999")
+    assert !formatted.contains("sk-local-secret-999") && formatted.contains("[REDACTED]")
+    assert formatted.len() <= 270
 }
 
 priv fn loopback_addr() -> std.sys.SocketAddr {
