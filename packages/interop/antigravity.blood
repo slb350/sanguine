@@ -98,17 +98,21 @@ pub fn parse_mcp_json_file(
                         continue
                     }
                     let eager = json_field_bool(fk.view_of(), fv.view_of(), "eager") ?? false
+                    let timeout_ms = json_field_u64(fk.view_of(), fv.view_of(), "timeoutMs")
+                        ?? (json_field_u64(fk.view_of(), fv.view_of(), "timeout_ms") ?? 30_000u64)
                     let url = json_field_str(fk.view_of(), fv.view_of(), "url")
                         ?? (json_field_str(fk.view_of(), fv.view_of(), "serverUrl") ?? "")
                     let cmd = json_field_str(fk.view_of(), fv.view_of(), "command") ?? ""
                     if !url.is_empty() {
                         let bearer_env = json_field_str(fk.view_of(), fv.view_of(), "bearerEnv") ?? ""
                         let oauth_prov = json_field_str(fk.view_of(), fv.view_of(), "oauthProvider")
+                        let headers = json_field_env_pairs(fk.view_of(), fv.view_of(), "headers")
                         out.push(sanguine.core.McpServerSpec {
                             name: sname,
-                            transport: .StreamableHttp { url, bearer_env, oauth_provider: oauth_prov },
+                            transport: .StreamableHttp { url, bearer_env, oauth_provider: oauth_prov, headers },
                             eager,
                             source: source.clone(),
+                            timeout_ms,
                         })
                     } else if !cmd.is_empty() {
                         let args = json_field_str_list(fk.view_of(), fv.view_of(), "args")
@@ -119,6 +123,7 @@ pub fn parse_mcp_json_file(
                             transport: .Stdio { command: cmd, args, env, cwd },
                             eager,
                             source: source.clone(),
+                            timeout_ms,
                         })
                     }
                 }
@@ -138,10 +143,18 @@ priv fn add_inspect_only_file(harness: str, path: str, mut rules: Vec<InspectOnl
 }
 
 /// Strictly read-only discovery of Antigravity / Gemini CLI assets (`~/.gemini/`, `~/.agents/skills/`).
-pub fn discover_antigravity(
+pub fn discover_antigravity_with_repo(
     home: str,
+    repo_root: str,
+    include_repo_skills: bool,
     mut inv: InteropInventory,
 ) needs { std.sys.Fs } {
+    if include_repo_skills && !repo_root.is_empty() {
+        let repo_ag_skills = std.path.join(repo_root, ".agents/skills")
+        if (try std.sys.Fs.exists(repo_ag_skills)).ok() ?? false {
+            inv.skill_dirs.push((repo_ag_skills, "antigravity-repo"))
+        }
+    }
     let mcp_path = std.path.join(home, ".gemini/config/mcp_config.json")
     parse_mcp_json_file(mcp_path, "antigravity", mut inv.mcp_servers, mut inv.warnings)
 
@@ -163,4 +176,11 @@ pub fn discover_antigravity(
             }
         }
     }
+}
+
+pub fn discover_antigravity(
+    home: str,
+    mut inv: InteropInventory,
+) needs { std.sys.Fs } {
+    discover_antigravity_with_repo(home, "", false, mut inv)
 }

@@ -453,3 +453,47 @@ test "slash commands /reload, /skill:<name>, /interop, and RepoTrust modal y/n d
     )
     assert dec_n == .TrustRepo { approved: false } && st.overlay == .None
 }
+
+test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput button exists, and Esc dismisses ext modal" {
+    let st = sample_state()
+    st.apply_widget_update(sanguine.ext.WidgetUpdate {
+        ext: "demo",
+        slot: .AboveInput,
+        node: .Some(.Button { id: "act", label: "Run Action" }),
+    })
+    st.apply_widget_update(sanguine.ext.WidgetUpdate {
+        ext: "demo",
+        slot: .ToolRenderer,
+        node: .Some(.Text { text: "TOOL_RENDERER_LINE" }),
+    })
+    st.active_tool = .Some("bash")
+
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    assert app.text().contains("Run Action") && app.text().contains("TOOL_RENDERER_LINE")
+    // Space and Enter MUST NOT activate the AboveInput button when prompt_input is focused!
+    assert app.press(32u32, 0u8) is .None
+    assert app.press(terminal.KEY_ENTER, 0u8) is .None
+
+    // Typing "hello world" + Enter submits StartTurn { text: "hello world" }
+    let _ = st.input.paste("hello world")
+    let out = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out == .StartTurn { text: "hello world" }
+
+    // Active extension Modal can be dismissed cleanly with Esc
+    st.apply_widget_update(sanguine.ext.WidgetUpdate {
+        ext: "demo",
+        slot: .Modal,
+        node: .Some(.Panel { id: "m1", title: "Modal Title", children: [.Text { text: "Hi" }] }),
+    })
+    let esc_out = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert esc_out == .DismissExtModal
+}

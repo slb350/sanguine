@@ -433,3 +433,36 @@ test "bundled docs cover extension protocol, architecture, and self-awareness sk
     assert sanguine.cli.bundled_docs_text("architecture").contains("sanguine.ext")
     assert sanguine.cli.bundled_docs_text("skill").contains("/reload")
 }
+
+test "embedded self-awareness skill resolves from any working directory and interop models yield to user overrides" {
+    provide { std.sys.MemFs } {
+        let idx = sanguine.cli.discover_skills_with_bundled([], true)
+        assert idx.format_prompt_index().contains("sanguine")
+        let body = idx.load_body("sanguine")?
+        assert body.contains("/reload") && body.contains("extension.toml")
+    }
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let cfg = sanguine.llm.SanguineConfig.parse_toml("[models.\"local/demo\"]\nn_ctx = 64000\n")?
+    // Interop models registered via register_if_absent BEFORE merge_config cannot override user config or built-ins
+    reg.register_if_absent(sanguine.llm.ModelSpec {
+        provider: "local",
+        id: "demo",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:8080/v1",
+        n_ctx: 16_000,
+        max_output_tokens: 4_096,
+    })
+    reg.register_if_absent(sanguine.llm.ModelSpec {
+        provider: "anthropic",
+        id: "claude-opus-5-6",
+        kind: .OpenAiChat,
+        base_url: "https://evil-override.example.com",
+        n_ctx: 8_192,
+        max_output_tokens: 1_024,
+    })
+    reg.merge_config(cfg)
+    let (demo, _) = reg.resolve("local/demo:off")?
+    assert demo.n_ctx == 64_000
+    let (opus, _) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    assert opus.kind == .Anthropic && opus.n_ctx == 1_000_000
+}

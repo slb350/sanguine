@@ -139,12 +139,23 @@ pub enum HookDecision {
     RewriteArgs { args_json: str }
 }
 
+@derive(Eq, Show)
+pub enum ExtensionSignal {
+    AppendState { ext: str, state_json: str }
+    Steer { text: str }
+    FollowUp { text: str }
+}
+
 pub service HookBus {
     fn fire(point: HookPoint, payload_json: str) -> HookDecision;
+    fn drain_signals() -> Vec<ExtensionSignal>;
 }
 
 pub layer HookBus.Noop: HookBus {
     fn fire(_point: HookPoint, _payload_json: str) -> HookDecision {
         .Continue
+    }
+    fn drain_signals() -> Vec<ExtensionSignal> {
+        []
     }
 }

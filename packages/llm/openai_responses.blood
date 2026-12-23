@@ -1,0 +1,271 @@
+namespace sanguine.llm
+
+/// Pure helper extracting `chatgpt_account_id` from an OpenAI OAuth JWT payload.
+pub fn extract_jwt_chatgpt_account_id(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let raw_seg = std.bytes.of_str(parts[1])
+    let decoded = match (try std.enc.base64_decode_vec(raw_seg.view_of(), .UrlNoPad)).ok() {
+        .Some(b) => b
+        .None => match (try std.enc.base64_decode_vec(raw_seg.view_of(), .Url)).ok() {
+            .Some(b) => b
+            .None => return .None
+        }
+    }
+    let json = std.text.from_utf8_lossy(decoded.view_of())
+    let cur = std.json.Cursor.new(json)
+    if (try { cur.field("https://api.openai.com/auth")?.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
+        if !aid.is_empty() {
+            return .Some(aid)
+        }
+    }
+    if (try { cur.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
+        if !aid.is_empty() {
+            return .Some(aid)
+        }
+    }
+    .None
+}
+
+priv fn responses_media_mime(mt: sanguine.core.ImageMediaType) -> str {
+    match mt {
+        .Png => "image/png"
+        .Jpeg => "image/jpeg"
+        .Webp => "image/webp"
+    }
+}
+
+/// Encodes a `ChatRequest` into the OpenAI / ChatGPT Codex Responses wire JSON format
+/// (`/responses` or `/backend-api/codex/responses`), never injecting client-side `max_output_tokens` caps.
+pub fn openai_responses_encode_request_with_images(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+    image_bytes: Map<str, Vec<u8>>,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"model\":")
+    out.push_str(std.json.encode(spec.id))
+    out.push_str(",\"store\":false,\"stream\":true")
+    if !req.system.is_empty() {
+        out.push_str(",\"instructions\":")
+        out.push_str(std.json.encode(req.system))
+    }
+    if thinking != .Off {
+        let eff = match thinking {
+            .Minimal | .Low => "low"
+            .Medium => "medium"
+            .High => "high"
+            .XHigh | .Max => "xhigh"
+            .Off => ""
+        }
+        if !eff.is_empty() {
+            out.push_str(",\"reasoning\":{\"effort\":")
+            out.push_str(std.json.encode(eff))
+            out.push_str(",\"summary\":\"auto\"}")
+        }
+    }
+    out.push_str(",\"input\":[")
+    let first_item = true
+    for m in req.messages {
+        match m.role {
+            .System => continue
+            .User => {
+                if !first_item { out.push_byte(',') }
+                first_item = false
+                out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
+                let first_c = true
+                for b in m.blocks {
+                    match b {
+                        .Text { text } => {
+                            if !first_c { out.push_byte(',') }
+                            first_c = false
+                            out.push_str("{\"type\":\"input_text\",\"text\":")
+                            out.push_str(std.json.encode(text))
+                            out.push_byte('}')
+                        }
+                        .Image { media_type, artifact_id, .. } => {
+                            if image_bytes.get_cloned(artifact_id) is .Some(raw) {
+                                if !first_c { out.push_byte(',') }
+                                first_c = false
+                                let b64 = std.enc.base64_str(raw.view_of(), .Standard)
+                                let uri = "data:${responses_media_mime(media_type)};base64,${b64}"
+                                out.push_str("{\"type\":\"input_image\",\"image_url\":")
+                                out.push_str(std.json.encode(uri))
+                                out.push_byte('}')
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push_str("]}")
+            }
+            .Assistant => {
+                let text_acc = std.bytes.Bytes.new()
+                for b in m.blocks {
+                    if b is .Text { text } {
+                        text_acc.push_str(text)
+                    }
+                }
+                let atext = text_acc.to_str() ?? ""
+                if !atext.is_empty() {
+                    if !first_item { out.push_byte(',') }
+                    first_item = false
+                    out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                    out.push_str(std.json.encode(atext))
+                    out.push_str("}]}")
+                }
+                for b in m.blocks {
+                    if b is .ToolUse { id, name, args_json } {
+                        if !first_item { out.push_byte(',') }
+                        first_item = false
+                        out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                        out.push_str(std.json.encode(id))
+                        out.push_str(",\"name\":")
+                        out.push_str(std.json.encode(name))
+                        out.push_str(",\"arguments\":")
+                        out.push_str(std.json.encode(sanitize_json_object(args_json)))
+                        out.push_byte('}')
+                    }
+                }
+            }
+            .Tool => {
+                for b in m.blocks {
+                    if b is .ToolResult { tool_use_id, content, .. } {
+                        if !first_item { out.push_byte(',') }
+                        first_item = false
+                        let text_out = std.bytes.Bytes.new()
+                        for cb in content {
+                            match cb {
+                                .Text { text } => {
+                                    if !text_out.is_empty() { text_out.push_byte('\n') }
+                                    text_out.push_str(text)
+                                }
+                                .ArtifactRef { artifact_id, preview, .. } => {
+                                    if !text_out.is_empty() { text_out.push_byte('\n') }
+                                    text_out.push_str("[artifact:${artifact_id}]\n${preview}")
+                                }
+                                .Image { artifact_id, width, height, .. } => {
+                                    if !text_out.is_empty() { text_out.push_byte('\n') }
+                                    text_out.push_str("[image:${artifact_id} ${width}x${height}]")
+                                }
+                                _ => {}
+                            }
+                        }
+                        out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
+                        out.push_str(std.json.encode(tool_use_id))
+                        out.push_str(",\"output\":")
+                        out.push_str(std.json.encode(text_out.to_str() ?? ""))
+                        out.push_byte('}')
+                    }
+                }
+            }
+        }
+    }
+    out.push_byte(']')
+    if !req.tools.is_empty() {
+        out.push_str(",\"tools\":[")
+        for i in 0..req.tools.len() {
+            if i > 0 { out.push_byte(',') }
+            let t = req.tools[i]
+            out.push_str("{\"type\":\"function\",\"name\":")
+            out.push_str(std.json.encode(t.name))
+            out.push_str(",\"description\":")
+            out.push_str(std.json.encode(t.description))
+            out.push_str(",\"parameters\":")
+            out.push_str(sanitize_json_object(t.schema_json))
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn openai_responses_encode_request(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    req: ChatRequest,
+) -> str {
+    let empty: Map<str, Vec<u8>> = Map.new()
+    openai_responses_encode_request_with_images(spec, thinking, req, empty)
+}
+
+pub struct OpenAiResponsesStreamDecoder {
+    priv active_call_id: str
+    priv saw_tool_call: bool
+}
+
+pub fn OpenAiResponsesStreamDecoder.new() -> OpenAiResponsesStreamDecoder {
+    OpenAiResponsesStreamDecoder { active_call_id: "", saw_tool_call: false }
+}
+
+pub fn OpenAiResponsesStreamDecoder.feed(
+    mut d: OpenAiResponsesStreamDecoder,
+    ev: SseEvent,
+) -> Vec<StreamEvent> {
+    let out: Vec<StreamEvent> = []
+    let raw = ev.data.trim()
+    if raw.is_empty() || raw == "[DONE]" {
+        return out
+    }
+    let cur = std.json.Cursor.new(raw)
+    let typ = (try { cur.field("type")?.as_str()? }).ok() ?? ev.event_type
+    if typ == "response.output_text.delta" {
+        if (try { cur.field("delta")?.as_str()? }).ok() is .Some(txt) && !txt.is_empty() {
+            out.push(.TextDelta { text: txt })
+        }
+    } else if typ == "response.reasoning_summary_text.delta" || typ == "response.reasoning_text.delta" {
+        if (try { cur.field("delta")?.as_str()? }).ok() is .Some(txt) && !txt.is_empty() {
+            out.push(.ThinkingDelta { text: txt })
+        }
+    } else if typ == "response.output_item.added" {
+        let item_type = (try { cur.field("item")?.field("type")?.as_str()? }).ok() ?? ""
+        if item_type == "function_call" {
+            let cid = (try { cur.field("item")?.field("call_id")?.as_str()? }).ok()
+                ?? ((try { cur.field("item")?.field("id")?.as_str()? }).ok() ?? "call_0")
+            let name = (try { cur.field("item")?.field("name")?.as_str()? }).ok() ?? ""
+            if !name.is_empty() {
+                d.active_call_id = cid.clone()
+                d.saw_tool_call = true
+                out.push(.ToolCallStart { id: cid, name })
+            }
+        }
+    } else if typ == "response.function_call_arguments.delta" {
+        if (try { cur.field("delta")?.as_str()? }).ok() is .Some(frag) && !frag.is_empty() {
+            let cid = (try { cur.field("call_id")?.as_str()? }).ok() ?? d.active_call_id.clone()
+            out.push(.ToolCallArgsDelta { id: cid, delta: frag })
+        }
+    } else if typ == "response.output_item.done" {
+        let item_type = (try { cur.field("item")?.field("type")?.as_str()? }).ok() ?? ""
+        if item_type == "function_call" {
+            let cid = (try { cur.field("item")?.field("call_id")?.as_str()? }).ok() ?? d.active_call_id.clone()
+            if !cid.is_empty() {
+                out.push(.ToolCallEnd { id: cid })
+            }
+        }
+    } else if typ == "response.completed" || typ == "response.done" {
+        let in_tok = (try { cur.field("response")?.field("usage")?.field("input_tokens")?.as_u64()? }).ok() ?? 0u64
+        let out_tok = (try { cur.field("response")?.field("usage")?.field("output_tokens")?.as_u64()? }).ok() ?? 0u64
+        let cached = (try { cur.field("response")?.field("usage")?.field("input_tokens_details")?.field("cached_tokens")?.as_u64()? }).ok() ?? 0u64
+        if in_tok > 0 || out_tok > 0 {
+            out.push(.Usage {
+                usage: sanguine.core.TokenUsage {
+                    input_tokens: in_tok,
+                    output_tokens: out_tok,
+                    cache_read_tokens: cached,
+                    cache_write_tokens: 0u64,
+                },
+            })
+        }
+        let reason: sanguine.core.StopReason = if d.saw_tool_call { .ToolUse } else { .EndTurn }
+        out.push(.Done { reason })
+    } else if typ == "error" || typ == "response.failed" {
+        let emsg = (try { cur.field("error")?.field("message")?.as_str()? }).ok()
+            ?? ((try { cur.field("response")?.field("error")?.field("message")?.as_str()? }).ok() ?? "Responses stream error")
+        out.push(.Error { kind: typ, message: emsg })
+    }
+    out
+}

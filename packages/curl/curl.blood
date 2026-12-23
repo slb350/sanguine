@@ -25,11 +25,23 @@ pub shareable extern service CurlSys {
     fn close(handle: u64) = "sanguine_curl_close";
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct HttpResponse {
     pub status: u16
     pub headers: Vec<sanguine.llm.HttpHeader>
     pub body: str
+}
+
+impl std.Show for HttpResponse {
+    fn show(r: HttpResponse, mut s: str) {
+        s.push("HttpResponse { status: ")
+        s.push(std.text.show(r.status))
+        s.push(", header_count: ")
+        s.push(std.text.show(r.headers.len()))
+        s.push(", body_bytes: ")
+        s.push(std.text.show(r.body.len()))
+        s.push(" }")
+    }
 }
 
 priv fn eq_ascii_icase(a: str, b: str) -> bool {

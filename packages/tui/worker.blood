@@ -1,0 +1,586 @@
+namespace sanguine.tui
+
+pub struct InteractiveExtras {
+    pub interop_report: str
+    pub trust_file: str
+    pub trust_repo_root: str
+    pub trust_repo_hash: str
+    pub trust_repo_reason: str
+    pub needs_trust_prompt: bool
+    pub home: str = ""
+    pub auth_store_path: str = ""
+    pub enable_skills: bool = true
+    pub enable_mcp: bool = true
+    pub bundled_skill_body: str = ""
+    pub startup_warnings: Vec<str> = []
+}
+
+pub enum WorkerCmd {
+    RunTurn { text: str }
+    SwitchMode { mode: sanguine.core.ExecutionMode }
+    SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel, api_key: str }
+    SwitchBranch { leaf_id: str }
+    Reload
+    LoadSkill { name: str }
+    ExtCommand { cmd: str, args: str }
+    ExtWidgetEvent { ev: sanguine.ext.UiEventPayload }
+    DismissExtModal
+    TrustRepo { approved: bool }
+    Shutdown
+}
+
+pub fn resolve_provider_key(
+    spec: sanguine.llm.ModelSpec,
+    cfg: sanguine.llm.SanguineConfig,
+) -> str needs { sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
+    if spec.auth_mode == .OAuth {
+        // OAuth tokens are loaded and refreshed on the worker thread via AuthStore + libcurl
+        return ""
+    }
+    for p in cfg.providers {
+        if p.name == spec.provider {
+            if !p.api_key_cmd.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })?
+                return sec.expose().to_owned()
+            }
+            if !p.api_key_env.is_empty() {
+                let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })?
+                return sec.expose().to_owned()
+            }
+            if spec.kind == .LocalOpenAi {
+                return ""
+            }
+        }
+    }
+    if spec.kind == .LocalOpenAi {
+        return ""
+    }
+    if !spec.api_key_env.is_empty() {
+        let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: spec.api_key_env.clone() })?
+        return sec.expose().to_owned()
+    }
+    ""
+}
+
+priv fn find_oauth_profile_for(
+    provider: str,
+    s_cfg: sanguine.llm.SanguineConfig,
+) -> sanguine.auth.OAuthProviderConfig {
+    for oc in sanguine.ext.oauth_configs_from_sanguine_config(s_cfg) {
+        if oc.name == provider {
+            return oc.clone()
+        }
+    }
+    sanguine.auth.codex_oauth_profile()
+}
+
+priv fn refresh_session_oauth_if_needed(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    auth_store_path: str,
+    s_cfg: sanguine.llm.SanguineConfig,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } {
+    if auth_store_path.is_empty() {
+        return .None
+    }
+    let (is_oauth, prov) = std.sync.Shared.with_mutex(shared_sess) { s =>
+        (s.model_spec.auth_mode == .OAuth, s.model_spec.provider.clone())
+    }
+    if !is_oauth {
+        return .None
+    }
+    let oc = find_oauth_profile_for(prov, s_cfg)
+    let res = try sanguine.ext.refresh_oauth_token_if_expired(auth_store_path, oc)
+    match move res {
+        .Ok(tok) => {
+            std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                s.api_key = tok.access_token.clone()
+            }
+            .None
+        }
+        .Err(e) => .Some("OAuth refresh failed for `${prov}`: ${std.text.show(e)}")
+    }
+}
+
+priv fn build_worker_ext_dirs(home: str, repo_root: str, repo_trusted: bool) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if repo_trusted && !repo_root.is_empty() {
+        dirs.push(std.path.join(repo_root, ".sanguine/extensions"))
+    }
+    if !home.is_empty() {
+        dirs.push(std.path.join(home, ".sanguine/extensions"))
+    }
+    dirs
+}
+
+priv fn build_worker_skill_dirs(
+    home: str,
+    repo_root: str,
+    inv: sanguine.interop.InteropInventory,
+    repo_trusted: bool,
+) -> Vec<(str, str)> {
+    let dirs: Vec<(str, str)> = []
+    if repo_trusted && !repo_root.is_empty() {
+        dirs.push((std.path.join(repo_root, ".sanguine/skills"), "repo"))
+        dirs.push((std.path.join(repo_root, "skills"), "repo"))
+    }
+    if !home.is_empty() {
+        dirs.push((std.path.join(home, ".sanguine/skills"), "user"))
+    }
+    for pair in inv.skill_dirs {
+        dirs.push((pair.0.clone(), pair.1.clone()))
+    }
+    dirs
+}
+
+priv fn forward_ui_callbacks_only(
+    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    let cbs = std.sync.Shared.with_mutex(ext_host) { mut h => h.drain_callbacks() }
+    let woke = false
+    for cb in move cbs {
+        match move cb {
+            .SetWidget { update } => {
+                let _ = rx_sink.send(.ExtWidgetUpdate { update })
+                woke = true
+            }
+            .Toast { ext, text } => {
+                let _ = rx_sink.send(.ExtToast { ext, text })
+                woke = true
+            }
+            _ => {}
+        }
+    }
+    if woke {
+        let _ = waker.wake()
+    }
+}
+
+/// Drains BOTH UI callbacks and session signals on the worker thread while idle (never during an active turn lock).
+/// Returns any extension-initiated steer/follow-up prompt so the worker can run it immediately.
+priv fn drain_ext_idle_all(
+    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> Option<str> needs { terminal.TermWakeSys, std.sys.Fs, std.sys.Clock } {
+    let (cbs, sigs) = std.sync.Shared.with_mutex(ext_host) { mut h =>
+        (h.drain_callbacks(), h.drain_signals())
+    }
+    let woke = false
+    for cb in move cbs {
+        match move cb {
+            .SetWidget { update } => {
+                let _ = rx_sink.send(.ExtWidgetUpdate { update })
+                woke = true
+            }
+            .Toast { ext, text } => {
+                let _ = rx_sink.send(.ExtToast { ext, text })
+                woke = true
+            }
+            _ => {}
+        }
+    }
+    let trigger_prompt: Option<str> = .None
+    for sig in move sigs {
+        match move sig {
+            .AppendState { ext, state_json } => {
+                let ts = sanguine.agent.wall_now_ms()
+                std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                    s.append_extension_state(ext, state_json, ts)
+                    let _ = s.persist()
+                }
+            }
+            .Steer { text } => {
+                if trigger_prompt is .None {
+                    trigger_prompt = .Some(text)
+                }
+            }
+            .FollowUp { text } => {
+                if trigger_prompt is .None {
+                    trigger_prompt = .Some(text)
+                }
+            }
+        }
+    }
+    if woke {
+        let _ = waker.wake()
+    }
+    trigger_prompt
+}
+
+priv fn run_turn_locked(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    text: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        let _ = sanguine.agent.run_turn_live(mut s, text, inbox, ev_sink, tok, live_mode)
+    }
+}
+
+priv fn execute_turn_cmd(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    auth_store_path: str,
+    s_cfg: sanguine.llm.SanguineConfig,
+    text: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    if refresh_session_oauth_if_needed(shared_sess, auth_store_path, s_cfg) is .Some(err_msg) {
+        let _ = rx_sink.send(.AgentEv { ev: .Error { message: err_msg } })
+        let _ = rx_sink.send(.WorkerIdle)
+        let _ = waker.wake()
+        return
+    }
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let tok = cs.token()
+    let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+    defer std.sync.Channel.release(move ev_ch)
+    let ev_sink = ev_ch.sink()
+    defer std.sync.Sink.release(move ev_sink)
+    let done_flag = std.sync.Atomic.new<bool>(false)
+    scope {
+        let runner = fork {
+            defer done_flag.store(true, .SeqCst)
+            defer std.sync.Sink.close(ev_sink)
+            run_turn_locked(shared_sess, text, inbox, ev_sink, tok, live_mode)
+        }
+        let cancel_watch = fork {
+            while !done_flag.load(.SeqCst) {
+                let req_cancel = std.sync.Shared.with(cancel_req) { a =>
+                    std.sync.Atomic.load(a, .SeqCst)
+                }
+                if req_cancel {
+                    cs.cancel()
+                    break
+                }
+                if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) {
+                    break
+                }
+            }
+        }
+        while (try ev_ch.recv()) is .Ok(aev) {
+            let flush_widgets = aev is .ToolCallEnd { .. } || aev is .TurnDone { .. }
+            let _ = rx_sink.send(.AgentEv { ev: move aev })
+            let _ = waker.wake()
+            if flush_widgets {
+                forward_ui_callbacks_only(ext_host, rx_sink, waker)
+            }
+        }
+        let _ = std.tasks.Task.join(move runner)
+        let _ = std.tasks.Task.join(move cancel_watch)
+    }
+    forward_ui_callbacks_only(ext_host, rx_sink, waker)
+    let _ = rx_sink.send(.WorkerIdle)
+    let _ = waker.wake()
+}
+
+priv fn reload_repo_assets_worker(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    shared_skills: std.sync.Shared<std.sync.Mutex<sanguine.ext.SkillIndex>>,
+    shared_mcp: std.sync.Shared<std.sync.Mutex<sanguine.ext.McpManager>>,
+    s_cfg: sanguine.llm.SanguineConfig,
+    extras: InteractiveExtras,
+    repo_trusted: bool,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) -> (Vec<str>, Vec<str>) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    sanguine.curl.CurlSys,
+} {
+    let inv = sanguine.interop.discover_all_with_trust(
+        extras.home,
+        extras.trust_repo_root,
+        sanguine.interop.InteropMountConfig.from_config(s_cfg.interop),
+        repo_trusted,
+    )
+    let rep = sanguine.interop.format_inspect_report(inv)
+    let _ = rx_sink.send(.InteropReport { report: rep })
+
+    if extras.enable_skills {
+        let sdirs = build_worker_skill_dirs(extras.home, extras.trust_repo_root, inv, repo_trusted)
+        let fresh_skills = sanguine.ext.discover_skills(sdirs.view_of())
+        if !extras.bundled_skill_body.is_empty() {
+            fresh_skills.add_embedded(
+                "sanguine",
+                "Self-awareness guide for extending Sanguine with JSON-RPC extensions, declarative TUI widgets, Markdown skills, lazy MCP servers, and read-only external harness interop.",
+                extras.bundled_skill_body,
+            )
+        }
+        let skill_idx_str = fresh_skills.format_prompt_index()
+        std.sync.Shared.with_mutex(shared_skills) { mut sk =>
+            sk = move fresh_skills
+        }
+        std.sync.Shared.with_mutex(shared_sess) { mut s =>
+            s.lazy_skill_index = skill_idx_str
+        }
+    }
+
+    if extras.enable_mcp {
+        let mcp_idx_str = std.sync.Shared.with_mutex(shared_mcp) { mut m =>
+            m.add_specs(inv.mcp_servers.clone())
+            let _ = m.enable_eager()
+            m.format_lazy_index()
+        }
+        std.sync.Shared.with_mutex(shared_sess) { mut s =>
+            s.lazy_mcp_index = mcp_idx_str
+        }
+    }
+
+    let ext_dirs = build_worker_ext_dirs(extras.home, extras.trust_repo_root, repo_trusted)
+    let states = std.sync.Shared.with_mutex(shared_sess) { s => s.extension_states_on_branch() }
+    let (warns, cmds) = std.sync.Shared.with_mutex(ext_host) { mut h =>
+        h.set_dirs(ext_dirs)
+        let ws = h.reload(states.view_of())
+        let cs = h.registered_commands()
+        (move ws, move cs)
+    }
+    let _ = rx_sink.send(.ExtCommands { cmds: cmds.clone() })
+    let _ = waker.wake()
+    (move warns, move cmds)
+}
+
+pub fn worker_loop(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    shared_skills: std.sync.Shared<std.sync.Mutex<sanguine.ext.SkillIndex>>,
+    shared_mcp: std.sync.Shared<std.sync.Mutex<sanguine.ext.McpManager>>,
+    s_cfg: sanguine.llm.SanguineConfig,
+    extras: InteractiveExtras,
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    rx_sink: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    loop {
+        let next_res = cmd_ch.recv_timeout(200_000_000u64)
+        match next_res {
+            .Err(.Timeout) => {
+                std.sync.Shared.with_mutex(ext_host) { mut h => h.poll_unsolicited() }
+                if drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker) is .Some(auto_txt) {
+                    execute_turn_cmd(
+                        shared_sess, ext_host, extras.auth_store_path, s_cfg,
+                        auto_txt, inbox, rx_sink, waker, cancel_req, live_mode,
+                    )
+                }
+            }
+            .Err(.Closed) => break
+            .Ok(cmd) => match cmd {
+            .Shutdown => break
+            .SwitchMode { mode } => {
+                let ts = sanguine.agent.wall_now_ms()
+                std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                    s.set_mode(mode, ts)
+                    let _ = s.persist()
+                }
+            }
+            .SwitchModel { spec, thinking, api_key } => {
+                let eff_key = api_key.clone()
+                if spec.auth_mode == .OAuth {
+                    if extras.auth_store_path.is_empty() {
+                        let _ = rx_sink.send(.StatusNotice { text: "missing OAuth store path for `${spec.provider}`" })
+                        let _ = waker.wake()
+                        continue
+                    }
+                    let oc = find_oauth_profile_for(spec.provider, s_cfg)
+                    let tok_res = try sanguine.ext.refresh_oauth_token_if_expired(extras.auth_store_path, oc)
+                    match move tok_res {
+                        .Ok(tok) => eff_key = tok.access_token
+                        .Err(_) => {
+                            let _ = rx_sink.send(.StatusNotice {
+                                text: "missing OAuth login for `${spec.provider}` (run `sanguine auth login ${spec.provider}`)",
+                            })
+                            let _ = waker.wake()
+                            continue
+                        }
+                    }
+                }
+                let ts = sanguine.agent.wall_now_ms()
+                let n_ctx = spec.n_ctx
+                let (sel, rows) = std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                    s.set_model(spec.clone(), thinking, eff_key, ts)
+                    let _ = s.persist()
+                    (s.pinned_selector(), sanguine.agent.build_tree_rows(s))
+                }
+                let _ = rx_sink.send(.ModelUpdated { selector: sel.clone(), n_ctx })
+                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
+                let _ = rx_sink.send(.StatusNotice { text: "switched model to $sel" })
+                let _ = waker.wake()
+            }
+            .SwitchBranch { leaf_id } => {
+                let (rows, states) = std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                    let _ = s.switch_branch(leaf_id)
+                    let _ = s.persist()
+                    (sanguine.agent.build_tree_rows(s), s.extension_states_on_branch())
+                }
+                std.sync.Shared.with_mutex(ext_host) { mut h =>
+                    h.replay_state(states.view_of())
+                }
+                let _ = drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker)
+                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
+                let _ = rx_sink.send(.StatusNotice { text: "switched branch to $leaf_id" })
+                let _ = waker.wake()
+            }
+            .LoadSkill { name } => {
+                let body_opt: Option<str> = std.sync.Shared.with_mutex(shared_skills) { sk =>
+                    try sk.load_body(name)
+                }
+                match move body_opt {
+                    .Some(body) => {
+                        std.sync.Shared.with_mutex(shared_sess) { mut s =>
+                            s.add_loaded_skill(name, body)
+                        }
+                        let _ = rx_sink.send(.SystemLine { text: "Loaded skill `$name` into active context:\n$body" })
+                        let _ = rx_sink.send(.StatusNotice { text: "loaded skill `$name` into model context" })
+                    }
+                    .None => {
+                        let _ = rx_sink.send(.StatusNotice { text: "skill `$name` not found" })
+                    }
+                }
+                let _ = waker.wake()
+            }
+            .ExtCommand { cmd, args } => {
+                let res_opt = std.sync.Shared.with_mutex(ext_host) { mut h =>
+                    h.handle_command(cmd, args)
+                }
+                if res_opt is .Some(txt) && !txt.is_empty() {
+                    let _ = rx_sink.send(.SystemLine { text: txt })
+                }
+                if drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker) is .Some(auto_txt) {
+                    execute_turn_cmd(
+                        shared_sess, ext_host, extras.auth_store_path, s_cfg,
+                        auto_txt, inbox, rx_sink, waker, cancel_req, live_mode,
+                    )
+                }
+                let _ = waker.wake()
+            }
+            .ExtWidgetEvent { ev } => {
+                std.sync.Shared.with_mutex(ext_host) { mut h =>
+                    h.send_ui_event(ev)
+                }
+                if drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker) is .Some(auto_txt) {
+                    execute_turn_cmd(
+                        shared_sess, ext_host, extras.auth_store_path, s_cfg,
+                        auto_txt, inbox, rx_sink, waker, cancel_req, live_mode,
+                    )
+                }
+                let _ = waker.wake()
+            }
+            .DismissExtModal => {
+                // Modal already cleared in UI state; poll any pending notifications cleanly
+                let _ = drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker)
+            }
+            .TrustRepo { approved } => {
+                if approved && !extras.trust_file.is_empty() && !extras.trust_repo_root.is_empty() {
+                    let hash = sanguine.ext.compute_repo_exec_hash(extras.trust_repo_root)
+                    if (try sanguine.ext.record_repo_trust(extras.trust_file, extras.trust_repo_root, hash)) is .Err(_) {
+                        let _ = rx_sink.send(.StatusNotice { text: "warning: failed to persist repo trust approval" })
+                        let _ = waker.wake()
+                    } else {
+                        let (warns, _) = reload_repo_assets_worker(
+                            shared_sess, ext_host, shared_skills, shared_mcp, s_cfg, extras, true, rx_sink, waker,
+                        )
+                        let _ = drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker)
+                        if warns.is_empty() {
+                            let _ = rx_sink.send(.StatusNotice { text: "repository trusted and repo extensions/skills/MCP loaded" })
+                        } else {
+                            let _ = rx_sink.send(.StatusNotice { text: "trusted with ${warns.len()} warning(s): ${warns[0]}" })
+                        }
+                        let _ = waker.wake()
+                    }
+                }
+            }
+            .Reload => {
+                // Re-verify repo-local executable SHA-256 trust hash BEFORE respawning repo extensions!
+                let repo_trusted = if !extras.trust_file.is_empty() && !extras.trust_repo_root.is_empty() {
+                    let st = sanguine.ext.check_repo_trust(extras.trust_file, extras.trust_repo_root)
+                    match move st {
+                        .Trusted => true
+                        .Untrusted { reason } => {
+                            let h = sanguine.ext.compute_repo_exec_hash(extras.trust_repo_root)
+                            let _ = rx_sink.send(.OpenTrustModal { hash: h, reason })
+                            false
+                        }
+                        .Modified { new_hash, .. } => {
+                            let _ = rx_sink.send(.OpenTrustModal {
+                                hash: new_hash,
+                                reason: "repo-local executables changed since trust approval",
+                            })
+                            false
+                        }
+                    }
+                } else {
+                    false
+                }
+                let (warns, _) = reload_repo_assets_worker(
+                    shared_sess, ext_host, shared_skills, shared_mcp, s_cfg, extras, repo_trusted, rx_sink, waker,
+                )
+                let _ = drain_ext_idle_all(ext_host, shared_sess, rx_sink, waker)
+                if !repo_trusted && !extras.trust_repo_root.is_empty()
+                    && sanguine.ext.repo_has_local_executables(extras.trust_repo_root) {
+                    let _ = rx_sink.send(.StatusNotice { text: "repo executables changed — re-approval required before loading" })
+                } else if warns.is_empty() {
+                    let _ = rx_sink.send(.StatusNotice { text: "reloaded extensions, skills, and MCP servers cleanly" })
+                } else {
+                    let _ = rx_sink.send(.StatusNotice { text: "reloaded with ${warns.len()} warning(s): ${warns[0]}" })
+                }
+                let _ = waker.wake()
+            }
+            .RunTurn { text } => {
+                execute_turn_cmd(
+                    shared_sess, ext_host, extras.auth_store_path, s_cfg,
+                    text, inbox, rx_sink, waker, cancel_req, live_mode,
+                )
+            }
+            }
+        }
+    }
+}

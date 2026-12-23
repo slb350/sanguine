@@ -48,10 +48,23 @@ pub enum HostCallback {
     FollowUp { text: str }
 }
 
+priv struct FailedGuard {
+    priv name: str
+    priv reason: str
+    priv deny_all_security_hooks: bool
+    priv denied_hooks: Vec<str>
+}
+
+priv struct ToolRoute {
+    priv exposed_name: str
+    priv raw_name: str
+}
+
 priv struct LiveExtension {
     priv manifest: ExtensionManifest
     priv proc: RpcProc
     priv tools: Vec<sanguine.core.ToolSpec>
+    priv tool_routes: Vec<ToolRoute>
     priv commands: Vec<str>
 }
 
@@ -63,8 +76,11 @@ priv fn LiveExtension.close(move e: LiveExtension) needs { std.sys.Process } {
 pub struct ExtensionHost {
     priv dirs: Vec<str>
     priv include_user: bool
+    priv base_env: Vec<(str, str)>
     priv exts: Vec<LiveExtension>
+    priv failed_guards: Vec<FailedGuard>
     priv callbacks: Vec<HostCallback>
+    priv signals: Vec<sanguine.core.ExtensionSignal>
     priv in_hook_depth: u64
 }
 
@@ -84,12 +100,49 @@ pub fn hook_point_name(point: sanguine.core.HookPoint) -> str {
     }
 }
 
-priv fn default_failure_policy(hook_name: str) -> FailurePolicy {
-    if hook_name == "tool_call" || hook_name == "pre_request" {
-        .FailClosed
-    } else {
-        .FailOpen
+priv fn is_known_hook_name(name: str) -> bool {
+    name == "session_start"
+        || name == "turn_start"
+        || name == "context_build"
+        || name == "pre_request"
+        || name == "post_request"
+        || name == "tool_call"
+        || name == "tool_result"
+        || name == "pre_compact"
+        || name == "post_compact"
+        || name == "turn_end"
+        || name == "session_end"
+}
+
+priv fn sanitize_tool_identifier(prefix: str, owner: str, raw_name: str, existing: [str]) -> str {
+    let clean = std.bytes.Bytes.new()
+    let combined = "${prefix}__${owner}__${raw_name}"
+    for i in 0..combined.len() {
+        let b = combined.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_' || b == '-'
+        clean.push_byte(if ok { b } else { '_' })
     }
+    let candidate = clean.to_str() ?? "tool"
+    let base = if candidate.len() > 64 {
+        let digest = std.enc.hex_32(std.crypto.sha256(combined))
+        "${candidate[0..55]}_${digest[0..8]}"
+    } else {
+        candidate
+    }
+    let taken = for e in existing {
+        if e == base { break true }
+    } else {
+        false
+    }
+    if !taken {
+        return base
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256(combined))
+    let head_len = std.num.min<u64>(base.len(), 55u64)
+    "${base[0..head_len]}_${digest[0..8]}"
 }
 
 priv fn read_str_array(tbl: toml.Value, key: str) -> Vec<str> {
@@ -123,27 +176,30 @@ pub fn parse_extension_manifest(dir: str, toml_src: str) -> ExtensionManifest fa
         "infra" => .Infra
         _ => fail ExtError.InvalidManifest { message: "extension `$name` has invalid scope `$scope_str`" }
     }
-    let timeout_ms: u64 = if doc.get_int("timeout_ms") is .Some(v) && v > 0 {
+    let raw_timeout = if doc.get_int("timeout_ms") is .Some(v) && v > 0 {
         v.to_u64()
     } else {
         5_000u64
     }
+    let timeout_ms = std.num.min<u64>(std.num.max<u64>(raw_timeout, 100u64), 300_000u64)
     let hooks: Vec<(str, FailurePolicy)> = []
-    if doc.get_table("hooks") is .Some(ht) {
-        let known = [
-            "session_start", "turn_start", "context_build",
-            "pre_request", "post_request", "tool_call", "tool_result",
-            "pre_compact", "post_compact", "turn_end", "session_end",
-        ]
-        for hk in known {
-            if ht.get_str(hk) is .Some(pol_str) {
-                let pol: FailurePolicy = match pol_str {
-                    "fail_open" => .FailOpen
-                    "fail_closed" => .FailClosed
-                    _ => fail ExtError.InvalidManifest { message: "extension `$name` hook `$hk` has invalid policy `$pol_str`" }
-                }
-                hooks.push((hk.clone(), pol))
+    if doc.get("hooks") is .Some(hval) {
+        let .Table(entries) = hval else {
+            fail ExtError.InvalidManifest { message: "extension `$name` `[hooks]` must be a table" }
+        }
+        for e in entries {
+            if !is_known_hook_name(e.key) {
+                fail ExtError.InvalidManifest { message: "extension `$name` declares unknown hook `${e.key}`" }
             }
+            let .Str(pol_str) = e.value else {
+                fail ExtError.InvalidManifest { message: "extension `$name` hook `${e.key}` policy must be a string" }
+            }
+            let pol: FailurePolicy = match pol_str {
+                "fail_open" => .FailOpen
+                "fail_closed" => .FailClosed
+                _ => fail ExtError.InvalidManifest { message: "extension `$name` hook `${e.key}` has invalid policy `$pol_str`" }
+            }
+            hooks.push((e.key.clone(), pol))
         }
     }
     ExtensionManifest {
@@ -168,6 +224,24 @@ priv fn manifest_hook_policy(m: ExtensionManifest, hook_name: str) -> Option<Fai
     .None
 }
 
+priv fn failed_guard_from_manifest(mf: ExtensionManifest, reason: str) -> Option<FailedGuard> {
+    let denied: Vec<str> = []
+    for pair in mf.hooks {
+        if pair.1 == .FailClosed {
+            denied.push(pair.0.clone())
+        }
+    }
+    if denied.is_empty() {
+        return .None
+    }
+    .Some(FailedGuard {
+        name: mf.name.clone(),
+        reason: reason.clone(),
+        deny_all_security_hooks: false,
+        denied_hooks: move denied,
+    })
+}
+
 priv fn find_kv_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0..n {
@@ -182,6 +256,7 @@ priv fn handle_child_notification(
     ext_name: str,
     notif: jsonrpc.Notification,
     mut callbacks: Vec<HostCallback>,
+    mut signals: Vec<sanguine.core.ExtensionSignal>,
 ) {
     let raw_params = notif.params ?? "{}"
     let decoded_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw_params)
@@ -211,15 +286,18 @@ priv fn handle_child_notification(
         }
     } else if notif.method == "session.append_state" {
         if find_kv_str(keys.view_of(), values.view_of(), "state_json") is .Some(sj) {
-            callbacks.push(.AppendState { ext: ext_name.clone(), state_json: sj })
+            callbacks.push(.AppendState { ext: ext_name.clone(), state_json: sj.clone() })
+            signals.push(.AppendState { ext: ext_name.clone(), state_json: sj })
         }
     } else if notif.method == "host.steer" {
         if find_kv_str(keys.view_of(), values.view_of(), "text") is .Some(txt) && !txt.is_empty() {
-            callbacks.push(.Steer { text: txt })
+            callbacks.push(.Steer { text: txt.clone() })
+            signals.push(.Steer { text: txt })
         }
     } else if notif.method == "host.follow_up" {
         if find_kv_str(keys.view_of(), values.view_of(), "text") is .Some(txt) && !txt.is_empty() {
-            callbacks.push(.FollowUp { text: txt })
+            callbacks.push(.FollowUp { text: txt.clone() })
+            signals.push(.FollowUp { text: txt })
         }
     }
 }
@@ -230,6 +308,7 @@ priv fn handle_child_request(
     req: jsonrpc.Request,
     in_hook_depth: u64,
     mut callbacks: Vec<HostCallback>,
+    mut signals: Vec<sanguine.core.ExtensionSignal>,
 ) {
     if req.method == "host.run_tool" {
         if in_hook_depth > 0 {
@@ -243,11 +322,16 @@ priv fn handle_child_request(
         if (try proc.send_response_err(req.id, -32601i32, "host.run_tool not enabled in this context")) is .Err(_) {}
         return
     }
-    if req.method == "ui.set_widget" || req.method == "ui.toast" || req.method == "session.append_state" {
+    if req.method == "ui.set_widget"
+        || req.method == "ui.toast"
+        || req.method == "session.append_state"
+        || req.method == "host.steer"
+        || req.method == "host.follow_up" {
         handle_child_notification(
             ext_name,
             jsonrpc.Notification { method: req.method.clone(), params: req.params.clone() },
             mut callbacks,
+            mut signals,
         )
         if (try proc.send_response_ok(req.id, "{\"ok\":true}")) is .Err(_) {}
         return
@@ -255,8 +339,6 @@ priv fn handle_child_request(
     if (try proc.send_response_err(req.id, -32601i32, "unknown host method: ${req.method}")) is .Err(_) {}
 }
 
-/// Sends a JSON-RPC request to `proc` and pumps full-duplex child→host callbacks until the
-/// matching response arrives or `timeout_ms` expires.
 priv fn call_rpc_full_duplex(
     ext_name: str,
     mut proc: RpcProc,
@@ -265,23 +347,26 @@ priv fn call_rpc_full_duplex(
     timeout_ms: u64,
     in_hook_depth: u64,
     mut callbacks: Vec<HostCallback>,
+    mut signals: Vec<sanguine.core.ExtensionSignal>,
 ) -> str needs { std.sys.Clock } fails { RpcTransportError } {
     let req_id = proc.send_request(method, .Some(params_json.clone()))?
     let start_ns = std.sys.Clock.now()
-    let deadline_ns = start_ns + (timeout_ms * 1_000_000)
+    let safe_ms = std.num.min<u64>(timeout_ms, 300_000u64)
+    let deadline_ns = start_ns + (safe_ms * 1_000_000)
     loop {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
+            proc.alive = false
             fail RpcTransportError.Timeout { message: "`$ext_name` timed out waiting for `$method`" }
         }
         let rem_ms = std.num.max<u64>(1u64, (deadline_ns - now_ns) / 1_000_000)
         let msg = proc.read_next_message(rem_ms)?
         match move msg {
             .Notification { notification } => {
-                handle_child_notification(ext_name, notification, mut callbacks)
+                handle_child_notification(ext_name, notification, mut callbacks, mut signals)
             }
             .Request { request } => {
-                handle_child_request(ext_name, mut proc, request, in_hook_depth, mut callbacks)
+                handle_child_request(ext_name, mut proc, request, in_hook_depth, mut callbacks, mut signals)
             }
             .Response { response } => {
                 let want_id = jsonrpc.Id.Int { value: req_id }
@@ -302,15 +387,17 @@ priv fn parse_init_tools_and_commands(
     ext_name: str,
     raw_result: str,
     manifest_cmds: [str],
-) -> (Vec<sanguine.core.ToolSpec>, Vec<str>) {
+) -> (Vec<sanguine.core.ToolSpec>, Vec<ToolRoute>, Vec<str>) {
     let tools: Vec<sanguine.core.ToolSpec> = []
+    let routes: Vec<ToolRoute> = []
+    let used_names: Vec<str> = []
     let cmds: Vec<str> = []
     for c in manifest_cmds {
         cmds.push(c.clone())
     }
     let decoded_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw_result)
     let .Some(.Object { keys, values }) = move decoded_opt else {
-        return (move tools, move cmds)
+        return (move tools, move routes, move cmds)
     }
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0..n {
@@ -334,8 +421,11 @@ priv fn parse_init_tools_and_commands(
                         }
                     }
                     if !tname.is_empty() {
+                        let exposed = sanitize_tool_identifier("ext", ext_name, tname, used_names.view_of())
+                        used_names.push(exposed.clone())
+                        routes.push(ToolRoute { exposed_name: exposed.clone(), raw_name: tname })
                         tools.push(sanguine.core.ToolSpec {
-                            name: "ext__${ext_name}__${tname}",
+                            name: exposed,
                             description: tdesc,
                             schema_json: tschema,
                             mutating: tmut,
@@ -358,10 +448,15 @@ priv fn parse_init_tools_and_commands(
             }
         }
     }
-    (move tools, move cmds)
+    (move tools, move routes, move cmds)
 }
 
-priv fn discover_manifests(dirs: [str], include_user: bool, mut warnings: Vec<str>) -> Vec<ExtensionManifest> needs { std.sys.Fs } {
+priv fn discover_manifests(
+    dirs: [str],
+    include_user: bool,
+    mut failed_guards: Vec<FailedGuard>,
+    mut warnings: Vec<str>,
+) -> Vec<ExtensionManifest> needs { std.sys.Fs } {
     let out: Vec<ExtensionManifest> = []
     for base in dirs {
         if base.is_empty() || !((try std.sys.Fs.exists(base)).ok() ?? false) {
@@ -394,7 +489,14 @@ priv fn discover_manifests(dirs: [str], include_user: bool, mut warnings: Vec<st
             }
             let raw_opt: Option<str> = try std.sys.Fs.read_text(mf_path)
             let .Some(raw) = move raw_opt else {
-                warnings.push("unable to read extension manifest `$mf_path`")
+                let msg = "unable to read extension manifest `$mf_path`"
+                warnings.push(msg.clone())
+                failed_guards.push(FailedGuard {
+                    name: sub,
+                    reason: msg,
+                    deny_all_security_hooks: true,
+                    denied_hooks: [],
+                })
                 continue
             }
             let mf_res = try parse_extension_manifest(ext_dir, raw)
@@ -412,7 +514,17 @@ priv fn discover_manifests(dirs: [str], include_user: bool, mut warnings: Vec<st
                         out.push(move mf)
                     }
                 }
-                .Err(e) => warnings.push(std.text.show(e))
+                .Err(e) => {
+                    let msg = std.text.show(e)
+                    warnings.push(msg.clone())
+                    // Unknown/invalid manifest policy fails closed for tool_call & pre_request
+                    failed_guards.push(FailedGuard {
+                        name: sub,
+                        reason: msg,
+                        deny_all_security_hooks: true,
+                        denied_hooks: [],
+                    })
+                }
             }
         }
     }
@@ -421,15 +533,30 @@ priv fn discover_manifests(dirs: [str], include_user: bool, mut warnings: Vec<st
 
 priv fn spawn_extensions(
     move manifests: Vec<ExtensionManifest>,
+    base_env: [(str, str)],
+    mut failed_guards: Vec<FailedGuard>,
     mut callbacks: Vec<HostCallback>,
+    mut signals: Vec<sanguine.core.ExtensionSignal>,
     mut warnings: Vec<str>,
 ) -> Vec<LiveExtension> needs { std.sys.Process, std.sys.Clock } {
     let live: Vec<LiveExtension> = []
     for i in 0..manifests.len() {
         let mf = manifests[i].clone()
-        let proc_res = try RpcProc.spawn(mf.name, mf.command, mf.args, mf.dir, [])
+        let proc_res = try RpcProc.spawn_configured(
+            mf.name,
+            mf.command,
+            mf.args,
+            mf.dir,
+            base_env,
+            [],
+            EXT_MAX_FRAME_BYTES,
+        )
         let .Ok(proc) = move proc_res else {
-            warnings.push("failed to spawn extension `${mf.name}`")
+            let reason = "failed to spawn extension `${mf.name}`"
+            warnings.push(reason.clone())
+            if failed_guard_from_manifest(mf, reason) is .Some(fg) {
+                failed_guards.push(move fg)
+            }
             continue
         }
         let init_params = "{\"protocol_version\":1,\"host\":\"sanguine\",\"capabilities\":[\"ui\",\"tools\",\"hooks\",\"state\"]}"
@@ -441,19 +568,25 @@ priv fn spawn_extensions(
             mf.timeout_ms,
             0u64,
             mut callbacks,
+            mut signals,
         )
         match move init_res {
             .Ok(raw) => {
-                let (tools, cmds) = parse_init_tools_and_commands(mf.name, raw, mf.commands.view_of())
+                let (tools, routes, cmds) = parse_init_tools_and_commands(mf.name, raw, mf.commands.view_of())
                 live.push(LiveExtension {
                     manifest: move mf,
                     proc: move proc,
                     tools: move tools,
+                    tool_routes: move routes,
                     commands: move cmds,
                 })
             }
             .Err(e) => {
-                warnings.push("extension `${mf.name}` failed initialize: ${std.text.show(e)}")
+                let reason = "extension `${mf.name}` failed initialize: ${std.text.show(e)}"
+                warnings.push(reason.clone())
+                if failed_guard_from_manifest(mf, reason) is .Some(fg) {
+                    failed_guards.push(move fg)
+                }
                 RpcProc.close(move proc)
             }
         }
@@ -465,34 +598,63 @@ pub fn ExtensionHost.empty() -> ExtensionHost {
     ExtensionHost {
         dirs: [],
         include_user: true,
+        base_env: [],
         exts: [],
+        failed_guards: [],
         callbacks: [],
+        signals: [],
         in_hook_depth: 0u64,
     }
 }
 
-/// Discovers, spawns, and initializes Tier A JSON-RPC extensions across `dirs`.
-/// When `include_user == false` (`--no-extensions`), `scope = "infra"` extensions remain active!
-pub fn ExtensionHost.load(
+pub fn ExtensionHost.load_with_env(
     dirs: [str],
     include_user: bool,
+    base_env: Vec<(str, str)>,
 ) -> (ExtensionHost, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let saved_dirs: Vec<str> = []
     for d in dirs {
         saved_dirs.push(d.clone())
     }
     let warnings: Vec<str> = []
+    let failed_guards: Vec<FailedGuard> = []
     let callbacks: Vec<HostCallback> = []
-    let manifests = discover_manifests(dirs, include_user, mut warnings)
-    let exts = spawn_extensions(move manifests, mut callbacks, mut warnings)
+    let signals: Vec<sanguine.core.ExtensionSignal> = []
+    let manifests = discover_manifests(dirs, include_user, mut failed_guards, mut warnings)
+    let exts = spawn_extensions(
+        move manifests,
+        base_env.view_of(),
+        mut failed_guards,
+        mut callbacks,
+        mut signals,
+        mut warnings,
+    )
     let host = ExtensionHost {
         dirs: move saved_dirs,
         include_user,
+        base_env: base_env.clone(),
         exts: move exts,
+        failed_guards: move failed_guards,
         callbacks: move callbacks,
+        signals: move signals,
         in_hook_depth: 0u64,
     }
     (move host, move warnings)
+}
+
+pub fn ExtensionHost.load(
+    dirs: [str],
+    include_user: bool,
+) -> (ExtensionHost, Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    ExtensionHost.load_with_env(dirs, include_user, [])
+}
+
+pub fn ExtensionHost.set_dirs(mut h: ExtensionHost, dirs: Vec<str>) {
+    h.dirs = dirs.clone()
+}
+
+pub fn ExtensionHost.has_failed_guards(h: ExtensionHost) -> bool {
+    !h.failed_guards.is_empty()
 }
 
 pub fn ExtensionHost.loaded_names(h: ExtensionHost) -> Vec<str> {
@@ -519,6 +681,12 @@ pub fn ExtensionHost.drain_callbacks(mut h: ExtensionHost) -> Vec<HostCallback> 
     out
 }
 
+pub fn ExtensionHost.drain_signals(mut h: ExtensionHost) -> Vec<sanguine.core.ExtensionSignal> {
+    let out = move h.signals
+    h.signals = []
+    out
+}
+
 pub fn ExtensionHost.poll_unsolicited(mut h: ExtensionHost) {
     for e in mut h.exts {
         let ext_name = e.manifest.name.clone()
@@ -526,10 +694,10 @@ pub fn ExtensionHost.poll_unsolicited(mut h: ExtensionHost) {
         for msg in move msgs {
             match move msg {
                 .Notification { notification } => {
-                    handle_child_notification(ext_name, notification, mut h.callbacks)
+                    handle_child_notification(ext_name, notification, mut h.callbacks, mut h.signals)
                 }
                 .Request { request } => {
-                    handle_child_request(ext_name, mut e.proc, request, h.in_hook_depth, mut h.callbacks)
+                    handle_child_request(ext_name, mut e.proc, request, h.in_hook_depth, mut h.callbacks, mut h.signals)
                 }
                 .Response { .. } => ()
             }
@@ -564,36 +732,41 @@ pub fn ExtensionHost.call_tool(
     args_json: str,
 ) -> sanguine.core.ToolOutput needs { std.sys.Clock } {
     for i in 0..h.exts.len() {
-        let prefix = "ext__${h.exts[i].manifest.name}__"
-        if qualified_name.starts_with(prefix) {
-            let short_name = qualified_name[prefix.len()..qualified_name.len()]
-            let ext_name = h.exts[i].manifest.name.clone()
-            let timeout_ms = h.exts[i].manifest.timeout_ms
-            let safe_args = if args_json.trim().is_empty() { "{}" } else { args_json }
-            let params = "{\"name\":${std.json.encode(short_name)},\"args\":${safe_args}}"
-            let res = try call_rpc_full_duplex(
-                ext_name,
-                mut h.exts[i].proc,
-                "tool.call",
-                params,
-                timeout_ms,
-                h.in_hook_depth,
-                mut h.callbacks,
-            )
-            match move res {
-                .Ok(raw) => {
-                    let cur = std.json.Cursor.new(raw)
-                    let is_err = (try { cur.field("is_error")?.as_bool()? }).ok() ?? false
-                    let txt = (try { cur.field("text")?.as_str()? }).ok() ?? raw
-                    if is_err {
-                        return sanguine.core.ToolOutput.error(txt)
-                    }
-                    return sanguine.core.ToolOutput.text(txt)
+        let raw_opt: Option<str> = for rt in h.exts[i].tool_routes {
+            if rt.exposed_name == qualified_name { break .Some(rt.raw_name.clone()) }
+        } else {
+            .None
+        }
+        let .Some(short_name) = move raw_opt else {
+            continue
+        }
+        let ext_name = h.exts[i].manifest.name.clone()
+        let timeout_ms = h.exts[i].manifest.timeout_ms
+        let safe_args = sanguine.llm.sanitize_json_object(args_json)
+        let params = "{\"name\":${std.json.encode(short_name)},\"args\":${safe_args}}"
+        let res = try call_rpc_full_duplex(
+            ext_name,
+            mut h.exts[i].proc,
+            "tool.call",
+            params,
+            timeout_ms,
+            h.in_hook_depth,
+            mut h.callbacks,
+            mut h.signals,
+        )
+        match move res {
+            .Ok(raw) => {
+                let cur = std.json.Cursor.new(raw)
+                let is_err = (try { cur.field("is_error")?.as_bool()? }).ok() ?? false
+                let txt = (try { cur.field("text")?.as_str()? }).ok() ?? raw
+                if is_err {
+                    return sanguine.core.ToolOutput.error(txt)
                 }
-                .Err(e) => {
-                    h.callbacks.push(.Toast { ext: ext_name.clone(), text: "tool failed: ${std.text.show(e)}" })
-                    return sanguine.core.ToolOutput.error("extension `$ext_name` tool `$short_name` failed: ${std.text.show(e)}")
-                }
+                return sanguine.core.ToolOutput.text(txt)
+            }
+            .Err(e) => {
+                h.callbacks.push(.Toast { ext: ext_name.clone(), text: "tool failed: ${std.text.show(e)}" })
+                return sanguine.core.ToolOutput.error("extension `$ext_name` tool `$short_name` failed: ${std.text.show(e)}")
             }
         }
     }
@@ -623,6 +796,7 @@ pub fn ExtensionHost.handle_command(
                 timeout_ms,
                 h.in_hook_depth,
                 mut h.callbacks,
+                mut h.signals,
             )
             match move res {
                 .Ok(raw) => {
@@ -656,6 +830,7 @@ pub fn ExtensionHost.send_ui_event(
                 timeout_ms,
                 h.in_hook_depth,
                 mut h.callbacks,
+                mut h.signals,
             )
             if res is .Err(err) {
                 h.callbacks.push(.Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${std.text.show(err)}" })
@@ -665,46 +840,74 @@ pub fn ExtensionHost.send_ui_event(
     }
 }
 
+/// Replays branch-scoped state to ALL loaded extensions; extensions with no entry on the
+/// target branch receive an explicit empty `state_json: ""` so stale branch state resets.
 pub fn ExtensionHost.replay_state(
     mut h: ExtensionHost,
     states: [(str, str)],
 ) needs { std.sys.Clock } {
-    for pair in states {
-        let target_ext = pair.0
-        let state_json = pair.1
-        for i in 0..h.exts.len() {
-            if h.exts[i].manifest.name == target_ext {
-                let params = "{\"state_json\":${std.json.encode(state_json)}}"
-                let timeout_ms = h.exts[i].manifest.timeout_ms
-                let res = try call_rpc_full_duplex(
-                    target_ext,
-                    mut h.exts[i].proc,
-                    "state.restore",
-                    params,
-                    timeout_ms,
-                    h.in_hook_depth,
-                    mut h.callbacks,
-                )
-                if res is .Err(e) {
-                    h.callbacks.push(.Toast { ext: target_ext.clone(), text: "state.restore failed: ${std.text.show(e)}" })
-                }
-                break
-            }
+    for e in mut h.exts {
+        let target_ext = e.manifest.name.clone()
+        let state_json = for pair in states {
+            if pair.0 == target_ext { break pair.1.clone() }
+        } else {
+            ""
+        }
+        let params = "{\"state_json\":${std.json.encode(state_json)}}"
+        let timeout_ms = e.manifest.timeout_ms
+        let res = try call_rpc_full_duplex(
+            target_ext,
+            mut e.proc,
+            "state.restore",
+            params,
+            timeout_ms,
+            h.in_hook_depth,
+            mut h.callbacks,
+            mut h.signals,
+        )
+        if res is .Err(err) {
+            h.callbacks.push(.Toast { ext: target_ext.clone(), text: "state.restore failed: ${std.text.show(err)}" })
         }
     }
 }
 
-/// Fires `point` across all subscribed extensions, enforcing `fail_open` vs `fail_closed`
-/// policies and blocking re-entrant `host.run_tool` calls during active hooks.
+priv fn failed_guard_blocks(fg: FailedGuard, hk_name: str) -> bool {
+    if fg.deny_all_security_hooks && (hk_name == "tool_call" || hk_name == "pre_request") {
+        return true
+    }
+    for dh in fg.denied_hooks {
+        if dh == hk_name {
+            return true
+        }
+    }
+    false
+}
+
+/// Fires `point` across all failed-guard placeholders and subscribed live extensions,
+/// preserving the `{"name": ..., "args": ...}` envelope across chained `tool_call` rewrites.
 pub fn ExtensionHost.fire_hook(
     mut h: ExtensionHost,
     point: sanguine.core.HookPoint,
     payload_json: str,
 ) -> sanguine.core.HookDecision needs { std.sys.Clock } {
     let hk_name = hook_point_name(point)
+    for fg in h.failed_guards {
+        if failed_guard_blocks(fg, hk_name) {
+            return .Deny {
+                reason: "fail-closed guard `${fg.name}` did not start cleanly (${fg.reason})",
+            }
+        }
+    }
+
     h.in_hook_depth += 1
     defer { h.in_hook_depth -= 1 }
 
+    let orig_tool_name: Option<str> = if point == .ToolCall {
+        let cur = std.json.Cursor.new(payload_json)
+        (try { cur.field("name")?.as_str()? }).ok()
+    } else {
+        .None
+    }
     let current_payload = payload_json.clone()
     let rewritten: Option<str> = .None
     for i in 0..h.exts.len() {
@@ -714,6 +917,12 @@ pub fn ExtensionHost.fire_hook(
         }
         let ext_name = h.exts[i].manifest.name.clone()
         let timeout_ms = h.exts[i].manifest.timeout_ms
+        if !h.exts[i].proc.alive {
+            if policy == .FailClosed {
+                return .Deny { reason: "extension `$ext_name` is quarantined/stopped (fail_closed on `$hk_name`)" }
+            }
+            continue
+        }
         let params = "{\"hook\":${std.json.encode(hk_name)},\"payload\":${std.json.encode(current_payload)}}"
         let res = try call_rpc_full_duplex(
             ext_name,
@@ -723,6 +932,7 @@ pub fn ExtensionHost.fire_hook(
             timeout_ms,
             h.in_hook_depth,
             mut h.callbacks,
+            mut h.signals,
         )
         match move res {
             .Ok(raw) => {
@@ -733,18 +943,18 @@ pub fn ExtensionHost.fire_hook(
                     return .Deny { reason }
                 } else if act == "rewrite_args" {
                     if (try { cur.field("args_json")?.as_str()? }).ok() is .Some(next_args) {
-                        rewritten = .Some(next_args.clone())
-                        current_payload = next_args
+                        let clean_args = sanguine.llm.sanitize_json_object(next_args)
+                        rewritten = .Some(clean_args.clone())
+                        if orig_tool_name is .Some(tname) {
+                            current_payload = "{\"name\":${std.json.encode(tname)},\"args\":${clean_args}}"
+                        } else {
+                            current_payload = clean_args
+                        }
                     }
                 }
             }
             .Err(e) => {
-                let eff_pol: FailurePolicy = if policy == .FailClosed || (default_failure_policy(hk_name) == .FailClosed && policy != .FailOpen) {
-                    .FailClosed
-                } else {
-                    .FailOpen
-                }
-                if eff_pol == .FailClosed {
+                if policy == .FailClosed {
                     return .Deny { reason: "extension `$ext_name` failed closed on `$hk_name`: ${std.text.show(e)}" }
                 }
                 h.callbacks.push(.Toast {
@@ -774,9 +984,17 @@ pub fn ExtensionHost.reload(
     states: [(str, str)],
 ) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     drain_and_close_extensions(mut h.exts)
+    h.failed_guards = []
     let warnings: Vec<str> = []
-    let manifests = discover_manifests(h.dirs.view_of(), h.include_user, mut warnings)
-    let fresh = spawn_extensions(move manifests, mut h.callbacks, mut warnings)
+    let manifests = discover_manifests(h.dirs.view_of(), h.include_user, mut h.failed_guards, mut warnings)
+    let fresh = spawn_extensions(
+        move manifests,
+        h.base_env.view_of(),
+        mut h.failed_guards,
+        mut h.callbacks,
+        mut h.signals,
+        mut warnings,
+    )
     for e in move fresh {
         h.exts.push(move e)
     }
@@ -798,6 +1016,11 @@ pub layer ExtensionHookBus(
     fn fire(point: sanguine.core.HookPoint, payload_json: str) -> sanguine.core.HookDecision {
         std.sync.Shared.with_mutex(host) { mut h =>
             h.fire_hook(point, payload_json)
+        }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        std.sync.Shared.with_mutex(host) { mut h =>
+            h.drain_signals()
         }
     }
 }

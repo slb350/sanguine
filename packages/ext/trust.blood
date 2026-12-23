@@ -7,92 +7,229 @@ pub enum TrustStatus {
     Modified { old_hash: str, new_hash: str }
 }
 
+priv enum ExecArtifactKind {
+    File { full_path: str }
+    Symlink { target: str, resolved_file: Option<str> }
+    Sentinel { detail: str }
+}
+
+priv struct ExecArtifact {
+    rel: str
+    kind: ExecArtifactKind
+}
+
+priv fn already_visited(visited: [str], key: str) -> bool {
+    for v in visited {
+        if v == key { break true }
+    } else {
+        false
+    }
+}
+
+priv fn resolve_link_path(link_path: str, target: str) -> str {
+    if target.starts_with("/") {
+        return std.path.normalize(target)
+    }
+    let parent = (try std.path.parent(link_path)).ok() ?? "."
+    std.path.normalize(std.path.join(parent, target))
+}
+
 priv fn collect_files_recursive(
     dir: str,
     rel_prefix: str,
-    mut out: Vec<(str, str)>,
+    mut out: Vec<ExecArtifact>,
+    mut visited: Vec<str>,
     depth: u64,
 ) needs { std.sys.Fs } {
     if depth > 16 {
+        out.push(ExecArtifact {
+            rel: rel_prefix.clone(),
+            kind: .Sentinel { detail: "DEPTH_LIMIT_EXCEEDED" },
+        })
         return
     }
+    let canon = (try std.sys.Fs.resolve(dir)).ok() ?? std.path.normalize(dir)
+    if already_visited(visited.view_of(), canon) {
+        out.push(ExecArtifact {
+            rel: rel_prefix.clone(),
+            kind: .Sentinel { detail: "SYMLINK_CYCLE:$canon" },
+        })
+        return
+    }
+    visited.push(canon)
+
     let list_res = try std.sys.Fs.list(dir)
     let .Ok(entries) = move list_res else {
+        if (try std.sys.Fs.exists(dir)).ok() ?? false {
+            out.push(ExecArtifact {
+                rel: rel_prefix.clone(),
+                kind: .Sentinel { detail: "UNLISTABLE_DIR" },
+            })
+        }
         return
     }
     for e in move entries {
-        if e.name == "." || e.name == ".." || e.name == ".git" || e.name == "__pycache__" || e.name == "node_modules" {
+        if e.name == "." || e.name == ".." {
             continue
         }
         let full = std.path.join(dir, e.name)
         let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
-        if e.kind is .Dir {
-            collect_files_recursive(full, rel, mut out, depth + 1)
-        } else if e.kind is .File {
-            out.push((rel, full))
+        match e.kind {
+            .Dir => collect_files_recursive(full, rel, mut out, mut visited, depth + 1)
+            .File => out.push(ExecArtifact { rel, kind: .File { full_path: full } })
+            .Symlink => {
+                let target = (try std.sys.Fs.read_link(full)).ok() ?? "UNREADABLE_LINK"
+                let resolved = (try std.sys.Fs.resolve(full)).ok() ?? resolve_link_path(full, target)
+                let target_st = try std.sys.Fs.stat(resolved)
+                match target_st {
+                    .Ok(st) => {
+                        if st.kind is .Dir {
+                            out.push(ExecArtifact {
+                                rel: rel.clone(),
+                                kind: .Symlink { target, resolved_file: .None },
+                            })
+                            collect_files_recursive(resolved, rel, mut out, mut visited, depth + 1)
+                        } else if st.kind is .File {
+                            out.push(ExecArtifact {
+                                rel,
+                                kind: .Symlink { target, resolved_file: .Some(resolved) },
+                            })
+                        } else {
+                            out.push(ExecArtifact {
+                                rel,
+                                kind: .Sentinel { detail: "SYMLINK_SPECIAL:$target" },
+                            })
+                        }
+                    }
+                    .Err(_) => {
+                        out.push(ExecArtifact {
+                            rel,
+                            kind: .Sentinel { detail: "DANGLING_SYMLINK:$target" },
+                        })
+                    }
+                }
+            }
+            _ => {
+                out.push(ExecArtifact {
+                    rel,
+                    kind: .Sentinel { detail: "NON_REGULAR_ENTRY" },
+                })
+            }
         }
     }
 }
 
-priv fn add_if_file(repo_root: str, rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+priv fn add_if_file_or_link(repo_root: str, rel: str, mut out: Vec<ExecArtifact>) needs { std.sys.Fs } {
     let full = std.path.join(repo_root, rel)
-    if (try std.sys.Fs.stat(full)) is .Ok(st) && st.kind is .File {
-        out.push((rel.clone(), full))
+    let lst = try std.sys.Fs.lstat(full)
+    let .Ok(st) = lst else {
+        return
+    }
+    match st.kind {
+        .File => out.push(ExecArtifact { rel: rel.clone(), kind: .File { full_path: full } })
+        .Symlink => {
+            let target = (try std.sys.Fs.read_link(full)).ok() ?? "UNREADABLE_LINK"
+            let resolved = (try std.sys.Fs.resolve(full)).ok() ?? resolve_link_path(full, target)
+            if (try std.sys.Fs.stat(resolved)) is .Ok(rst) && rst.kind is .File {
+                out.push(ExecArtifact {
+                    rel: rel.clone(),
+                    kind: .Symlink { target, resolved_file: .Some(resolved) },
+                })
+            } else {
+                out.push(ExecArtifact {
+                    rel: rel.clone(),
+                    kind: .Sentinel { detail: "DANGLING_CONFIG_SYMLINK:$target" },
+                })
+            }
+        }
+        _ => {
+            out.push(ExecArtifact {
+                rel: rel.clone(),
+                kind: .Sentinel { detail: "NON_FILE_CONFIG" },
+            })
+        }
     }
 }
 
-priv fn sort_pairs_by_rel(mut items: Vec<(str, str)>) {
+priv fn sort_artifacts_by_rel(mut items: Vec<ExecArtifact>) {
     let n = items.len()
     let i: u64 = 1
     while i < n {
         let j = i
-        while j > 0 && items[j].0 < items[j - 1].0 {
-            let tmp_r = items[j - 1].0.clone()
-            let tmp_f = items[j - 1].1.clone()
-            items[j - 1] = (items[j].0.clone(), items[j].1.clone())
-            items[j] = (tmp_r, tmp_f)
+        while j > 0 && items[j].rel < items[j - 1].rel {
+            let tmp = items[j - 1].clone()
+            items[j - 1] = items[j].clone()
+            items[j] = move tmp
             j -= 1
         }
         i += 1
     }
 }
 
-priv fn collect_repo_exec_files(repo_root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+priv fn collect_repo_exec_artifacts(repo_root: str) -> Vec<ExecArtifact> needs { std.sys.Fs } {
     let norm = std.path.normalize(repo_root)
-    let files: Vec<(str, str)> = []
-    collect_files_recursive(std.path.join(norm, ".sanguine/extensions"), ".sanguine/extensions", mut files, 0)
-    add_if_file(norm, ".sanguine/mcp.json", mut files)
-    add_if_file(norm, ".sanguine/config.toml", mut files)
-    collect_files_recursive(std.path.join(norm, ".pi/extensions"), ".pi/extensions", mut files, 0)
-    add_if_file(norm, ".pi/mcp.json", mut files)
-    add_if_file(norm, ".codex/config.toml", mut files)
-    sort_pairs_by_rel(mut files)
+    let files: Vec<ExecArtifact> = []
+    let visited: Vec<str> = []
+    collect_files_recursive(std.path.join(norm, ".sanguine/extensions"), ".sanguine/extensions", mut files, mut visited, 0)
+    add_if_file_or_link(norm, ".sanguine/mcp.json", mut files)
+    add_if_file_or_link(norm, ".sanguine/config.toml", mut files)
+    collect_files_recursive(std.path.join(norm, ".pi/extensions"), ".pi/extensions", mut files, mut visited, 0)
+    add_if_file_or_link(norm, ".pi/mcp.json", mut files)
+    add_if_file_or_link(norm, ".codex/config.toml", mut files)
+    sort_artifacts_by_rel(mut files)
     files
 }
 
 /// Returns `true` if `repo_root` contains any repo-local executable extension or MCP/config
-/// files that require user trust approval before loading.
+/// files (including symlinks, skipped-name directories, or dangling/unreadable entries) that
+/// require user trust approval before loading.
 pub fn repo_has_local_executables(repo_root: str) -> bool needs { std.sys.Fs } {
-    !collect_repo_exec_files(repo_root).is_empty()
+    !collect_repo_exec_artifacts(repo_root).is_empty()
 }
 
 /// Computes a deterministic SHA-256 hex digest over all repo-local executable extension
-/// scripts and MCP/tool config files under `repo_root`.
+/// scripts, symlink targets + resolved contents, and MCP/tool config files under `repo_root`.
 pub fn compute_repo_exec_hash(repo_root: str) -> str needs { std.sys.Fs } {
-    let files = collect_repo_exec_files(repo_root)
+    let items = collect_repo_exec_artifacts(repo_root)
     let acc = std.bytes.Bytes.new()
-    for pair in move files {
-        acc.push_str(pair.0)
+    for item in move items {
+        acc.push_str(item.rel)
         acc.push_byte(0u8)
-        let bytes_res = try std.sys.Fs.read(pair.1)
-        match move bytes_res {
-            .Ok(b) => {
-                acc.push_u64(b.len())
+        match item.kind {
+            .File { full_path } => {
+                acc.push_str("F")
                 acc.push_byte(0u8)
-                acc.push_bytes(b.view_of())
+                let bytes_res = try std.sys.Fs.read(full_path)
+                match move bytes_res {
+                    .Ok(b) => {
+                        acc.push_u64(b.len())
+                        acc.push_byte(0u8)
+                        acc.push_bytes(b.view_of())
+                    }
+                    .Err(_) => acc.push_str("UNREADABLE")
+                }
             }
-            .Err(_) => {
-                acc.push_str("UNREADABLE")
+            .Symlink { target, resolved_file } => {
+                acc.push_str("L")
+                acc.push_byte(0u8)
+                acc.push_str(target)
+                acc.push_byte(0u8)
+                if resolved_file is .Some(rf) {
+                    let bytes_res = try std.sys.Fs.read(rf)
+                    match move bytes_res {
+                        .Ok(b) => {
+                            acc.push_u64(b.len())
+                            acc.push_byte(0u8)
+                            acc.push_bytes(b.view_of())
+                        }
+                        .Err(_) => acc.push_str("UNREADABLE_LINK_TARGET")
+                    }
+                }
+            }
+            .Sentinel { detail } => {
+                acc.push_str("S")
+                acc.push_byte(0u8)
+                acc.push_str(detail)
             }
         }
         acc.push_byte(0u8)

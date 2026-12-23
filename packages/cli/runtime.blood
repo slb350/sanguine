@@ -125,6 +125,27 @@ pub fn bundled_docs_text(topic: str) -> str {
     out.to_str() ?? ""
 }
 
+pub fn embedded_sanguine_skill_body() -> str {
+    "# Sanguine Self-Awareness Skill\n\nUse this guide when authoring, debugging, or reloading Sanguine extensions, skills, MCP servers, or read-only interop mounts.\n\n## Inspect Built-In Docs\n- `sanguine docs extension-protocol` — Tier A JSON-RPC 2.0 wire spec, hooks, and widget AST\n- `sanguine docs architecture` — Blood 0.0.19 10-package DAG & capability boundaries\n- `sanguine interop inspect` — strictly read-only summary of Antigravity, pi, and Codex configs\n- `sanguine auth status` — redacted OAuth login status (`~/.sanguine/auth.json`, mode `0600`)\n\n## Authoring Extensions (Tier A JSON-RPC)\nCreate `~/.sanguine/extensions/<name>/extension.toml` (or `<repo>/.sanguine/extensions/<name>/extension.toml`, requires SHA-256 trust approval) with a newline-delimited JSON-RPC 2.0 script on stdin/stdout (logs to stderr). Run `/reload` inside Sanguine to hot-restart extensions and replay `session.append_state`.\n\n## Authoring Lazy Markdown Skills\nCreate `~/.sanguine/skills/<name>/SKILL.md` with YAML frontmatter (`name:` and `description:`). Load on demand via `load_skill` or `/skill:<name>`.\n\n## Adding Lazy MCP Servers\nAdd entries under `mcpServers` in `~/.sanguine/mcp.json` (stdio or Streamable HTTP with `url`, `headers`, `bearerEnv`, `oauthProvider`). Servers stay lazy until `mcp_search` + `mcp_enable` (unless `eager: true`).\n"
+}
+
+/// Discovers Markdown skills across `dirs` and registers the embedded `"sanguine"` fallback skill
+/// when `include_bundled == true` so Sanguine is self-aware from any working directory.
+pub fn discover_skills_with_bundled(
+    dirs: [(str, str)],
+    include_bundled: bool,
+) -> sanguine.ext.SkillIndex needs { std.sys.Fs } {
+    let idx = sanguine.ext.discover_skills(dirs)
+    if include_bundled {
+        idx.add_embedded(
+            "sanguine",
+            "Self-awareness guide for extending Sanguine with JSON-RPC extensions, declarative TUI widgets, Markdown skills, lazy MCP servers, and read-only external harness interop.",
+            embedded_sanguine_skill_body(),
+        )
+    }
+    idx
+}
+
 /// Runs PKCE OAuth 2.0/2.1 loopback login and saves the token under exclusive lock to `~/.sanguine/auth.json` (`0600`).
 pub fn run_auth_login(provider: str) -> u8 needs {
     std.sys.Env,
@@ -136,10 +157,29 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
 } {
-    let cfg = if provider == "openai-codex" || provider == "codex" {
-        sanguine.auth.codex_oauth_profile()
+    let cfg_opt: Option<sanguine.auth.OAuthProviderConfig> = if provider == "openai-codex" || provider == "codex" {
+        .Some(sanguine.auth.codex_oauth_profile())
     } else {
-        write_stderr("sanguine auth login: unsupported OAuth provider `$provider` (supported: `openai-codex`)")
+        let root = sanguine_root()
+        let cfg_path = std.path.join(root, "config.toml")
+        let custom_opt: Option<sanguine.auth.OAuthProviderConfig> = .None
+        if (try std.sys.Fs.exists(cfg_path)).ok() ?? false {
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
+            if raw_opt is .Some(raw) {
+                if (try sanguine.llm.SanguineConfig.parse_toml(raw)) is .Ok(scfg) {
+                    for oc in sanguine.ext.oauth_configs_from_sanguine_config(scfg) {
+                        if oc.name == provider {
+                            custom_opt = .Some(oc.clone())
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        custom_opt
+    }
+    let .Some(cfg) = move cfg_opt else {
+        write_stderr("sanguine auth login: unsupported OAuth provider `$provider` (supported: `openai-codex` or `[oauth.$provider]` in ~/.sanguine/config.toml)")
         return 2u8
     }
     let pkce_res = try sanguine.auth.generate_pkce()
@@ -152,19 +192,24 @@ pub fn run_auth_login(provider: str) -> u8 needs {
         write_stderr("sanguine auth login: failed to generate OAuth state")
         return 1u8
     }
-    let bind_res = try sanguine.auth.bind_callback_listener()
+    let bind_res = try sanguine.auth.bind_callback_listener_on(cfg.callback_port)
     let .Ok((listener, port)) = move bind_res else {
-        write_stderr("sanguine auth login: failed to bind 127.0.0.1 callback listener")
+        write_stderr("sanguine auth login: failed to bind loopback callback port ${cfg.callback_port}")
         return 1u8
     }
-    let redirect_uri = "http://127.0.0.1:${port}/callback"
+    let host_label = if cfg.name == "openai-codex" { "localhost" } else { "127.0.0.1" }
+    let cb_path = if cfg.callback_path.is_empty() { "/callback" } else { cfg.callback_path }
+    let redirect_uri = "http://${host_label}:${port}${cb_path}"
     let auth_url = sanguine.auth.build_authorize_url(cfg, redirect_uri, pkce, state)
-    write_stdout("Open the following URL in your browser to sign in to `${cfg.name}`:\n\n  ${auth_url}\n\nWaiting for loopback callback on 127.0.0.1:${port} (timeout 180s)...\n")
+    write_stdout("Open the following URL in your browser to sign in to `${cfg.name}`:\n\n  ${auth_url}\n\nWaiting for loopback callback on ${redirect_uri} (timeout 180s)...\n")
 
-    let code_res = try sanguine.auth.await_callback(move listener, state, 180_000u64)
-    let .Ok(code) = move code_res else {
-        write_stderr("sanguine auth login: authorization callback failed or timed out")
-        return 1u8
+    let code_res = try sanguine.auth.await_callback_on(move listener, cb_path, state, 180_000u64)
+    let code = match move code_res {
+        .Ok(c) => c
+        .Err(e) => {
+            write_stderr("sanguine auth login: authorization callback failed: ${std.text.show(e)}")
+            return 1u8
+        }
     }
     let form = sanguine.auth.build_token_exchange_form(cfg, code, redirect_uri, pkce.verifier)
     let resp_res = try sanguine.curl.post_json_response(
@@ -233,13 +278,20 @@ pub fn run_auth_logout(provider: str) -> u8 needs { std.sys.Env, std.sys.Fs, std
     }
 }
 
+@derive(Copy, Eq, Show)
+pub struct CompositeToolFlags {
+    pub enable_skills: bool = true
+    pub enable_mcp: bool = true
+}
+
 /// Composite `ToolRunner` unifying built-in tools, lazy skill/MCP discovery, enabled MCP tools,
 /// and Tier A JSON-RPC extension tools under one service layer.
 pub layer CompositeTools(
     sanitized_env: Vec<(str, str)>,
-    skills: sanguine.ext.SkillIndex,
+    skills: std.sync.Shared<std.sync.Mutex<sanguine.ext.SkillIndex>>,
     mcp: std.sync.Shared<std.sync.Mutex<sanguine.ext.McpManager>>,
     ext: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    flags: CompositeToolFlags,
 ): sanguine.core.ToolRunner needs {
     std.sys.Fs,
     std.sys.Clock,
@@ -253,11 +305,15 @@ pub layer CompositeTools(
     fn specs() -> Vec<sanguine.core.ToolSpec> {
         let out = sanguine.tools.default_specs()
         for d in sanguine.tools.lazy_discovery_specs() {
+            if d.name == "load_skill" && !flags.enable_skills { continue }
+            if (d.name == "mcp_search" || d.name == "mcp_enable") && !flags.enable_mcp { continue }
             out.push(d.clone())
         }
-        let mcp_specs = std.sync.Shared.with_mutex(mcp) { m => m.enabled_tool_specs() }
-        for ms in move mcp_specs {
-            out.push(move ms)
+        if flags.enable_mcp {
+            let mcp_specs = std.sync.Shared.with_mutex(mcp) { m => m.enabled_tool_specs() }
+            for ms in move mcp_specs {
+                out.push(move ms)
+            }
         }
         let ext_specs = std.sync.Shared.with_mutex(ext) { h => h.tool_specs() }
         for es in move ext_specs {
@@ -287,24 +343,33 @@ pub layer CompositeTools(
         cancel: std.tasks.CancelToken,
     ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
         if name == "load_skill" {
+            if !flags.enable_skills {
+                return sanguine.core.ToolOutput.error("load_skill disabled by --no-skills")
+            }
             let cur = std.json.Cursor.new(args_json)
             let sname = (try { cur.field("name")?.as_str()? }).ok() ?? ""
             if sname.is_empty() {
                 return sanguine.core.ToolOutput.error("load_skill: missing required field `name`")
             }
-            let body_opt: Option<str> = try skills.load_body(sname)
+            let body_opt: Option<str> = std.sync.Shared.with_mutex(skills) { sk => try sk.load_body(sname) }
             match move body_opt {
                 .Some(body) => return sanguine.core.ToolOutput.text(body)
                 .None => return sanguine.core.ToolOutput.error("load_skill: skill `$sname` not found")
             }
         }
         if name == "mcp_search" {
+            if !flags.enable_mcp {
+                return sanguine.core.ToolOutput.error("mcp_search disabled by --no-mcp")
+            }
             let cur = std.json.Cursor.new(args_json)
             let q = (try { cur.field("query")?.as_str()? }).ok() ?? ""
             let res = std.sync.Shared.with_mutex(mcp) { m => m.search(q) }
             return sanguine.core.ToolOutput.text(res)
         }
         if name == "mcp_enable" {
+            if !flags.enable_mcp {
+                return sanguine.core.ToolOutput.error("mcp_enable disabled by --no-mcp")
+            }
             let cur = std.json.Cursor.new(args_json)
             let srv = (try { cur.field("server")?.as_str()? }).ok() ?? ""
             if srv.is_empty() {
@@ -325,7 +390,7 @@ pub layer CompositeTools(
         }
         if name.starts_with("mcp__") {
             return std.sync.Shared.with_mutex(mcp) { mut m =>
-                m.call_tool(session_id, name, args_json)
+                m.call_tool_cancellable(session_id, name, args_json, cancel)
             }
         }
         if name.starts_with("ext__") {

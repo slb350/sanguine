@@ -54,6 +54,13 @@ pub enum UiMsg {
     WorkerIdle
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
     ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
+    ExtToast { ext: str, text: str }
+    ExtCommands { cmds: Vec<str> }
+    InteropReport { report: str }
+    SystemLine { text: str }
+    StatusNotice { text: str }
+    ModelUpdated { selector: str, n_ctx: u64 }
+    OpenTrustModal { hash: str, reason: str }
     ToggleFullscreen
     CloseOverlay
     SelectTreeNode { id: str }
@@ -530,6 +537,29 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
     }
     s.push_transcript_line("user", trimmed)
     .StartTurn { text: trimmed }
+}
+
+pub fn AppState.has_ext_modal(s: AppState) -> bool {
+    for w in s.ext_widgets {
+        if w.slot == .Modal && w.node is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
+    let dismissed: Vec<str> = []
+    let kept: Vec<sanguine.ext.WidgetUpdate> = []
+    for w in s.ext_widgets {
+        if w.slot == .Modal && w.node is .Some(_) {
+            dismissed.push(w.ext.clone())
+        } else {
+            kept.push(w.clone())
+        }
+    }
+    s.ext_widgets = move kept
+    dismissed
 }
 
 pub fn handle_escape(mut s: AppState) -> InputSubmitAction {

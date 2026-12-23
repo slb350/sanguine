@@ -42,7 +42,9 @@ test "interop discovers Antigravity, pi, and Codex configs read-only with preced
             codex: true,
         }
         let inv = sanguine.interop.discover_all(home, repo, mounts)
-        assert inv.warnings.is_empty()
+        // Literal apiKey in pi models.json produces a redacted warning without leaking the secret
+        assert inv.warnings.len() == 1 && inv.warnings[0].contains("skipped literal apiKey")
+        assert !inv.warnings[0].contains("sk-pi-secret-do-not-leak")
 
         // MCP precedence: shared_srv comes from sanguine, plus cua-driver, pi-docs, cx_stdio, cx_http (cx_disabled skipped!)
         assert inv.mcp_servers.len() == 5
@@ -110,5 +112,76 @@ test "interop isolates malformed config in one harness without breaking discover
         })
         assert inv.warnings.len() >= 2
         assert inv.mcp_servers.len() == 1 && inv.mcp_servers[0].name == "ok-ag"
+    }
+}
+
+test "interop redacts URL secrets, blocks writes into external harness dirs or self-imports, and parses Codex/pi details" {
+    provide { std.sys.MemFs } {
+        let home = "/home/sec"
+        let repo = "/work/sec"
+        std.sys.Fs.make_dir_all("${home}/.gemini/config")?
+        std.sys.Fs.make_dir_all("${home}/.pi/agent")?
+        std.sys.Fs.make_dir_all("${home}/.codex")?
+        std.sys.Fs.make_dir_all(repo)?
+
+        // Antigravity MCP with URL userinfo + query token + custom headers + timeoutMs
+        std.sys.write_text(
+            "${home}/.gemini/config/mcp_config.json",
+            "{\"mcpServers\":{\"sec_http\":{\"url\":\"https://alice:pw999@mcp.example.com/v1?api_key=tok777\",\"headers\":{\"X-Auth\":\"hdr_sec\"},\"timeoutMs\":45000}}}",
+        )?
+        // pi model with ALLCAPS literal token (no underscore) + LAN URL -> literal token NOT treated as env var & LAN classified LocalOpenAi!
+        std.sys.write_text(
+            "${home}/.pi/agent/models.json",
+            "{\"providers\":{\"lan-box\":{\"baseUrl\":\"http://192.168.1.50:8080/v1\",\"api\":\"openai-completions\",\"apiKey\":\"LITERALTOKEN998877\",\"models\":[{\"id\":\"qwen-lan\",\"contextWindow\":65536}]}}}",
+        )?
+        // Codex config with top-level model, model_context_window, wire_api = responses, http_headers
+        std.sys.write_text(
+            "${home}/.codex/config.toml",
+            "model = \"gpt-5.4\"\nmodel_context_window = 272000\n\n[mcp_servers.cx_hdr]\nurl = \"https://mcp.codex.example/v1\"\n[mcp_servers.cx_hdr.http_headers]\nX-Codex = \"cx_secret\"\n\n[model_providers.my_resp]\nbase_url = \"https://api.example.com/v1\"\nwire_api = \"responses\"\nenv_key = \"MY_RESP_KEY\"\n",
+        )?
+        std.sys.write_text("${home}/.pi/agent/SYSTEM.md", "# Source\n")?
+
+        let inv = sanguine.interop.discover_all(home, repo, sanguine.interop.InteropMountConfig {
+            antigravity: true,
+            pi: true,
+            codex: true,
+        })
+        let rep = sanguine.interop.format_inspect_report(inv)
+        assert !rep.contains("pw999") && !rep.contains("tok777") && !rep.contains("hdr_sec") && !rep.contains("LITERALTOKEN998877")
+
+        let found_lan = for m in inv.models {
+            if m.provider == "lan-box" && m.id == "qwen-lan" && m.kind == .LocalOpenAi && m.api_key_env.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_lan
+
+        let found_codex_model = for m in inv.models {
+            if m.provider == "my_resp" && m.id == "gpt-5.4" && m.n_ctx == 272_000 && m.kind == .OpenAiResponses {
+                break true
+            }
+        } else {
+            false
+        }
+        assert found_codex_model
+
+        let found_hdrs = for s in inv.mcp_servers {
+            if s.name == "sec_http" && s.timeout_ms == 45_000 {
+                if s.transport is .StreamableHttp { headers, .. } && headers.len() == 1 {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        assert found_hdrs
+
+        // import_rule_snippet MUST refuse external harness dirs and self-imports!
+        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.pi/agent/SYSTEM.md")) is .Err
+        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.codex/AGENTS.md")) is .Err
+        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.gemini/config/rules/x.md")) is .Err
+        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${repo}/.codex/AGENTS.md")) is .Err
     }
 }

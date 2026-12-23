@@ -9,7 +9,13 @@ pub enum McpError {
 
 priv const MAX_MCP_IMAGE_BYTES: u64 = 10_485_760
 priv const MAX_MCP_IMAGE_B64_CHARS: u64 = 14_000_000
-priv const MCP_TIMEOUT_MS: u64 = 15_000
+priv const MCP_TEXT_SPILL_BYTES: u64 = 32_768
+priv const MCP_DEFAULT_TIMEOUT_MS: u64 = 30_000
+
+priv struct McpToolRoute {
+    priv exposed_name: str
+    priv raw_name: str
+}
 
 priv struct LiveMcpServer {
     priv spec: sanguine.core.McpServerSpec
@@ -19,6 +25,7 @@ priv struct LiveMcpServer {
     priv resolved_bearer: str
     priv enabled: bool
     priv tools: Vec<sanguine.core.ToolSpec>
+    priv tool_routes: Vec<McpToolRoute>
 }
 
 priv fn LiveMcpServer.close(move s: LiveMcpServer) needs { std.sys.Process } {
@@ -28,13 +35,23 @@ priv fn LiveMcpServer.close(move s: LiveMcpServer) needs { std.sys.Process } {
     }
 }
 
+priv fn drain_server_procs(mut procs: Vec<RpcProc>) needs { std.sys.Process } {
+    while !procs.is_empty() {
+        if (try procs.pop()) is .Ok(p) {
+            RpcProc.close(move p)
+        }
+    }
+}
+
 pub struct McpManager {
     priv servers: Vec<LiveMcpServer>
     priv auth_store_path: str
+    priv base_env: Vec<(str, str)>
+    priv oauth_providers: Vec<sanguine.auth.OAuthProviderConfig>
 }
 
 pub fn McpManager.empty() -> McpManager {
-    McpManager { servers: [], auth_store_path: "" }
+    McpManager { servers: [], auth_store_path: "", base_env: [], oauth_providers: [] }
 }
 
 pub fn McpManager.new(move specs: Vec<sanguine.core.McpServerSpec>) -> McpManager {
@@ -48,9 +65,40 @@ pub fn McpManager.new(move specs: Vec<sanguine.core.McpServerSpec>) -> McpManage
             resolved_bearer: "",
             enabled: false,
             tools: [],
+            tool_routes: [],
         })
     }
-    McpManager { servers: move servers, auth_store_path: "" }
+    McpManager { servers: move servers, auth_store_path: "", base_env: [], oauth_providers: [] }
+}
+
+pub fn McpManager.set_base_env(mut m: McpManager, env: Vec<(str, str)>) {
+    m.base_env = env.clone()
+}
+
+pub fn McpManager.set_oauth_providers(mut m: McpManager, cfgs: Vec<sanguine.auth.OAuthProviderConfig>) {
+    m.oauth_providers = cfgs.clone()
+}
+
+pub fn McpManager.add_specs(mut m: McpManager, move specs: Vec<sanguine.core.McpServerSpec>) {
+    for sp in move specs {
+        let dup = for ex in m.servers {
+            if ex.spec.name == sp.name { break true }
+        } else {
+            false
+        }
+        if !dup {
+            m.servers.push(LiveMcpServer {
+                spec: move sp,
+                procs: [],
+                http_session_id: .None,
+                http_next_id: 1i64,
+                resolved_bearer: "",
+                enabled: false,
+                tools: [],
+                tool_routes: [],
+            })
+        }
+    }
 }
 
 /// Captures `bearer_env` values from the process environment on the main thread so worker
@@ -98,6 +146,83 @@ priv fn contains_icase(haystack: str, needle: str) -> bool {
     false
 }
 
+priv fn extract_url_host(url: str) -> str {
+    let .Ok(scheme_end) = (try url.find("://")) else {
+        return ""
+    }
+    let rest = url[scheme_end + 3..url.len()]
+    let end: u64 = for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b == '/' || b == '?' || b == '#' { break i }
+    } else {
+        rest.len()
+    }
+    let auth = rest[0..end]
+    let at_pos: Option<u64> = for i in 0..auth.len() {
+        if auth.byte(i) == '@' { break .Some(i) }
+    } else {
+        .None
+    }
+    let host_port = match at_pos {
+        .Some(at) => auth[at + 1..auth.len()]
+        .None => auth
+    }
+    if host_port.starts_with("[") {
+        if (try host_port.find("]")) is .Ok(rb) {
+            return host_port[1..rb].clone()
+        }
+    }
+    let colon: Option<u64> = for i in 0..host_port.len() {
+        if host_port.byte(i) == ':' { break .Some(i) }
+    } else {
+        .None
+    }
+    match colon {
+        .Some(c) => host_port[0..c].clone()
+        .None => host_port.clone()
+    }
+}
+
+priv fn is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1"
+}
+
+priv fn validate_http_cred_transport(
+    server_name: str,
+    url: str,
+    has_creds: bool,
+    oauth_provider: Option<str>,
+    oauth_cfgs: [sanguine.auth.OAuthProviderConfig],
+) fails { McpError } {
+    let host = extract_url_host(url)
+    if has_creds && !url.starts_with("https://") && !is_loopback_host(host) {
+        fail McpError.Transport {
+            message: "refusing to send MCP credentials over plaintext HTTP to non-loopback host `$host` (`$server_name`)",
+        }
+    }
+    if oauth_provider is .Some(prov) {
+        if prov == "openai-codex" || prov == "codex" {
+            fail McpError.Transport {
+                message: "refusing to bind `openai-codex` OAuth token to MCP server `$server_name`",
+            }
+        }
+        for oc in oauth_cfgs {
+            if oc.name == prov && !oc.allowed_hosts.is_empty() {
+                let allowed = for ah in oc.allowed_hosts {
+                    if ah == host { break true }
+                } else {
+                    false
+                }
+                if !allowed && !is_loopback_host(host) {
+                    fail McpError.Transport {
+                        message: "MCP server `$server_name` host `$host` is not in OAuth provider `$prov` allowed_hosts",
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Compact Turn-1 lazy MCP index listing server names and connection status only (zero full schemas).
 pub fn McpManager.format_lazy_index(m: McpManager) -> str {
     if m.servers.is_empty() {
@@ -143,11 +268,17 @@ pub fn McpManager.search(m: McpManager, query: str) -> str {
     out.to_str() ?? ""
 }
 
-priv fn mcp_stdio_rpc(
+priv fn clamp_mcp_timeout(raw: u64) -> u64 {
+    let base = if raw == 0 { MCP_DEFAULT_TIMEOUT_MS } else { raw }
+    std.num.min<u64>(std.num.max<u64>(base, 500u64), 300_000u64)
+}
+
+priv fn mcp_stdio_rpc_timeout(
     server_name: str,
     mut proc: RpcProc,
     method: str,
     params_json: Option<str>,
+    timeout_ms: u64,
 ) -> str needs { std.sys.Clock } fails { McpError } {
     let req_res = try proc.send_request(method, params_json)
     let .Ok(req_id) = req_res else {
@@ -155,32 +286,107 @@ priv fn mcp_stdio_rpc(
     }
     let want_id = jsonrpc.Id.Int { value: req_id }
     let start_ns = std.sys.Clock.now()
-    let deadline_ns = start_ns + (MCP_TIMEOUT_MS * 1_000_000)
+    let deadline_ns = start_ns + (clamp_mcp_timeout(timeout_ms) * 1_000_000)
     loop {
         let now_ns = std.sys.Clock.now()
         if now_ns >= deadline_ns {
+            proc.alive = false
             fail McpError.Transport { message: "MCP `$server_name` timed out on `$method`" }
         }
         let rem_ms = std.num.max<u64>(1u64, (deadline_ns - now_ns) / 1_000_000)
-        let msg_res = try proc.read_next_message(rem_ms)
-        let .Ok(msg) = move msg_res else {
-            fail McpError.Transport { message: "MCP `$server_name` closed or errored while awaiting `$method`" }
-        }
-        match move msg {
-            .Response { response } => {
-                if response.id == want_id {
-                    match move response.outcome {
-                        .Result { raw } => return raw
-                        .Error { error } => fail McpError.Protocol {
-                            message: "MCP `$server_name` error ${error.code}: ${error.message}",
+        let slice_ms = std.num.min<u64>(rem_ms, 200u64)
+        let msg_res = try proc.read_next_message(slice_ms)
+        match move msg_res {
+            .Ok(msg) => {
+                match msg {
+                    .Response { response } => {
+                        if response.id == want_id {
+                            match response.outcome {
+                                .Result { raw } => return raw.clone()
+                                .Error { error } => fail McpError.Protocol {
+                                    message: "MCP `$server_name` error ${error.code}: ${error.message}",
+                                }
+                            }
                         }
+                    }
+                    .Notification { .. } => continue
+                    .Request { request } => {
+                        if (try proc.send_response_err(request.id.clone(), -32601i32, "method not supported by client")) is .Err(_) {}
                     }
                 }
             }
-            .Notification { .. } => continue
-            .Request { request } => {
-                // Acknowledge unsupported server->client requests cleanly so server never stalls
-                if (try proc.send_response_err(request.id, -32601i32, "method not supported by client")) is .Err(_) {}
+            .Err(.Timeout { .. }) => {
+                if std.sys.Clock.now() < deadline_ns {
+                    proc.alive = true
+                    continue
+                }
+                proc.alive = false
+                fail McpError.Transport { message: "MCP `$server_name` timed out on `$method`" }
+            }
+            .Err(e) => {
+                fail McpError.Transport { message: "MCP `$server_name` error on `$method`: ${std.text.show(e)}" }
+            }
+        }
+    }
+}
+
+priv fn mcp_stdio_rpc_cancellable(
+    server_name: str,
+    mut proc: RpcProc,
+    method: str,
+    params_json: Option<str>,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { McpError } {
+    let req_res = try proc.send_request(method, params_json)
+    let .Ok(req_id) = req_res else {
+        fail McpError.Transport { message: "MCP `$server_name` failed to write `$method`" }
+    }
+    let want_id = jsonrpc.Id.Int { value: req_id }
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (clamp_mcp_timeout(timeout_ms) * 1_000_000)
+    loop {
+        if cancel.is_cancelled() {
+            proc.alive = false
+            fail McpError.Transport { message: "MCP `$server_name` `$method` cancelled" }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            proc.alive = false
+            fail McpError.Transport { message: "MCP `$server_name` timed out on `$method`" }
+        }
+        let rem_ms = std.num.max<u64>(1u64, (deadline_ns - now_ns) / 1_000_000)
+        let slice_ms = std.num.min<u64>(rem_ms, 200u64)
+        let msg_res = try proc.read_next_message(slice_ms)
+        match move msg_res {
+            .Ok(msg) => {
+                match msg {
+                    .Response { response } => {
+                        if response.id == want_id {
+                            match response.outcome {
+                                .Result { raw } => return raw.clone()
+                                .Error { error } => fail McpError.Protocol {
+                                    message: "MCP `$server_name` error ${error.code}: ${error.message}",
+                                }
+                            }
+                        }
+                    }
+                    .Notification { .. } => continue
+                    .Request { request } => {
+                        if (try proc.send_response_err(request.id.clone(), -32601i32, "method not supported by client")) is .Err(_) {}
+                    }
+                }
+            }
+            .Err(.Timeout { .. }) => {
+                if std.sys.Clock.now() < deadline_ns {
+                    proc.alive = true
+                    continue
+                }
+                proc.alive = false
+                fail McpError.Transport { message: "MCP `$server_name` timed out on `$method`" }
+            }
+            .Err(e) => {
+                fail McpError.Transport { message: "MCP `$server_name` error on `$method`: ${std.text.show(e)}" }
             }
         }
     }
@@ -229,15 +435,67 @@ priv fn extract_jsonrpc_result_from_body(
     }
 }
 
+priv fn find_oauth_cfg(
+    cfgs: [sanguine.auth.OAuthProviderConfig],
+    name: str,
+) -> Option<sanguine.auth.OAuthProviderConfig> {
+    for c in cfgs {
+        if c.name == name {
+            return .Some(c.clone())
+        }
+    }
+    .None
+}
+
+priv fn refresh_oauth_token_http(
+    oc: sanguine.auth.OAuthProviderConfig,
+    rt: str,
+) -> sanguine.auth.OAuthToken needs { std.sys.Clock, sanguine.curl.CurlSys } fails { sanguine.auth.AuthError } {
+    let form = sanguine.auth.build_token_refresh_form(oc, rt)
+    let resp_res = try sanguine.curl.post_json_response(
+        oc.token_url,
+        [sanguine.llm.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+        form,
+        20_000u64,
+    )
+    let .Ok(resp) = move resp_res else {
+        fail sanguine.auth.AuthError.OAuth { message: "MCP OAuth refresh HTTP request failed" }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail sanguine.auth.AuthError.OAuth { message: "MCP OAuth refresh returned HTTP ${resp.status}" }
+    }
+    let wall = std.time.wall_ns()
+    let now_ms = if wall > 0 { wall.to_u64() / 1_000_000u64 } else { 0u64 }
+    sanguine.auth.parse_token_response_json(resp.body, now_ms)?
+}
+
 priv fn resolve_http_auth_header(
     resolved_bearer: str,
     oauth_provider: Option<str>,
     auth_store_path: str,
-) -> Option<str> needs { std.sys.Fs } {
+    oauth_cfgs: [sanguine.auth.OAuthProviderConfig],
+    force_refresh: bool,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } {
     if !resolved_bearer.is_empty() {
         return .Some("Bearer $resolved_bearer")
     }
     if oauth_provider is .Some(prov) && !auth_store_path.is_empty() {
+        let wall = std.time.wall_ns()
+        let now_ms = if wall > 0 { wall.to_u64() / 1_000_000u64 } else { 0u64 }
+        if find_oauth_cfg(oauth_cfgs, prov) is .Some(oc) {
+            let tok_res = if force_refresh {
+                try sanguine.auth.AuthStore.force_refresh(auth_store_path, prov, { rt =>
+                    refresh_oauth_token_http(oc, rt)?
+                })
+            } else {
+                try sanguine.auth.AuthStore.refresh_if_expired(auth_store_path, prov, now_ms, { rt =>
+                    refresh_oauth_token_http(oc, rt)?
+                })
+            }
+            if tok_res is .Ok(tok) && !tok.access_token.is_empty() {
+                return .Some("${tok.token_type} ${tok.access_token}")
+            }
+        }
         if (try sanguine.auth.AuthStore.load_token(auth_store_path, prov)) is .Ok(.Some(tok)) {
             if !tok.access_token.is_empty() {
                 return .Some("${tok.token_type} ${tok.access_token}")
@@ -247,14 +505,78 @@ priv fn resolve_http_auth_header(
     .None
 }
 
+priv fn build_mcp_http_headers(
+    srv: LiveMcpServer,
+    extra_headers: [(str, str)],
+    oauth_provider: Option<str>,
+    auth_store_path: str,
+    oauth_cfgs: [sanguine.auth.OAuthProviderConfig],
+    force_refresh: bool,
+) -> Vec<sanguine.llm.HttpHeader> needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } {
+    let headers: Vec<sanguine.llm.HttpHeader> = [
+        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
+        sanguine.llm.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    for kv in extra_headers {
+        if !kv.0.is_empty() {
+            headers.push(sanguine.llm.HttpHeader { name: kv.0.clone(), value: kv.1.clone() })
+        }
+    }
+    if resolve_http_auth_header(srv.resolved_bearer, oauth_provider, auth_store_path, oauth_cfgs, force_refresh) is .Some(auth_v) {
+        headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: auth_v })
+    }
+    if srv.http_session_id is .Some(sid) {
+        headers.push(sanguine.llm.HttpHeader { name: "Mcp-Session-Id", value: sid.clone() })
+    }
+    headers
+}
+
+priv fn mcp_http_send_notification(
+    mut srv: LiveMcpServer,
+    url: str,
+    extra_headers: [(str, str)],
+    oauth_provider: Option<str>,
+    auth_store_path: str,
+    oauth_cfgs: [sanguine.auth.OAuthProviderConfig],
+    method: str,
+    params_json: Option<str>,
+) needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } fails { McpError } {
+    let msg = jsonrpc.Message.Notification {
+        notification: jsonrpc.Notification {
+            method: method.clone(),
+            params: params_json.clone(),
+        },
+    }
+    let enc_res = try jsonrpc.encode_message(msg)
+    let .Ok(wire) = move enc_res else {
+        fail McpError.Protocol { message: "failed to encode MCP HTTP notification for `${srv.spec.name}`" }
+    }
+    let headers = build_mcp_http_headers(srv, extra_headers, oauth_provider, auth_store_path, oauth_cfgs, false)
+    let resp_res = try sanguine.curl.post_json_response(url, headers, wire, clamp_mcp_timeout(srv.spec.timeout_ms))
+    let .Ok(resp) = move resp_res else {
+        fail McpError.Transport { message: "MCP HTTP notification failed for `${srv.spec.name}`" }
+    }
+    if resp.header("Mcp-Session-Id") is .Some(new_sid) && !new_sid.is_empty() {
+        srv.http_session_id = .Some(new_sid)
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail McpError.Transport { message: "MCP `${srv.spec.name}` notification HTTP status ${resp.status}" }
+    }
+}
+
 priv fn mcp_http_rpc(
     mut srv: LiveMcpServer,
     url: str,
+    extra_headers: [(str, str)],
     oauth_provider: Option<str>,
     auth_store_path: str,
+    oauth_cfgs: [sanguine.auth.OAuthProviderConfig],
     method: str,
     params_json: Option<str>,
-) -> str needs { std.sys.Fs, sanguine.curl.CurlSys } fails { McpError } {
+) -> str needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } fails { McpError } {
+    let has_creds = !srv.resolved_bearer.is_empty() || oauth_provider is .Some(_) || !extra_headers.is_empty()
+    validate_http_cred_transport(srv.spec.name, url, has_creds, oauth_provider, oauth_cfgs)?
+
     let req_id = srv.http_next_id
     srv.http_next_id += 1
     let msg = jsonrpc.Message.Request {
@@ -268,19 +590,18 @@ priv fn mcp_http_rpc(
     let .Ok(wire) = move enc_res else {
         fail McpError.Protocol { message: "failed to encode MCP HTTP request for `${srv.spec.name}`" }
     }
-    let headers: Vec<sanguine.llm.HttpHeader> = [
-        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
-        sanguine.llm.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
-    ]
-    if resolve_http_auth_header(srv.resolved_bearer, oauth_provider, auth_store_path) is .Some(auth_v) {
-        headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: auth_v })
-    }
-    if srv.http_session_id is .Some(sid) {
-        headers.push(sanguine.llm.HttpHeader { name: "Mcp-Session-Id", value: sid.clone() })
-    }
-    let resp_res = try sanguine.curl.post_json_response(url, headers, wire, MCP_TIMEOUT_MS)
+    let timeout_ms = clamp_mcp_timeout(srv.spec.timeout_ms)
+    let headers = build_mcp_http_headers(srv, extra_headers, oauth_provider, auth_store_path, oauth_cfgs, false)
+    let resp_res = try sanguine.curl.post_json_response(url, headers, wire.clone(), timeout_ms)
     let .Ok(resp) = move resp_res else {
         fail McpError.Transport { message: "MCP HTTP POST failed for `${srv.spec.name}`" }
+    }
+    // On HTTP 401 with configured OAuth provider, attempt one locked force-refresh retry
+    if resp.status == 401u16 && oauth_provider is .Some(_) {
+        let retry_headers = build_mcp_http_headers(srv, extra_headers, oauth_provider, auth_store_path, oauth_cfgs, true)
+        if (try sanguine.curl.post_json_response(url, retry_headers, wire, timeout_ms)) is .Ok(r2) {
+            resp = move r2
+        }
     }
     if resp.header("Mcp-Session-Id") is .Some(new_sid) && !new_sid.is_empty() {
         srv.http_session_id = .Some(new_sid)
@@ -292,15 +613,23 @@ priv fn mcp_http_rpc(
     extract_jsonrpc_result_from_body(srv.spec.name, ct, resp.body, .Int { value: req_id })?
 }
 
-priv fn parse_mcp_tools_list(server_name: str, raw_result: str) -> Vec<sanguine.core.ToolSpec> {
-    let out: Vec<sanguine.core.ToolSpec> = []
+priv fn parse_mcp_tools_page(
+    server_name: str,
+    raw_result: str,
+    mut tools: Vec<sanguine.core.ToolSpec>,
+    mut routes: Vec<McpToolRoute>,
+    mut used_names: Vec<str>,
+) -> Option<str> {
     let decoded_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw_result)
     let .Some(.Object { keys, values }) = move decoded_opt else {
-        return out
+        return .None
     }
+    let next_cursor: Option<str> = .None
     let n = std.num.min<u64>(keys.len(), values.len())
     for i in 0..n {
-        if keys[i] == "tools" && values[i] is .List { items } {
+        if keys[i] == "nextCursor" && values[i] is .Str { value: c } && !c.is_empty() {
+            next_cursor = .Some(c.clone())
+        } else if keys[i] == "tools" && values[i] is .List { items } {
             for idx in 0..items.len() {
                 if items[idx] is .Object { keys: tk, values: tv } {
                     let tn = std.num.min<u64>(tk.len(), tv.len())
@@ -317,8 +646,11 @@ priv fn parse_mcp_tools_list(server_name: str, raw_result: str) -> Vec<sanguine.
                         }
                     }
                     if !tname.is_empty() {
-                        out.push(sanguine.core.ToolSpec {
-                            name: "mcp__${server_name}__${tname}",
+                        let exposed = sanitize_tool_identifier("mcp", server_name, tname, used_names.view_of())
+                        used_names.push(exposed.clone())
+                        routes.push(McpToolRoute { exposed_name: exposed.clone(), raw_name: tname })
+                        tools.push(sanguine.core.ToolSpec {
+                            name: exposed,
                             description: tdesc,
                             schema_json: tschema,
                             mutating: true,
@@ -328,11 +660,11 @@ priv fn parse_mcp_tools_list(server_name: str, raw_result: str) -> Vec<sanguine.
             }
         }
     }
-    out
+    next_cursor
 }
 
-/// Connects lazily to `server_name`, runs MCP `initialize` + `tools/list`, caches tool schemas,
-/// and returns the prefixed `mcp__<server>__<tool>` `ToolSpec` list.
+/// Connects lazily to `server_name` (or respawns a dead stdio child), runs MCP `initialize` +
+/// `notifications/initialized` + paginated `tools/list`, and returns exposed `ToolSpec`s.
 pub fn McpManager.enable(
     mut m: McpManager,
     server_name: str,
@@ -343,22 +675,39 @@ pub fn McpManager.enable(
     sanguine.curl.CurlSys,
 } fails { McpError } {
     let auth_path = m.auth_store_path.clone()
+    let base_env = m.base_env.clone()
+    let oauth_cfgs = m.oauth_providers.clone()
     let init_params = "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":{\"name\":\"sanguine\",\"version\":\"0.2.0-m2\"}}"
     for s in mut m.servers {
         if s.spec.name != server_name {
             continue
         }
-        if s.enabled {
+        let is_stdio = s.spec.transport is .Stdio { .. }
+        let stdio_alive = !s.procs.is_empty() && s.procs[0].alive
+        if s.enabled && (!is_stdio || stdio_alive) {
             return s.tools.clone()
         }
+        if is_stdio {
+            drain_server_procs(mut s.procs)
+            s.enabled = false
+        }
+        let timeout_ms = clamp_mcp_timeout(s.spec.timeout_ms)
         let tr = s.spec.transport.clone()
         match move tr {
             .Stdio { command, args, env, cwd } => {
-                let proc_res = try RpcProc.spawn(server_name, command, args, cwd, env)
+                let proc_res = try RpcProc.spawn_configured(
+                    server_name,
+                    command,
+                    args,
+                    cwd,
+                    base_env.view_of(),
+                    env.view_of(),
+                    MCP_MAX_FRAME_BYTES,
+                )
                 let .Ok(proc) = move proc_res else {
                     fail McpError.Transport { message: "failed to spawn MCP stdio server `$server_name`" }
                 }
-                let init_res = try mcp_stdio_rpc(server_name, mut proc, "initialize", .Some(init_params))
+                let init_res = try mcp_stdio_rpc_timeout(server_name, mut proc, "initialize", .Some(init_params), timeout_ms)
                 if init_res is .Err(e) {
                     RpcProc.close(move proc)
                     fail e
@@ -367,30 +716,84 @@ pub fn McpManager.enable(
                     RpcProc.close(move proc)
                     fail McpError.Transport { message: "failed to send notifications/initialized to `$server_name`" }
                 }
-                let list_res = try mcp_stdio_rpc(server_name, mut proc, "tools/list", .Some("{}"))
-                match move list_res {
-                    .Ok(raw_list) => {
-                        s.tools = parse_mcp_tools_list(server_name, raw_list)
-                        s.enabled = true
-                        s.procs.push(move proc)
-                        return s.tools.clone()
+                let tools: Vec<sanguine.core.ToolSpec> = []
+                let routes: Vec<McpToolRoute> = []
+                let used: Vec<str> = []
+                let cursor: Option<str> = .None
+                for _ in 0..64u64 {
+                    let lparams = match cursor {
+                        .Some(c) => "{\"cursor\":${std.json.encode(c)}}"
+                        .None => "{}"
                     }
-                    .Err(e) => {
-                        RpcProc.close(move proc)
-                        fail e
+                    let list_res = try mcp_stdio_rpc_timeout(server_name, mut proc, "tools/list", .Some(lparams), timeout_ms)
+                    match move list_res {
+                        .Ok(raw_list) => {
+                            cursor = parse_mcp_tools_page(server_name, raw_list, mut tools, mut routes, mut used)
+                            if cursor is .None { break }
+                        }
+                        .Err(e) => {
+                            RpcProc.close(move proc)
+                            fail e
+                        }
                     }
                 }
+                s.tools = move tools
+                s.tool_routes = move routes
+                s.enabled = true
+                s.procs.push(move proc)
+                return s.tools.clone()
             }
-            .StreamableHttp { url, oauth_provider, .. } => {
-                let _ = mcp_http_rpc(mut s, url, oauth_provider, auth_path, "initialize", .Some(init_params))?
-                let raw_list = mcp_http_rpc(mut s, url, oauth_provider, auth_path, "tools/list", .Some("{}"))?
-                s.tools = parse_mcp_tools_list(server_name, raw_list)
+            .StreamableHttp { url, bearer_env, oauth_provider, headers } => {
+                let has_creds = !s.resolved_bearer.is_empty() || !bearer_env.is_empty() || oauth_provider is .Some(_) || !headers.is_empty()
+                validate_http_cred_transport(server_name, url, has_creds, oauth_provider, oauth_cfgs.view_of())?
+                let _ = mcp_http_rpc(mut s, url, headers.view_of(), oauth_provider, auth_path, oauth_cfgs.view_of(), "initialize", .Some(init_params))?
+                // Send MCP 2025-03-26 notifications/initialized (legacy HTTP servers may return 404/405)
+                if (try mcp_http_send_notification(mut s, url, headers.view_of(), oauth_provider, auth_path, oauth_cfgs.view_of(), "notifications/initialized", .Some("{}"))) is .Err(_) {}
+                let tools: Vec<sanguine.core.ToolSpec> = []
+                let routes: Vec<McpToolRoute> = []
+                let used: Vec<str> = []
+                let cursor: Option<str> = .None
+                for _ in 0..64u64 {
+                    let lparams = match cursor {
+                        .Some(c) => "{\"cursor\":${std.json.encode(c)}}"
+                        .None => "{}"
+                    }
+                    let raw_list = mcp_http_rpc(mut s, url, headers.view_of(), oauth_provider, auth_path, oauth_cfgs.view_of(), "tools/list", .Some(lparams))?
+                    cursor = parse_mcp_tools_page(server_name, raw_list, mut tools, mut routes, mut used)
+                    if cursor is .None { break }
+                }
+                s.tools = move tools
+                s.tool_routes = move routes
                 s.enabled = true
                 return s.tools.clone()
             }
         }
     }
     fail McpError.NotFound { name: server_name.clone() }
+}
+
+/// Connects all MCP servers marked `eager = true`, returning non-fatal connection warnings.
+pub fn McpManager.enable_eager(
+    mut m: McpManager,
+) -> Vec<str> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    sanguine.curl.CurlSys,
+} {
+    let eager_names: Vec<str> = []
+    for s in m.servers {
+        if s.spec.eager && !s.enabled {
+            eager_names.push(s.spec.name.clone())
+        }
+    }
+    let warnings: Vec<str> = []
+    for name in move eager_names {
+        if (try m.enable(name)) is .Err(e) {
+            warnings.push("eager MCP server `$name` failed: ${std.text.show(e)}")
+        }
+    }
+    warnings
 }
 
 pub fn McpManager.enabled_tool_specs(m: McpManager) -> Vec<sanguine.core.ToolSpec> {
@@ -489,13 +892,36 @@ priv fn parse_image_dims(media: sanguine.core.ImageMediaType, data: [u8]) -> (u3
     }
 }
 
+priv fn push_text_or_spill(
+    session_id: str,
+    txt: str,
+    mut blocks: Vec<sanguine.core.ContentBlock>,
+) needs { sanguine.core.ArtifactStore } {
+    if txt.len() > MCP_TEXT_SPILL_BYTES {
+        let bytes = std.bytes.of_str(txt)
+        if (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", bytes.view_of())) is .Ok(art_id) {
+            let cut = std.num.min<u64>(txt.len(), 2_048u64)
+            let preview = std.text.from_utf8_lossy(bytes.view_of()[0..cut])
+            blocks.push(.ArtifactRef {
+                artifact_id: art_id,
+                preview: "${preview}\n...[truncated ${txt.len()} bytes; full output stored in artifact]",
+                byte_len: txt.len(),
+            })
+            return
+        }
+    }
+    blocks.push(.Text { text: txt.clone() })
+}
+
 priv fn decode_mcp_tool_result(
     session_id: str,
     raw_result: str,
 ) -> sanguine.core.ToolOutput needs { sanguine.core.ArtifactStore } {
     let decoded_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw_result)
     let .Some(.Object { keys, values }) = move decoded_opt else {
-        return sanguine.core.ToolOutput.text(raw_result)
+        let blocks: Vec<sanguine.core.ContentBlock> = []
+        push_text_or_spill(session_id, raw_result, mut blocks)
+        return sanguine.core.ToolOutput { blocks: move blocks, is_error: false }
     }
     let is_err = false
     let blocks: Vec<sanguine.core.ContentBlock> = []
@@ -509,7 +935,7 @@ priv fn decode_mcp_tool_result(
                     let ctype = find_kv_str(ck.view_of(), cv.view_of(), "type") ?? ""
                     if ctype == "text" {
                         let txt = find_kv_str(ck.view_of(), cv.view_of(), "text") ?? ""
-                        blocks.push(.Text { text: txt })
+                        push_text_or_spill(session_id, txt, mut blocks)
                     } else if ctype == "image" {
                         let mime = find_kv_str(ck.view_of(), cv.view_of(), "mimeType") ?? ""
                         let b64 = find_kv_str(ck.view_of(), cv.view_of(), "data") ?? ""
@@ -530,6 +956,9 @@ priv fn decode_mcp_tool_result(
                             return sanguine.core.ToolOutput.error("MCP decoded image exceeded 10 MiB limit")
                         }
                         let (w, h) = parse_image_dims(media, img_bytes.view_of())
+                        if w == 0u32 || h == 0u32 {
+                            return sanguine.core.ToolOutput.error("MCP image bytes failed `$mime` header/dimension validation")
+                        }
                         let put_res = try sanguine.core.ArtifactStore.put_bytes(session_id, ext_name, img_bytes.view_of())
                         let .Ok(art_path) = move put_res else {
                             return sanguine.core.ToolOutput.error("failed to store MCP image artifact")
@@ -551,46 +980,64 @@ priv fn decode_mcp_tool_result(
     sanguine.core.ToolOutput { blocks: move blocks, is_error: is_err }
 }
 
-/// Calls an enabled MCP tool (`mcp__<server>__<tool>`) and decodes both text and CUA-style
-/// base64 image outputs into `ArtifactStore` + `ContentBlock.Image`.
-pub fn McpManager.call_tool(
+priv fn find_mcp_route(routes: [McpToolRoute], exposed_name: str) -> Option<str> {
+    for rt in routes {
+        if rt.exposed_name == exposed_name {
+            return .Some(rt.raw_name.clone())
+        }
+    }
+    .None
+}
+
+/// Calls an enabled MCP tool using exact route lookup, configurable timeout, optional cancel token,
+/// strict image validation, and >32 KiB text spilling to `ArtifactStore`.
+pub fn McpManager.call_tool_cancellable(
     mut m: McpManager,
     session_id: str,
     qualified_tool: str,
     args_json: str,
+    cancel: std.tasks.CancelToken,
 ) -> sanguine.core.ToolOutput needs {
     std.sys.Fs,
+    std.sys.Process,
     std.sys.Clock,
+    std.tasks.Tasks,
     sanguine.curl.CurlSys,
     sanguine.core.ArtifactStore,
 } {
     let auth_path = m.auth_store_path.clone()
-    let safe_args = if args_json.trim().is_empty() { "{}" } else { args_json }
-    for s in mut m.servers {
-        let prefix = "mcp__${s.spec.name}__"
-        if !qualified_tool.starts_with(prefix) {
+    let oauth_cfgs = m.oauth_providers.clone()
+    let safe_args = sanguine.llm.sanitize_json_object(args_json)
+    for i in 0..m.servers.len() {
+        let .Some(tool_name) = find_mcp_route(m.servers[i].tool_routes.view_of(), qualified_tool) else {
             continue
         }
-        if !s.enabled {
-            return sanguine.core.ToolOutput.error("MCP server `${s.spec.name}` is not enabled yet; call `mcp_enable` first")
+        if !m.servers[i].enabled {
+            return sanguine.core.ToolOutput.error("MCP server `${m.servers[i].spec.name}` is not enabled yet; call `mcp_enable` first")
         }
-        let tool_name = qualified_tool[prefix.len()..qualified_tool.len()]
         let params = "{\"name\":${std.json.encode(tool_name)},\"arguments\":${safe_args}}"
-        let tr = s.spec.transport.clone()
+        let timeout_ms = clamp_mcp_timeout(m.servers[i].spec.timeout_ms)
+        let tr = m.servers[i].spec.transport.clone()
         match move tr {
             .Stdio { .. } => {
-                if !s.procs.is_empty() {
-                    let sname = s.spec.name.clone()
-                    let res = try mcp_stdio_rpc(sname, mut s.procs[0], "tools/call", .Some(params))
+                if !m.servers[i].procs.is_empty() && m.servers[i].procs[0].alive {
+                    let sname = m.servers[i].spec.name.clone()
+                    let res = try mcp_stdio_rpc_cancellable(sname, mut m.servers[i].procs[0], "tools/call", .Some(params), timeout_ms, cancel)
                     match move res {
                         .Ok(raw) => return decode_mcp_tool_result(session_id, raw)
-                        .Err(e) => return sanguine.core.ToolOutput.error("MCP tool `${qualified_tool}` failed: ${std.text.show(e)}")
+                        .Err(e) => {
+                            if !m.servers[i].procs[0].alive {
+                                drain_server_procs(mut m.servers[i].procs)
+                                m.servers[i].enabled = false
+                            }
+                            return sanguine.core.ToolOutput.error("MCP tool `${qualified_tool}` failed: ${std.text.show(e)}")
+                        }
                     }
                 }
-                return sanguine.core.ToolOutput.error("MCP stdio process for `${s.spec.name}` is not running")
+                return sanguine.core.ToolOutput.error("MCP stdio process for `${m.servers[i].spec.name}` is not running (re-enable via `mcp_enable`)")
             }
-            .StreamableHttp { url, oauth_provider, .. } => {
-                let res = try mcp_http_rpc(mut s, url, oauth_provider, auth_path, "tools/call", .Some(params))
+            .StreamableHttp { url, oauth_provider, headers, .. } => {
+                let res = try mcp_http_rpc(mut m.servers[i], url, headers.view_of(), oauth_provider, auth_path, oauth_cfgs.view_of(), "tools/call", .Some(params))
                 match move res {
                     .Ok(raw) => return decode_mcp_tool_result(session_id, raw)
                     .Err(e) => return sanguine.core.ToolOutput.error("MCP HTTP tool `${qualified_tool}` failed: ${std.text.show(e)}")
@@ -599,6 +1046,91 @@ pub fn McpManager.call_tool(
         }
     }
     sanguine.core.ToolOutput.error("unknown MCP tool `$qualified_tool`")
+}
+
+pub fn McpManager.call_tool(
+    mut m: McpManager,
+    session_id: str,
+    qualified_tool: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    sanguine.curl.CurlSys,
+    sanguine.core.ArtifactStore,
+} {
+    let auth_path = m.auth_store_path.clone()
+    let oauth_cfgs = m.oauth_providers.clone()
+    let safe_args = sanguine.llm.sanitize_json_object(args_json)
+    for i in 0..m.servers.len() {
+        let .Some(tool_name) = find_mcp_route(m.servers[i].tool_routes.view_of(), qualified_tool) else {
+            continue
+        }
+        if !m.servers[i].enabled {
+            return sanguine.core.ToolOutput.error("MCP server `${m.servers[i].spec.name}` is not enabled yet; call `mcp_enable` first")
+        }
+        let params = "{\"name\":${std.json.encode(tool_name)},\"arguments\":${safe_args}}"
+        let timeout_ms = clamp_mcp_timeout(m.servers[i].spec.timeout_ms)
+        let tr = m.servers[i].spec.transport.clone()
+        match move tr {
+            .Stdio { .. } => {
+                if !m.servers[i].procs.is_empty() && m.servers[i].procs[0].alive {
+                    let sname = m.servers[i].spec.name.clone()
+                    let res = try mcp_stdio_rpc_timeout(sname, mut m.servers[i].procs[0], "tools/call", .Some(params), timeout_ms)
+                    match move res {
+                        .Ok(raw) => return decode_mcp_tool_result(session_id, raw)
+                        .Err(e) => {
+                            if !m.servers[i].procs[0].alive {
+                                drain_server_procs(mut m.servers[i].procs)
+                                m.servers[i].enabled = false
+                            }
+                            return sanguine.core.ToolOutput.error("MCP tool `${qualified_tool}` failed: ${std.text.show(e)}")
+                        }
+                    }
+                }
+                return sanguine.core.ToolOutput.error("MCP stdio process for `${m.servers[i].spec.name}` is not running (re-enable via `mcp_enable`)")
+            }
+            .StreamableHttp { url, oauth_provider, headers, .. } => {
+                let res = try mcp_http_rpc(mut m.servers[i], url, headers.view_of(), oauth_provider, auth_path, oauth_cfgs.view_of(), "tools/call", .Some(params))
+                match move res {
+                    .Ok(raw) => return decode_mcp_tool_result(session_id, raw)
+                    .Err(e) => return sanguine.core.ToolOutput.error("MCP HTTP tool `${qualified_tool}` failed: ${std.text.show(e)}")
+                }
+            }
+        }
+    }
+    sanguine.core.ToolOutput.error("unknown MCP tool `$qualified_tool`")
+}
+
+/// Shared OAuth token loader/refresher over audited system `libcurl` + locked `0600` `auth.json`.
+pub fn refresh_oauth_token_if_expired(
+    auth_store_path: str,
+    cfg: sanguine.auth.OAuthProviderConfig,
+) -> sanguine.auth.OAuthToken needs { std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys } fails { sanguine.auth.AuthError } {
+    let wall = std.time.wall_ns()
+    let now_ms = if wall > 0 { wall.to_u64() / 1_000_000u64 } else { 0u64 }
+    sanguine.auth.AuthStore.refresh_if_expired(auth_store_path, cfg.name, now_ms, { rt =>
+        refresh_oauth_token_http(cfg, rt)?
+    })?
+}
+
+/// Converts TOML `[oauth.<name>]` entries from `SanguineConfig` into `OAuthProviderConfig`s.
+pub fn oauth_configs_from_sanguine_config(cfg: sanguine.llm.SanguineConfig) -> Vec<sanguine.auth.OAuthProviderConfig> {
+    let out: Vec<sanguine.auth.OAuthProviderConfig> = []
+    for o in cfg.oauth_providers {
+        out.push(sanguine.auth.OAuthProviderConfig {
+            name: o.name.clone(),
+            auth_url: o.auth_url.clone(),
+            token_url: o.token_url.clone(),
+            client_id: o.client_id.clone(),
+            scopes: o.scopes.clone(),
+            callback_port: o.callback_port,
+            callback_path: o.callback_path.clone(),
+            allowed_hosts: o.allowed_hosts.clone(),
+        })
+    }
+    out
 }
 
 /// Cleanly shuts down and reaps all running stdio MCP child processes.

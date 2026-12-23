@@ -19,6 +19,9 @@ priv layer SpyHooks(st: std.sync.Shared<std.sync.Mutex<SpyHooksState>>): sanguin
         }
         .Continue
     }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
 }
 
 priv layer MockTools: sanguine.core.ToolRunner {
@@ -563,6 +566,9 @@ priv layer DenyPreRequestHook: sanguine.core.HookBus {
         }
         .Continue
     }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
 }
 
 test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tracks branch-scoped extension_state, and enforces PreRequest deny" {
@@ -633,4 +639,70 @@ test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tr
         let n_reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert n_reqs == 0
     }
+}
+
+priv layer AppendStateHooks(emitted: std.sync.Shared<std.sync.Atomic<bool>>): sanguine.core.HookBus {
+    fn fire(_point: sanguine.core.HookPoint, _payload: str) -> sanguine.core.HookDecision {
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        let already = std.sync.Shared.with(emitted) { a => std.sync.Atomic.swap(a, true, .SeqCst) }
+        if !already {
+            [.AppendState { ext: "hello-widget", state_json: "{\"greets\":5}" }]
+        } else {
+            []
+        }
+    }
+}
+
+test "loaded skills reach LLM request, mid-turn AppendState signals persist on session, and OpenAiResponses dispatches with chatgpt-account-id" {
+    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_live_99\"}}"
+    let seg = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
+    let fake_jwt = "eyJhbGciOiJub25lIn0.${seg}.sig"
+
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    let sess = sanguine.agent.AgentSession.new("s_resp", "/w", "/sessions/s_resp.jsonl", move spec, lvl, .Auto, fake_jwt)
+    sess.add_loaded_skill("sanguine", "SKILL_BODY_MARKER_42")
+
+    let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"codex ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(sse).view_of().to_vec()] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let emitted = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move emitted)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        AppendStateHooks(emitted),
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.agent.run_turn(mut sess, "say hi", inbox, ev_sink, cs.token())
+        assert out == .Completed
+    }
+    let req = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].clone() }
+    assert req.url.ends_with("/responses")
+    assert req.body.contains("SKILL_BODY_MARKER_42")
+    let has_acct = for h in req.headers {
+        if h.name == "chatgpt-account-id" && h.value == "acct_live_99" { break true }
+    } else {
+        false
+    }
+    assert has_acct
+    let states = sess.extension_states_on_branch()
+    assert states.len() == 1 && states[0].0 == "hello-widget" && states[0].1 == "{\"greets\":5}"
 }

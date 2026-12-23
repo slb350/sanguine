@@ -40,6 +40,7 @@ pub fn ThinkingLevel.label(t: ThinkingLevel) -> str {
 pub enum ProviderKind {
     Anthropic
     OpenAiChat
+    OpenAiResponses
     OpenRouter
     LocalOpenAi
 }
@@ -48,6 +49,7 @@ pub fn ProviderKind.parse(raw: str) -> Option<ProviderKind> {
     match raw {
         "anthropic" => .Some(.Anthropic)
         "openai_chat" | "openai" => .Some(.OpenAiChat)
+        "openai_responses" | "responses" => .Some(.OpenAiResponses)
         "openrouter" => .Some(.OpenRouter)
         "local_openai" | "local" => .Some(.LocalOpenAi)
         _ => .None
@@ -111,6 +113,14 @@ pub fn ModelRegistry.new() -> ModelRegistry {
 pub fn ModelRegistry.register(mut r: ModelRegistry, move spec: ModelSpec) {
     let key = spec.qualified()
     r.models.insert(key, move spec)
+}
+
+/// Registers `spec` only if no higher-precedence model with the same qualified key exists.
+pub fn ModelRegistry.register_if_absent(mut r: ModelRegistry, move spec: ModelSpec) {
+    let key = spec.qualified()
+    if r.models.get_cloned(key) is .None {
+        r.models.insert(key, move spec)
+    }
 }
 
 pub fn ModelRegistry.len(r: ModelRegistry) -> u64 {
@@ -302,19 +312,31 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         id: "minimax-m2.5",
         kind: .OpenAiChat,
         base_url: "https://api.minimax.io/v1",
-        n_ctx: 1_000_000,
+        n_ctx: 196_608,
         max_output_tokens: 8_192,
         supports_images: false,
         thinking_levels: [.Off, .Low, .Medium, .High],
         api_key_env: "MINIMAX_API_KEY",
     })
-    // ChatGPT / Codex subscription OAuth profile (PKCE via `sanguine auth login openai-codex`)
+    // ChatGPT / Codex subscription OAuth profiles (PKCE via `sanguine auth login openai-codex`, Responses API)
     r.register(ModelSpec {
         provider: "openai-codex",
-        id: "gpt-5.6-codex",
-        kind: .OpenAiChat,
+        id: "gpt-5.3-codex",
+        kind: .OpenAiResponses,
         base_url: "https://chatgpt.com/backend-api/codex",
-        n_ctx: 400_000,
+        n_ctx: 272_000,
+        max_output_tokens: 128_000,
+        supports_images: true,
+        thinking_levels: [.Low, .Medium, .High, .XHigh],
+        api_key_env: "",
+        auth_mode: .OAuth,
+    })
+    r.register(ModelSpec {
+        provider: "openai-codex",
+        id: "gpt-5.4",
+        kind: .OpenAiResponses,
+        base_url: "https://chatgpt.com/backend-api/codex",
+        n_ctx: 272_000,
         max_output_tokens: 128_000,
         supports_images: true,
         thinking_levels: [.Low, .Medium, .High, .XHigh],
@@ -460,6 +482,14 @@ pub fn ModelRegistry.merge_config(mut r: ModelRegistry, cfg: SanguineConfig) {
         let extra = if !m.extra_body_json.is_empty() { m.extra_body_json.clone() } else {
             match existing { .Some(ex) => ex.extra_body_json.clone(), .None => "" }
         }
+        let thinking_levels = match existing {
+            .Some(ex) => ex.thinking_levels.clone()
+            .None => all_thinking()
+        }
+        let auth_mode = match existing {
+            .Some(ex) => ex.auth_mode
+            .None => AuthMode.ApiKey
+        }
         r.register(ModelSpec {
             provider: prov_name,
             id: model_id,
@@ -468,9 +498,10 @@ pub fn ModelRegistry.merge_config(mut r: ModelRegistry, cfg: SanguineConfig) {
             n_ctx,
             max_output_tokens: max_out,
             supports_images,
-            thinking_levels: all_thinking(),
+            thinking_levels,
             extra_body_json: extra,
             api_key_env,
+            auth_mode,
         })
     }
 }

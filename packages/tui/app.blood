@@ -11,6 +11,7 @@ pub enum EventOutcome {
     LoadSkill { name: str }
     ExtCommand { cmd: str, args: str }
     TrustRepo { approved: bool }
+    DismissExtModal
     StartTurn { text: str }
     QueueSteer { text: str }
     QueueFollowUp { text: str }
@@ -179,6 +180,13 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
                     } else {
                         v.text_untrusted("[running tool: ${tname} ${s.last_tool_args}]")
                     }
+                    for w in s.ext_widgets {
+                        if w.slot == .ToolRenderer {
+                            if w.node is .Some(n) {
+                                draw_widget_node(n, w.ext, mut v)
+                            }
+                        }
+                    }
                 }
                 if s.live_text.len() > 0 {
                     let live = s.live_text.to_str() ?? ""
@@ -218,6 +226,20 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
     }
 }
 
+/// Renders one frame and explicitly sets keyboard focus onto `"prompt_input"` so extension
+/// `Button` widgets declared above the prompt never intercept `Space` or `Enter` by default.
+pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>, mut st: AppState) {
+    let _ = rt.render(0u64, { mut v => draw_frame(mut st, mut v) })
+    let n = rt.node_count()
+    for i in 0..n {
+        let idx = i.to_u32()
+        if rt.node_kind(idx) == .Some(.Input) {
+            let _ = rt.focus.set(rt.view.decl, rt.node_id(idx))
+            return
+        }
+    }
+}
+
 pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
     match move msg {
         .AgentEv { ev } => {
@@ -237,6 +259,37 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         }
         .ExtWidgetUpdate { update } => {
             s.apply_widget_update(move update)
+            .Redraw
+        }
+        .ExtToast { ext, text } => {
+            s.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
+            .Redraw
+        }
+        .ExtCommands { cmds } => {
+            s.ext_commands = move cmds
+            .Redraw
+        }
+        .InteropReport { report } => {
+            s.interop_report = report
+            .Redraw
+        }
+        .SystemLine { text } => {
+            s.push_transcript_line("system", text)
+            .Redraw
+        }
+        .StatusNotice { text } => {
+            s.status_notice = sanitize_display_text(text)
+            .Redraw
+        }
+        .ModelUpdated { selector, n_ctx } => {
+            s.pinned_model = selector
+            s.budget.n_ctx = n_ctx
+            .Redraw
+        }
+        .OpenTrustModal { hash, reason } => {
+            s.trust_repo_hash = hash
+            s.trust_repo_reason = reason
+            s.overlay = .RepoTrust
             .Redraw
         }
         .ExtWidgetEvent { .. } => {
@@ -432,6 +485,11 @@ pub fn handle_terminal_event(
                 return .Redraw
             }
             if code == terminal.KEY_ESCAPE {
+                if st.overlay == .None && st.has_ext_modal() {
+                    let _ = st.clear_ext_modals()
+                    st.status_notice = "dismissed extension modal"
+                    return .DismissExtModal
+                }
                 let act = handle_escape(mut st)
                 if act is .CancelTurn {
                     return .CancelTurn
@@ -528,283 +586,17 @@ pub layer InteractiveApproval(
     }
 }
 
-priv enum WorkerCmd {
-    RunTurn { text: str }
-    SwitchMode { mode: sanguine.core.ExecutionMode }
-    SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel, api_key: str }
-    SwitchBranch { leaf_id: str }
-    Shutdown
-}
-
-priv fn resolve_provider_key(
-    spec: sanguine.llm.ModelSpec,
-    cfg: sanguine.llm.SanguineConfig,
-) -> str needs { sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
-    for p in cfg.providers {
-        if p.name == spec.provider {
-            if !p.api_key_cmd.is_empty() {
-                let sec = sanguine.auth.AuthResolver.resolve(.Command { argv: p.api_key_cmd.clone() })?
-                return sec.expose().to_owned()
-            }
-            if !p.api_key_env.is_empty() {
-                let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: p.api_key_env.clone() })?
-                return sec.expose().to_owned()
-            }
-            if spec.kind == .LocalOpenAi {
-                return ""
-            }
-        }
-    }
-    if spec.kind == .LocalOpenAi {
-        return ""
-    }
-    if !spec.api_key_env.is_empty() {
-        let sec = sanguine.auth.AuthResolver.resolve(.EnvVar { name: spec.api_key_env.clone() })?
-        return sec.expose().to_owned()
-    }
-    ""
-}
-
-priv fn run_turn_locked(
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    text: str,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
-    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
-    tok: std.tasks.CancelToken,
-    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
-) needs {
-    std.sys.Fs,
-    std.sys.Clock,
-    std.tasks.Tasks,
-    sanguine.llm.LlmTransport,
-    sanguine.core.ArtifactStore,
-    sanguine.core.ToolRunner,
-    sanguine.core.HookBus,
-    sanguine.core.ApprovalGate,
-} {
-    std.sync.Shared.with_mutex(shared_sess) { mut s =>
-        let _ = sanguine.agent.run_turn_live(mut s, text, inbox, ev_sink, tok, live_mode)
-    }
-}
-
-priv fn worker_switch_mode(
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    mode: sanguine.core.ExecutionMode,
-) needs { std.sys.Fs, std.sys.Clock } {
-    let ts = sanguine.agent.wall_now_ms()
-    std.sync.Shared.with_mutex(shared_sess) { mut s =>
-        s.set_mode(mode, ts)
-        let _ = s.persist()
-    }
-}
-
-priv fn worker_switch_model(
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    move spec: sanguine.llm.ModelSpec,
-    thinking: sanguine.llm.ThinkingLevel,
-    api_key: str,
-) -> (str, Vec<sanguine.core.TreeRowSnapshot>) needs { std.sys.Fs, std.sys.Clock } {
-    let ts = sanguine.agent.wall_now_ms()
-    std.sync.Shared.with_mutex(shared_sess) { mut s =>
-        s.set_model(move spec, thinking, api_key, ts)
-        let _ = s.persist()
-        (s.pinned_selector(), sanguine.agent.build_tree_rows(s))
-    }
-}
-
-priv fn worker_switch_branch(
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    leaf_id: str,
-) -> Vec<sanguine.core.TreeRowSnapshot> {
-    std.sync.Shared.with_mutex(shared_sess) { mut s =>
-        let _ = s.switch_branch(leaf_id)
-        sanguine.agent.build_tree_rows(s)
-    }
-}
-
-priv fn worker_loop(
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    cmd_ch: std.sync.Channel<WorkerCmd>,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
-    rx_sink: std.sync.Sink<UiMsg>,
-    waker: terminal.Waker,
-    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
-    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
-) needs {
-    terminal.TermWakeSys,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.tasks.Tasks,
-    sanguine.llm.LlmTransport,
-    sanguine.core.ArtifactStore,
-    sanguine.core.ToolRunner,
-    sanguine.core.HookBus,
-    sanguine.core.ApprovalGate,
-} {
-    while (try cmd_ch.recv()) is .Ok(cmd) {
-        match move cmd {
-            .Shutdown => break
-            .SwitchMode { mode } => worker_switch_mode(shared_sess, mode)
-            .SwitchModel { spec, thinking, api_key } => {
-                let (sel, rows) = worker_switch_model(shared_sess, move spec, thinking, api_key)
-                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
-                let _ = rx_sink.send(.AgentEv { ev: .StatusNotice { text: "switched model to $sel" } })
-                let _ = waker.wake()
-            }
-            .SwitchBranch { leaf_id } => {
-                let rows = worker_switch_branch(shared_sess, leaf_id)
-                let _ = rx_sink.send(.AgentEv { ev: .TreeUpdate { rows } })
-                let _ = rx_sink.send(.AgentEv { ev: .StatusNotice { text: "switched branch to $leaf_id" } })
-                let _ = waker.wake()
-            }
-            .RunTurn { text } => {
-                let cs = std.tasks.CancelSource.new()
-                defer std.tasks.CancelSource.close(move cs)
-                let tok = cs.token()
-                let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-                defer std.sync.Channel.release(move ev_ch)
-                let ev_sink = ev_ch.sink()
-                defer std.sync.Sink.release(move ev_sink)
-                let done_flag = std.sync.Atomic.new<bool>(false)
-                scope {
-                    let runner = fork {
-                        defer done_flag.store(true, .SeqCst)
-                        defer std.sync.Sink.close(ev_sink)
-                        run_turn_locked(shared_sess, text, inbox, ev_sink, tok, live_mode)
-                    }
-                    let cancel_watch = fork {
-                        while !done_flag.load(.SeqCst) {
-                            let req_cancel = std.sync.Shared.with(cancel_req) { a =>
-                                std.sync.Atomic.load(a, .SeqCst)
-                            }
-                            if req_cancel {
-                                cs.cancel()
-                                break
-                            }
-                            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) {
-                                break
-                            }
-                        }
-                    }
-                    while (try ev_ch.recv()) is .Ok(aev) {
-                        let _ = rx_sink.send(.AgentEv { ev: move aev })
-                        let _ = waker.wake()
-                    }
-                    let _ = std.tasks.Task.join(move runner)
-                    let _ = std.tasks.Task.join(move cancel_watch)
-                }
-                let _ = rx_sink.send(.WorkerIdle)
-                let _ = waker.wake()
-            }
-        }
-    }
-}
-
-pub struct InteractiveExtras {
-    pub skills: sanguine.ext.SkillIndex
-    pub interop_report: str
-    pub trust_file: str
-    pub trust_repo_root: str
-    pub trust_repo_hash: str
-    pub trust_repo_reason: str
-    pub needs_trust_prompt: bool
-}
-
-priv fn ext_send_ui_event_locked(
-    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-    ev: sanguine.ext.UiEventPayload,
-) -> Vec<sanguine.ext.HostCallback> needs { std.sys.Clock } {
-    std.sync.Shared.with_mutex(ext_host) { mut h =>
-        h.send_ui_event(ev)
-        h.drain_callbacks()
-    }
-}
-
-priv fn ext_poll_locked(
-    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-) -> Vec<sanguine.ext.HostCallback> {
-    std.sync.Shared.with_mutex(ext_host) { mut h =>
-        h.poll_unsolicited()
-        h.drain_callbacks()
-    }
-}
-
-priv fn ext_reload_locked(
-    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-) -> (Vec<str>, Vec<str>, Vec<sanguine.ext.HostCallback>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    let states = std.sync.Shared.with_mutex(shared_sess) { s => s.extension_states_on_branch() }
-    std.sync.Shared.with_mutex(ext_host) { mut h =>
-        let ws = h.reload(states.view_of())
-        let cs = h.registered_commands()
-        let cb = h.drain_callbacks()
-        (move ws, move cs, move cb)
-    }
-}
-
-priv fn ext_command_locked(
-    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-    cmd: str,
-    args: str,
-) -> (Option<str>, Vec<sanguine.ext.HostCallback>) needs { std.sys.Clock } {
-    std.sync.Shared.with_mutex(ext_host) { mut h =>
-        let r = h.handle_command(cmd, args)
-        let cb = h.drain_callbacks()
-        (move r, move cb)
-    }
-}
-
-priv fn ext_replay_branch_locked(
-    ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-) -> Vec<sanguine.ext.HostCallback> needs { std.sys.Clock } {
-    let states = std.sync.Shared.with_mutex(shared_sess) { s => s.extension_states_on_branch() }
-    std.sync.Shared.with_mutex(ext_host) { mut h =>
-        h.replay_state(states.view_of())
-        h.drain_callbacks()
-    }
-}
-
-priv fn apply_ext_callbacks(
-    mut st: AppState,
-    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
-    move cbs: Vec<sanguine.ext.HostCallback>,
-) needs { std.sys.Clock, std.sys.Fs } {
-    for cb in move cbs {
-        match move cb {
-            .SetWidget { update } => st.apply_widget_update(move update)
-            .Toast { ext, text } => {
-                st.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
-            }
-            .AppendState { ext, state_json } => {
-                let ts = sanguine.agent.wall_now_ms()
-                std.sync.Shared.with_mutex(shared_sess) { mut s =>
-                    s.append_extension_state(ext, state_json, ts)
-                    let _ = s.persist()
-                }
-            }
-            .Steer { text } => {
-                st.push_transcript_line("user", text)
-                st.queued_steers.push(text.clone())
-                let _ = inbox.send(.UserSteer { text })
-            }
-            .FollowUp { text } => {
-                st.push_transcript_line("user", text)
-                st.queued_followups.push(text.clone())
-                let _ = inbox.send(.UserFollowUp { text })
-            }
-        }
-    }
-}
-
-/// Runs the interactive terminal UI wired with live extensions, skills, interop report, and trust modal.
+/// Runs the interactive terminal UI wired with live extensions, skills, MCP, interop report, and trust modal.
+/// The UI thread NEVER acquires `shared_sess`, `ext_host`, `shared_skills`, or `shared_mcp` mutexes while
+/// `tui.run` is active — all mutations route asynchronously through `cmd_ch` to `worker_loop`, eliminating deadlocks.
 pub fn run_interactive_with_extras(
     move sess: sanguine.agent.AgentSession,
     reg: sanguine.llm.ModelRegistry,
     s_cfg: sanguine.llm.SanguineConfig,
     cfg: TuiConfig,
     ext_host: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+    shared_skills: std.sync.Shared<std.sync.Mutex<sanguine.ext.SkillIndex>>,
+    shared_mcp: std.sync.Shared<std.sync.Mutex<sanguine.ext.McpManager>>,
     extras: InteractiveExtras,
 ) -> u8 needs {
     terminal.HostSys,
@@ -819,6 +611,7 @@ pub fn run_interactive_with_extras(
     std.sys.Stdio,
     std.tasks.Tasks,
     sanguine.auth.AuthResolver,
+    sanguine.curl.CurlSys,
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
@@ -855,6 +648,12 @@ pub fn run_interactive_with_extras(
     )
     state.interop_report = extras.interop_report.clone()
     state.ext_commands = std.sync.Shared.with_mutex(ext_host) { h => h.registered_commands() }
+    for sw in extras.startup_warnings {
+        state.push_transcript_line("system", "warning: ${sanitize_display_text(sw)}")
+    }
+    if !extras.startup_warnings.is_empty() {
+        state.status_notice = "startup warning: ${sanitize_display_text(extras.startup_warnings[0])}"
+    }
     if extras.needs_trust_prompt {
         state.overlay = .RepoTrust
         state.trust_repo_root = extras.trust_repo_root.clone()
@@ -862,7 +661,13 @@ pub fn run_interactive_with_extras(
         state.trust_repo_reason = extras.trust_repo_reason.clone()
     }
     state.sync_tree_from_session(sess.tree, sess.active_leaf)
-    // Pre-populate transcript when resuming an existing session
+    // Pre-populate transcript when resuming an existing session and replay persisted extension states
+    let init_states = sess.extension_states_on_branch()
+    if !init_states.is_empty() {
+        std.sync.Shared.with_mutex(ext_host) { mut h =>
+            h.replay_state(init_states.view_of())
+        }
+    }
     if sess.active_leaf is .Some(lid) {
         if (try sess.tree.branch_path(lid)) is .Ok(branch) {
             for e in branch {
@@ -886,17 +691,38 @@ pub fn run_interactive_with_extras(
     state.configured_inline_rows = cfg.inline_rows
     state.last_inline_rows = cfg.inline_rows
 
+    let init_cbs = std.sync.Shared.with_mutex(ext_host) { mut h => h.drain_callbacks() }
+    for cb in move init_cbs {
+        match move cb {
+            .SetWidget { update } => state.apply_widget_update(move update)
+            .Toast { ext, text } => {
+                state.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
+            }
+            _ => {}
+        }
+    }
+
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
-
-    let init_cbs = std.sync.Shared.with_mutex(ext_host) { mut h => h.drain_callbacks() }
-    apply_ext_callbacks(mut state, shared_sess, inbox, move init_cbs)
 
     let rc: i32 = 0
     provide { InteractiveApproval(rx_sink, waker, approval_resp, cancel_req) } {
         scope {
             let worker = fork {
-                worker_loop(shared_sess, cmd_ch, inbox, rx_sink, waker, cancel_req, live_mode)
+                worker_loop(
+                    shared_sess,
+                    ext_host,
+                    shared_skills,
+                    shared_mcp,
+                    s_cfg,
+                    extras,
+                    cmd_ch,
+                    inbox,
+                    rx_sink,
+                    waker,
+                    cancel_req,
+                    live_mode,
+                )
             }
 
             loop {
@@ -909,6 +735,7 @@ pub fn run_interactive_with_extras(
                     title: "Sanguine",
                 }
                 let rt = tui.Runtime.new<UiMsg>(100u16, 24u16, .Dark, caps, run_cfg)
+                focus_prompt_input(mut rt, mut state)
                 rc = tui.run(
                     mut rt,
                     mut state,
@@ -919,23 +746,17 @@ pub fn run_interactive_with_extras(
                     { mut st, move m =>
                         let is_worker_idle = m is .WorkerIdle
                         if m is .ExtWidgetEvent { ext, id, kind, value } {
-                            let cbs = ext_send_ui_event_locked(
-                                ext_host,
-                                sanguine.ext.UiEventPayload {
+                            let _ = cmd_ch.send(.ExtWidgetEvent {
+                                ev: sanguine.ext.UiEventPayload {
                                     ext_name: ext.clone(),
                                     id: id.clone(),
                                     kind: kind.clone(),
                                     value: value.clone(),
                                 },
-                            )
-                            apply_ext_callbacks(mut st, shared_sess, inbox, move cbs)
+                            })
                             return .Redraw
                         }
                         let act = handle_msg(mut st, move m)
-                        let polled = ext_poll_locked(ext_host)
-                        if !polled.is_empty() {
-                            apply_ext_callbacks(mut st, shared_sess, inbox, move polled)
-                        }
                         if is_worker_idle && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
                             flush_inline = true
                             .Quit
@@ -950,47 +771,23 @@ pub fn run_interactive_with_extras(
                             .Redraw => .Redraw
                             .Quit => .Quit
                             .Reload => {
-                                let (warns, cmds, cbs) = ext_reload_locked(ext_host, shared_sess)
-                                st.ext_commands = move cmds
-                                apply_ext_callbacks(mut st, shared_sess, inbox, move cbs)
-                                if warns.is_empty() {
-                                    st.status_notice = "reloaded extensions cleanly"
-                                } else {
-                                    st.status_notice = "reloaded with ${warns.len()} warning(s): ${sanitize_display_text(warns[0])}"
-                                }
+                                let _ = cmd_ch.send(.Reload)
                                 .Redraw
                             }
                             .LoadSkill { name } => {
-                                let body_opt: Option<str> = try extras.skills.load_body(name)
-                                match move body_opt {
-                                    .Some(body) => {
-                                        st.push_transcript_line("system", "Loaded skill `$name`:\n$body")
-                                        st.status_notice = "loaded skill `$name`"
-                                    }
-                                    .None => {
-                                        st.status_notice = "skill `$name` not found"
-                                    }
-                                }
+                                let _ = cmd_ch.send(.LoadSkill { name })
                                 .Redraw
                             }
                             .ExtCommand { cmd, args } => {
-                                let (res_opt, cbs) = ext_command_locked(ext_host, cmd, args)
-                                apply_ext_callbacks(mut st, shared_sess, inbox, move cbs)
-                                if res_opt is .Some(txt) && !txt.is_empty() {
-                                    st.push_transcript_line("system", txt)
-                                }
+                                let _ = cmd_ch.send(.ExtCommand { cmd, args })
                                 .Redraw
                             }
                             .TrustRepo { approved } => {
-                                if approved && !extras.trust_file.is_empty() && !extras.trust_repo_root.is_empty() {
-                                    if (try sanguine.ext.record_repo_trust(
-                                        extras.trust_file,
-                                        extras.trust_repo_root,
-                                        extras.trust_repo_hash,
-                                    )) is .Err(_) {
-                                        st.status_notice = "warning: failed to persist repo trust approval"
-                                    }
-                                }
+                                let _ = cmd_ch.send(.TrustRepo { approved })
+                                .Redraw
+                            }
+                            .DismissExtModal => {
+                                let _ = cmd_ch.send(.DismissExtModal)
                                 .Redraw
                             }
                             .ToggleFullscreen => {
@@ -1022,8 +819,6 @@ pub fn run_interactive_with_extras(
                                         let key_res = try resolve_provider_key(spec, s_cfg)
                                         match move key_res {
                                             .Ok(new_key) => {
-                                                st.pinned_model = "${spec.qualified()}:${lvl.label()}"
-                                                st.budget.n_ctx = spec.n_ctx
                                                 let _ = cmd_ch.send(.SwitchModel { spec: move spec, thinking: lvl, api_key: new_key })
                                             }
                                             .Err(_) => {
@@ -1039,8 +834,6 @@ pub fn run_interactive_with_extras(
                             }
                             .SwitchBranch { leaf_id } => {
                                 let _ = cmd_ch.send(.SwitchBranch { leaf_id })
-                                let cbs = ext_replay_branch_locked(ext_host, shared_sess)
-                                apply_ext_callbacks(mut st, shared_sess, inbox, move cbs)
                                 .Redraw
                             }
                             .StartTurn { text } => {
@@ -1123,6 +916,7 @@ pub fn run_interactive(
     std.sys.Stdio,
     std.tasks.Tasks,
     sanguine.auth.AuthResolver,
+    sanguine.curl.CurlSys,
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
@@ -1130,8 +924,11 @@ pub fn run_interactive(
 } {
     let empty_ext = std.sync.Shared.new_mutex(sanguine.ext.ExtensionHost.empty())
     defer std.sync.Shared.release_mutex_with(move empty_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    let empty_skills = std.sync.Shared.new_mutex(sanguine.ext.SkillIndex.empty())
+    defer std.sync.Shared.release_mutex(move empty_skills)
+    let empty_mcp = std.sync.Shared.new_mutex(sanguine.ext.McpManager.empty())
+    defer std.sync.Shared.release_mutex_with(move empty_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
     let extras = InteractiveExtras {
-        skills: sanguine.ext.SkillIndex.empty(),
         interop_report: "",
         trust_file: "",
         trust_repo_root: "",
@@ -1139,5 +936,5 @@ pub fn run_interactive(
         trust_repo_reason: "",
         needs_trust_prompt: false,
     }
-    run_interactive_with_extras(move sess, reg, s_cfg, cfg, empty_ext, extras)
+    run_interactive_with_extras(move sess, reg, s_cfg, cfg, empty_ext, empty_skills, empty_mcp, extras)
 }

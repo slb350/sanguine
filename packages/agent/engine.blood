@@ -52,6 +52,7 @@ pub struct AgentSession {
     pub max_steps_per_turn: u64 = 64
     pub lazy_skill_index: str = ""
     pub lazy_mcp_index: str = ""
+    pub loaded_skills: Vec<(str, str)> = []
 }
 
 pub fn AgentSession.new(
@@ -81,7 +82,19 @@ pub fn AgentSession.new(
         max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
         lazy_skill_index: "",
         lazy_mcp_index: "",
+        loaded_skills: [],
     }
+}
+
+/// Registers a skill loaded via `/skill:<name>` so its body enters the dynamic tail of subsequent requests.
+pub fn AgentSession.add_loaded_skill(mut s: AgentSession, name: str, body: str) {
+    for i in 0..s.loaded_skills.len() {
+        if s.loaded_skills[i].0 == name {
+            s.loaded_skills[i] = (name.clone(), body.clone())
+            return
+        }
+    }
+    s.loaded_skills.push((name.clone(), body.clone()))
 }
 
 pub fn AgentSession.pinned_selector(s: AgentSession) -> str {
@@ -305,6 +318,23 @@ priv fn build_stream_request(
             )
             sanguine.llm.StreamRequest { url, headers: move headers, body }
         }
+        .OpenAiResponses => {
+            if !sess.api_key.is_empty() {
+                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
+                if sanguine.llm.extract_jwt_chatgpt_account_id(sess.api_key) is .Some(acct_id) {
+                    headers.push(sanguine.llm.HttpHeader { name: "chatgpt-account-id", value: acct_id })
+                }
+            }
+            headers.push(sanguine.llm.HttpHeader { name: "originator", value: "sanguine" })
+            let url = "${base}/responses"
+            let body = sanguine.llm.openai_responses_encode_request_with_images(
+                sess.model_spec,
+                sess.thinking,
+                req,
+                images,
+            )
+            sanguine.llm.StreamRequest { url, headers: move headers, body }
+        }
         _ => {
             if !sess.api_key.is_empty() {
                 headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
@@ -440,7 +470,7 @@ priv fn run_model_step(
         Map.new()
     }
     let sreq = build_stream_request(sess, req, remaining_ctx, images)
-    let is_anthropic = sess.model_spec.kind == .Anthropic
+    let kind = sess.model_spec.kind
     let chunk_ch = std.sync.Channel.new<Vec<u8>>(64)
     defer std.sync.Channel.release(move chunk_ch)
     let chunk_sink = chunk_ch.sink()
@@ -449,6 +479,7 @@ priv fn run_model_step(
     let parser = sanguine.llm.SseParser.new()
     let ant_dec = sanguine.llm.AnthropicStreamDecoder.new()
     let oai_dec = sanguine.llm.OpenAiStreamDecoder.new()
+    let resp_dec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
     let text_acc = std.bytes.Bytes.new()
     let think_acc = std.bytes.Bytes.new()
     let think_sig = std.bytes.Bytes.new()
@@ -468,7 +499,11 @@ priv fn run_model_step(
         while (try chunk_ch.recv()) is .Ok(raw_chunk) {
             let sse_events = parser.feed(raw_chunk.view_of())
             for sev in move sse_events {
-                let decoded = if is_anthropic { ant_dec.feed(sev) } else { oai_dec.feed(sev) }
+                let decoded = match kind {
+                    .Anthropic => ant_dec.feed(sev)
+                    .OpenAiResponses => resp_dec.feed(sev)
+                    _ => oai_dec.feed(sev)
+                }
                 apply_stream_events(
                     move decoded,
                     mut text_acc,
@@ -486,7 +521,11 @@ priv fn run_model_step(
         }
         let trailing = parser.finish()
         for sev in move trailing {
-            let decoded = if is_anthropic { ant_dec.feed(sev) } else { oai_dec.feed(sev) }
+            let decoded = match kind {
+                .Anthropic => ant_dec.feed(sev)
+                .OpenAiResponses => resp_dec.feed(sev)
+                _ => oai_dec.feed(sev)
+            }
             apply_stream_events(
                 move decoded,
                 mut text_acc,
@@ -685,6 +724,7 @@ pub fn run_turn_live(
             }
 
             let _ = sanguine.core.HookBus.fire(.ContextBuild, "{}")
+            drain_hook_signals(mut sess, inbox, out_events)
             let branch = match sess.active_leaf {
                 .Some(lid) => (try sess.tree.branch_path(lid)).ok() ?? []
                 .None => []
@@ -696,6 +736,7 @@ pub fn run_turn_live(
                 PromptExtras {
                     lazy_skill_index: sess.lazy_skill_index.clone(),
                     lazy_mcp_index: sess.lazy_mcp_index.clone(),
+                    loaded_skills: sess.loaded_skills.clone(),
                 },
                 specs.view_of(),
                 branch.view_of(),
@@ -714,6 +755,7 @@ pub fn run_turn_live(
             })
 
             let step_res = run_model_step(sess, chat_req, budget.remaining(), out_events, cancel)
+            drain_hook_signals(mut sess, inbox, out_events)
             if step_res.usage.input_tokens > 0 || step_res.usage.output_tokens > 0 || step_res.usage.cache_read_tokens > 0 {
                 sess.last_usage = step_res.usage
             }
@@ -740,6 +782,7 @@ pub fn run_turn_live(
 
             if step_res.tool_uses.is_empty() {
                 let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"end_turn\"}")
+                drain_hook_signals(mut sess, inbox, out_events)
                 emit(out_events, .TurnDone { reason: step_res.stop_reason })
                 // Drain any queued steers/follow-ups before exiting (steers before follow-ups)
                 let extra_followups: Vec<str> = []
@@ -828,6 +871,7 @@ pub fn run_turn_live(
                     .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
                 }
                 let _ = sanguine.core.HookBus.fire(.ToolResult, "{\"name\":${std.json.encode(tname)}}")
+                drain_hook_signals(mut sess, inbox, out_events)
                 let preview = tool_output_preview(tool_out)
                 if !preview.is_empty() {
                     emit(out_events, .ToolOutputDelta { id: tid.clone(), chunk: preview })
@@ -873,6 +917,32 @@ pub fn run_turn_live(
 }
 
 /// Runs a complete user turn using the session's current execution mode.
+priv fn drain_hook_signals(
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock } {
+    let sigs = sanguine.core.HookBus.drain_signals()
+    let dirty = false
+    for sig in move sigs {
+        match move sig {
+            .AppendState { ext, state_json } => {
+                sess.append_extension_state(ext, state_json, now_ms())
+                dirty = true
+            }
+            .Steer { text } => {
+                let _ = inbox.send(.UserSteer { text })
+            }
+            .FollowUp { text } => {
+                let _ = inbox.send(.UserFollowUp { text })
+            }
+        }
+    }
+    if dirty {
+        persist_and_sync_tree(sess, out_events)
+    }
+}
+
 pub fn run_turn(
     mut sess: AgentSession,
     user_text: str,

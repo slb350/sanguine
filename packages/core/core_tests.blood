@@ -89,3 +89,24 @@ test "is_safe_session_id rejects path traversal and control bytes" {
     assert !sanguine.core.is_safe_session_id("a/b")
     assert !sanguine.core.is_safe_session_id("a\\b")
 }
+
+test "McpTransportKind Show redacts env values, custom headers, URL userinfo, and query secrets" {
+    let stdio = sanguine.core.McpTransportKind.Stdio {
+        command: "npx",
+        args: ["cua"],
+        env: [("API_KEY", "SUPER_SECRET_ENV_VALUE")],
+        cwd: ".",
+    }
+    let s1 = std.text.show(stdio)
+    assert !s1.contains("SUPER_SECRET_ENV_VALUE") && s1.contains("API_KEY")
+
+    let http = sanguine.core.McpTransportKind.StreamableHttp {
+        url: "https://user:pass123@mcp.example.com/v1?api_key=tok_secret&mode=fast",
+        bearer_env: "MCP_TOKEN",
+        oauth_provider: .None,
+        headers: [("X-Api-Key", "HEADER_SECRET_XYZ")],
+    }
+    let s2 = std.text.show(http)
+    assert !s2.contains("pass123") && !s2.contains("tok_secret") && !s2.contains("HEADER_SECRET_XYZ")
+    assert sanguine.core.redact_url_secrets("https://u:p@host/p?token=abc") == "https://host/p?<redacted>"
+}

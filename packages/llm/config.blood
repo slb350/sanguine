@@ -32,6 +32,18 @@ pub struct InteropConfig {
 }
 
 @derive(Eq, Show)
+pub struct OAuthConfig {
+    pub name: str
+    pub auth_url: str
+    pub token_url: str
+    pub client_id: str
+    pub scopes: str = ""
+    pub callback_port: u16 = 0u16
+    pub callback_path: str = "/callback"
+    pub allowed_hosts: Vec<str> = []
+}
+
+@derive(Eq, Show)
 pub struct SanguineConfig {
     pub default_model: str = "anthropic/claude-opus-5-6:high"
     pub decision_model: str = "anthropic/claude-haiku-5-5:off"
@@ -41,6 +53,7 @@ pub struct SanguineConfig {
     pub models: Vec<ModelOverride> = []
     pub compaction: CompactionConfig = CompactionConfig {}
     pub interop: InteropConfig = InteropConfig {}
+    pub oauth_providers: Vec<OAuthConfig> = []
 }
 
 @derive(Eq, Show)
@@ -147,6 +160,41 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
                     mo.extra_body_json = eb
                 }
                 cfg.models.push(move mo)
+            }
+        }
+    }
+    if doc.get("oauth") is .Some(oval) {
+        if oval is .Table(entries) {
+            for e in entries {
+                let auth_url = e.value.get_str("auth_url") ?? ""
+                let token_url = e.value.get_str("token_url") ?? ""
+                let client_id = e.value.get_str("client_id") ?? ""
+                if !auth_url.is_empty() && !token_url.is_empty() && !client_id.is_empty() {
+                    let scopes = e.value.get_str("scopes") ?? ""
+                    let cb_port: u16 = match e.value.get_int("callback_port") {
+                        .Some(p) => if p > 0 && p <= 65535 { p.to_u64().to_u16() } else { 0u16 }
+                        .None => 0u16
+                    }
+                    let cb_path = e.value.get_str("callback_path") ?? "/callback"
+                    let hosts: Vec<str> = []
+                    if e.value.get("allowed_hosts") is .Some(.Array(items)) {
+                        for it in items {
+                            if it is .Str(hv) && !hv.is_empty() {
+                                hosts.push(hv.clone())
+                            }
+                        }
+                    }
+                    cfg.oauth_providers.push(OAuthConfig {
+                        name: e.key.clone(),
+                        auth_url,
+                        token_url,
+                        client_id,
+                        scopes,
+                        callback_port: cb_port,
+                        callback_path: cb_path,
+                        allowed_hosts: move hosts,
+                    })
+                }
             }
         }
     }

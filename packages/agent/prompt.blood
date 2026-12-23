@@ -68,6 +68,7 @@ priv fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
 pub struct PromptExtras {
     pub lazy_skill_index: str = ""
     pub lazy_mcp_index: str = ""
+    pub loaded_skills: Vec<(str, str)> = []
 }
 
 /// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch,
@@ -99,6 +100,18 @@ pub fn build_prompt_with_extras(
     }
     if mode == .Sdd {
         sys.push_str(sdd_mode_addendum())
+    }
+    if !extras.loaded_skills.is_empty() {
+        sys.push_str("\n\n# Loaded Skills (Dynamic Tail)\n")
+        for pair in extras.loaded_skills {
+            sys.push_str("\n## Skill: ")
+            sys.push_str(pair.0)
+            sys.push_byte('\n')
+            sys.push_str(pair.1)
+            if !pair.1.ends_with("\n") {
+                sys.push_byte('\n')
+            }
+        }
     }
     let system_str = sys.to_str() ?? ""
     let sys_tok = approx_tokens(system_str)

@@ -130,3 +130,103 @@ test "loopback oauth callback validates state and rejects mismatched state" {
         }
     }
 }
+
+test "AuthStore refresh preserves existing refresh_token when server omits it and serializes concurrent refreshes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-auth-conc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store_path = tmp.join("auth.json")?
+
+        sanguine.auth.AuthStore.save_token_locked(store_path, "openai-codex", sanguine.auth.OAuthToken {
+            access_token: "old-access",
+            refresh_token: .Some("keep-me-rt"),
+            expires_at_ms: 1_000u64,
+            token_type: "Bearer",
+        })?
+
+        let refresh_count = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move refresh_count)
+        let entered = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move entered)
+        let release = std.sync.WaitFlag.new()
+        defer std.sync.WaitFlag.close(move release)
+        let sp1 = store_path.clone()
+        let sp2 = store_path.clone()
+        scope {
+            let t1 = fork {
+                sanguine.auth.AuthStore.refresh_if_expired(sp1, "openai-codex", 5_000u64, { rt =>
+                    entered.notify_all()
+                    let _ = release.wait_timeout(2_000_000_000)
+                    std.sync.Shared.with(refresh_count) { a => let _ = std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }
+                    sanguine.auth.OAuthToken {
+                        access_token: "new-access-from-${rt}",
+                        refresh_token: .None,
+                        expires_at_ms: 900_000u64,
+                        token_type: "Bearer",
+                    }
+                })?
+            }
+            // Wait deterministically until t1 holds the exclusive file lock before launching t2
+            let _ = entered.wait_timeout(2_000_000_000)
+            let t2 = fork {
+                sanguine.auth.AuthStore.refresh_if_expired(sp2, "openai-codex", 5_000u64, { rt =>
+                    std.sync.Shared.with(refresh_count) { a => let _ = std.sync.Atomic.fetch_add(a, 1u64, .SeqCst) }
+                    sanguine.auth.OAuthToken {
+                        access_token: "second-refresh-${rt}",
+                        refresh_token: .None,
+                        expires_at_ms: 900_000u64,
+                        token_type: "Bearer",
+                    }
+                })?
+            }
+            release.notify_all()
+            let r1_res = std.tasks.Task.join(move t1)
+            let r2_res = std.tasks.Task.join(move t2)
+            assert r1_res is .Ok(r1) && r1.access_token == "new-access-from-keep-me-rt" && r1.refresh_token == .Some("keep-me-rt")
+            assert r2_res is .Ok(r2) && r2.access_token == "new-access-from-keep-me-rt" && r2.refresh_token == .Some("keep-me-rt")
+        }
+        let total = std.sync.Shared.with(refresh_count) { a => std.sync.Atomic.load(a, .SeqCst) }
+        assert total == 1u64
+        let persisted = sanguine.auth.AuthStore.load_token(store_path, "openai-codex")?
+        assert persisted is .Some(pt) && pt.refresh_token == .Some("keep-me-rt")
+    }
+}
+
+test "await_callback_on skips favicon probes and codex profile uses /auth/callback and extracts chatgpt_account_id" {
+    let codex = sanguine.auth.codex_oauth_profile()
+    assert codex.callback_port == 1455u16 && codex.callback_path == "/auth/callback"
+
+    // JWT with payload {"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test_42"}}
+    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_42\"}}"
+    let seg = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
+    let fake_jwt = "eyJhbGciOiJub25lIn0.${seg}.sig"
+    assert sanguine.auth.extract_jwt_chatgpt_account_id(fake_jwt) == .Some("acct_test_42")
+
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let (listener, port) = sanguine.auth.bind_callback_listener()?
+        scope {
+            let client = fork {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port }
+                // First hit: browser favicon probe -> must NOT abort login!
+                {
+                    let f1 = std.sys.Net.connect(addr, .None)?
+                    defer { let _ = try std.sys.Net.close(move f1) }
+                    std.sys.Net.send(f1, "GET /favicon.ico HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                    let b1 = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(f1, mut b1, 1024)
+                }
+                // Second hit: real /auth/callback with matching state
+                {
+                    let f2 = std.sys.Net.connect(addr, .None)?
+                    defer { let _ = try std.sys.Net.close(move f2) }
+                    std.sys.Net.send(f2, "GET /auth/callback?code=real_code_99&state=st_ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?
+                    let b2 = std.bytes.Bytes.new()
+                    let _ = try std.sys.Net.recv_upto(f2, mut b2, 1024)
+                }
+            }
+            let got_res = try sanguine.auth.await_callback_on(move listener, "/auth/callback", "st_ok", 5_000u64)
+            let _ = std.tasks.Task.join(move client)
+            assert got_res is .Ok("real_code_99")
+        }
+    }
+}

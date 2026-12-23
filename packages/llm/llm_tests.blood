@@ -463,11 +463,79 @@ test "builtin registry includes minimax and openai-codex subscription profiles" 
     let (mm, _) = reg.resolve("minimax/minimax-m2.5:high")?
     assert mm.provider == "minimax" && mm.id == "minimax-m2.5" && mm.kind == .OpenAiChat
     assert mm.base_url == "https://api.minimax.io/v1"
+    assert mm.n_ctx == 196_608
     assert mm.api_key_env == "MINIMAX_API_KEY" && mm.auth_mode == .ApiKey
 
-    let (cx, cx_lvl) = reg.resolve("openai-codex/gpt-5.6-codex:high")?
-    assert cx.provider == "openai-codex" && cx.id == "gpt-5.6-codex"
-    assert cx.auth_mode == .OAuth && cx_lvl == .High
+    let (cx, cx_lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    assert cx.provider == "openai-codex" && cx.id == "gpt-5.3-codex"
+    assert cx.kind == .OpenAiResponses && cx.auth_mode == .OAuth && cx_lvl == .High
+    let (cx54, _) = reg.resolve("openai-codex/gpt-5.4:high")?
+    assert cx54.kind == .OpenAiResponses && cx54.auth_mode == .OAuth
+}
+
+test "merge_config preserves OAuth auth_mode and thinking_levels and parses [oauth] configs" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let cfg = sanguine.llm.SanguineConfig.parse_toml(
+        "[models.\"openai-codex/gpt-5.3-codex\"]\nn_ctx = 272000\n\n[oauth.remote_mcp]\nauth_url = \"https://auth.example.com/authorize\"\ntoken_url = \"https://auth.example.com/token\"\nclient_id = \"cid_123\"\nscopes = \"mcp:read\"\nallowed_hosts = [\"mcp.example.com\"]\n",
+    )?
+    assert cfg.oauth_providers.len() == 1
+    assert cfg.oauth_providers[0].name == "remote_mcp" && cfg.oauth_providers[0].allowed_hosts.len() == 1
+    reg.merge_config(cfg)
+    let (cx, _) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    assert cx.n_ctx == 272_000 && cx.auth_mode == .OAuth && !cx.supports_thinking(.Off)
+}
+
+test "openai responses encoder and SSE stream decoder handle reasoning, text, tool calls, and usage" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    let req = sanguine.llm.ChatRequest {
+        system: "Be concise.",
+        messages: [
+            sanguine.core.Message.user_text("read main.blood"),
+            sanguine.core.Message {
+                role: .Assistant,
+                blocks: [.ToolUse { id: "fc_1", name: "read", args_json: "{\"path\":\"main.blood\"}" }],
+            },
+            sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "fc_1", content: [.Text { text: "fn main() {}" }], is_error: false }],
+            },
+        ],
+        tools: [sanguine.core.ToolSpec { name: "read", description: "Read file", schema_json: "{\"type\":\"object\"}" }],
+    }
+    let body = sanguine.llm.openai_responses_encode_request(spec, lvl, req)
+    assert body.contains("\"instructions\":\"Be concise.\"")
+    assert body.contains("\"store\":false") && body.contains("\"stream\":true")
+    assert body.contains("\"effort\":\"high\"")
+    assert body.contains("\"type\":\"function_call\"") && body.contains("\"type\":\"function_call_output\"")
+    assert !body.contains("max_output_tokens")
+
+    let dec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
+    let ev1 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "response.reasoning_summary_text.delta",
+        data: "{\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"thinking...\"}",
+    })
+    let ev2 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "response.output_text.delta",
+        data: "{\"type\":\"response.output_text.delta\",\"delta\":\"hello!\"}",
+    })
+    let ev3 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "response.output_item.added",
+        data: "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_7\",\"name\":\"bash\"}}",
+    })
+    let ev4 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "response.function_call_arguments.delta",
+        data: "{\"type\":\"response.function_call_arguments.delta\",\"delta\":\"{\\\"command\\\":\\\"ls\\\"}\"}",
+    })
+    let ev5 = dec.feed(sanguine.llm.SseEvent {
+        event_type: "response.completed",
+        data: "{\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":100,\"output_tokens\":25,\"input_tokens_details\":{\"cached_tokens\":40}}}}",
+    })
+    assert ev1.len() == 1 && ev1[0] is .ThinkingDelta { text: "thinking..." }
+    assert ev2.len() == 1 && ev2[0] is .TextDelta { text: "hello!" }
+    assert ev3.len() == 1 && ev3[0] is .ToolCallStart { id: "call_7", name: "bash" }
+    assert ev4.len() == 1 && ev4[0] is .ToolCallArgsDelta { delta, .. } && delta.contains("ls")
+    assert ev5.len() >= 1 && ev5[0] is .Usage { .. }
 }
 
 test "toml config parses optional [interop] harness mount flags defaulting to false" {

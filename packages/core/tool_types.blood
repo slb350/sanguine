@@ -57,10 +57,94 @@ pub service ToolRunner {
     ) -> ToolOutput fails { ToolError };
 }
 
-@derive(Eq, Show)
+/// Redacts URL userinfo (`user:pass@`) and query parameters (`?key=val`) so secrets
+/// embedded in MCP or provider URLs never leak into diagnostics, logs, or `Show`.
+pub fn redact_url_secrets(url: str) -> str {
+    let base = match (try url.find("://")) {
+        .Ok(scheme_end) => {
+            let auth_start = scheme_end + 3
+            let rest = url[auth_start..url.len()]
+            let path_off: u64 = for i in 0..rest.len() {
+                let b = rest.byte(i)
+                if b == '/' || b == '?' || b == '#' { break i }
+            } else {
+                rest.len()
+            }
+            let auth = rest[0..path_off]
+            let at_pos: Option<u64> = for i in 0..auth.len() {
+                if auth.byte(i) == '@' { break .Some(i) }
+            } else {
+                .None
+            }
+            match at_pos {
+                .Some(at) => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str(url[0..auth_start])
+                    b.push_str(rest[at + 1..rest.len()])
+                    b.to_str() ?? url.clone()
+                }
+                .None => url.clone()
+            }
+        }
+        .Err(_) => url.clone()
+    }
+    let q_pos: Option<u64> = for i in 0..base.len() {
+        if base.byte(i) == '?' { break .Some(i) }
+    } else {
+        .None
+    }
+    match q_pos {
+        .Some(pos) => "${base[0..pos]}?<redacted>"
+        .None => base
+    }
+}
+
+@derive(Eq)
 pub enum McpTransportKind {
     Stdio { command: str, args: Vec<str>, env: Vec<(str, str)>, cwd: str }
-    StreamableHttp { url: str, bearer_env: str, oauth_provider: Option<str> }
+    StreamableHttp {
+        url: str
+        bearer_env: str
+        oauth_provider: Option<str>
+        headers: Vec<(str, str)> = []
+    }
+}
+
+impl std.Show for McpTransportKind {
+    fn show(t: McpTransportKind, mut s: str) {
+        match t {
+            .Stdio { command, args, env, cwd } => {
+                s.push("Stdio { command: ")
+                s.push(command)
+                s.push(", args_len: ")
+                s.push(std.text.show(args.len()))
+                s.push(", env_keys: [")
+                for i in 0..env.len() {
+                    if i > 0 { s.push(", ") }
+                    s.push(env[i].0)
+                    s.push("=<redacted>")
+                }
+                s.push("], cwd: ")
+                s.push(cwd)
+                s.push(" }")
+            }
+            .StreamableHttp { url, bearer_env, oauth_provider, headers } => {
+                s.push("StreamableHttp { url: ")
+                s.push(redact_url_secrets(url))
+                s.push(", bearer_env: ")
+                s.push(bearer_env)
+                s.push(", oauth_provider: ")
+                s.push(std.text.show(oauth_provider))
+                s.push(", header_keys: [")
+                for i in 0..headers.len() {
+                    if i > 0 { s.push(", ") }
+                    s.push(headers[i].0)
+                    s.push("=<redacted>")
+                }
+                s.push("] }")
+            }
+        }
+    }
 }
 
 @derive(Eq, Show)
@@ -69,4 +153,5 @@ pub struct McpServerSpec {
     pub transport: McpTransportKind
     pub eager: bool = false
     pub source: str = "sanguine"
+    pub timeout_ms: u64 = 30_000u64
 }

@@ -20,21 +20,43 @@ priv fn parse_codex_toml_file(
         warnings.push("interop ($source): malformed TOML in `$path`")
         return
     }
+    let top_model = doc.get_str("model") ?? "default"
+    let top_ctx: u64 = if doc.get_int("model_context_window") is .Some(v) && v > 0 {
+        v.to_u64()
+    } else {
+        128_000u64
+    }
     if doc.get("mcp_servers") is .Some(.Table(entries)) {
         for e in entries {
             let sname = e.key.clone()
             if e.value.get_bool("enabled") == .Some(false) {
                 continue
             }
+            let timeout_ms: u64 = if e.value.get_int("tool_timeout_sec") is .Some(s) && s > 0 {
+                s.to_u64() * 1_000u64
+            } else if e.value.get_int("startup_timeout_sec") is .Some(s) && s > 0 {
+                s.to_u64() * 1_000u64
+            } else {
+                30_000u64
+            }
             let url = e.value.get_str("url") ?? ""
             let cmd = e.value.get_str("command") ?? ""
             if !url.is_empty() {
                 let bearer_env = e.value.get_str("bearer_token_env_var") ?? ""
+                let headers: Vec<(str, str)> = []
+                if e.value.get("http_headers") is .Some(.Table(hentries)) {
+                    for he in hentries {
+                        if he.value is .Str(sv) {
+                            headers.push((he.key.clone(), sv.clone()))
+                        }
+                    }
+                }
                 mcp_servers.push(sanguine.core.McpServerSpec {
                     name: sname,
-                    transport: .StreamableHttp { url, bearer_env, oauth_provider: .None },
+                    transport: .StreamableHttp { url, bearer_env, oauth_provider: .None, headers },
                     eager: false,
                     source: source.clone(),
+                    timeout_ms,
                 })
             } else if !cmd.is_empty() {
                 let args: Vec<str> = []
@@ -57,6 +79,7 @@ priv fn parse_codex_toml_file(
                     transport: .Stdio { command: cmd, args, env, cwd },
                     eager: false,
                     source: source.clone(),
+                    timeout_ms,
                 })
             }
         }
@@ -69,14 +92,20 @@ priv fn parse_codex_toml_file(
                 continue
             }
             let env_key = e.value.get_str("env_key") ?? ""
-            let is_local = base_url.contains("127.0.0.1") || base_url.contains("localhost")
-            let kind: sanguine.llm.ProviderKind = if is_local { .LocalOpenAi } else { .OpenAiChat }
+            let wire_api = e.value.get_str("wire_api") ?? ""
+            let kind: sanguine.llm.ProviderKind = if wire_api == "responses" {
+                .OpenAiResponses
+            } else if is_local_or_lan_url(base_url) {
+                .LocalOpenAi
+            } else {
+                .OpenAiChat
+            }
             models.push(sanguine.llm.ModelSpec {
                 provider: pname,
-                id: "default",
+                id: top_model.clone(),
                 kind,
                 base_url,
-                n_ctx: 128_000u64,
+                n_ctx: top_ctx,
                 max_output_tokens: 32_768u64,
                 supports_images: true,
                 thinking_levels: [.Off, .Low, .Medium, .High],
@@ -101,6 +130,10 @@ pub fn discover_codex(
             mut inv.mcp_servers,
             mut inv.warnings,
         )
+        let repo_skills = std.path.join(repo_root, ".codex/skills")
+        if (try std.sys.Fs.exists(repo_skills)).ok() ?? false {
+            inv.skill_dirs.push((repo_skills, "codex-repo"))
+        }
     }
     let codex_home = std.path.join(home, ".codex")
     parse_codex_toml_file(

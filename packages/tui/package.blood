@@ -5,6 +5,7 @@ Package {
         Dep { name: "sanguine.core" }
         Dep { name: "sanguine.auth", caps: [.Env, .Process, .Fs, .Net, .Random, .Clock, .Scheduler] }
         Dep { name: "sanguine.llm" }
+        Dep { name: "sanguine.curl", caps: [.Net, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "sanguine.agent", caps: [.Clock, .Fs, .Scheduler] }
         Dep { name: "sanguine.ext", caps: [.Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "sanguine.interop", caps: [.Fs, .Env] }

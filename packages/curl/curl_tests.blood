@@ -248,3 +248,14 @@ test "curl post_json_response captures response headers including Mcp-Session-Id
         }
     }
 }
+
+test "HttpResponse Show redacts body so OAuth tokens never leak into logs" {
+    let r = sanguine.curl.HttpResponse {
+        status: 200u16,
+        headers: [sanguine.llm.HttpHeader { name: "Set-Cookie", value: "sid=secret_cookie" }],
+        body: "{\"access_token\":\"eyJ_RAW_SECRET_TOKEN\"}",
+    }
+    let shown = std.text.show(r)
+    assert !shown.contains("eyJ_RAW_SECRET_TOKEN") && !shown.contains("secret_cookie")
+    assert shown.contains("200")
+}

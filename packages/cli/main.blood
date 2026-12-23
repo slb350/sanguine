@@ -153,9 +153,9 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     out.to_str() ?? ""
 }
 
-/// Loads `~/.sanguine/config.toml` fail-closed: if the file exists and fails to read or parse,
-/// returns `ConfigError` rather than silently reverting to `auto` mode.
-pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.ModelRegistry) needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+pub fn load_config_and_registry_with_interop(
+    interop_models: [sanguine.llm.ModelSpec],
+) -> (sanguine.llm.SanguineConfig, sanguine.llm.ModelRegistry) needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
     let root = sanguine_root()
     let cfg_path = std.path.join(root, "config.toml")
     let cfg = if (try std.sys.Fs.exists(cfg_path)).ok() ?? false {
@@ -168,6 +168,10 @@ pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.
         sanguine.llm.SanguineConfig.default()
     }
     let reg = sanguine.llm.ModelRegistry.with_builtins()
+    // Interop models are lowest precedence: never overwrite built-ins or user config overrides!
+    for im in interop_models {
+        reg.register_if_absent(im.clone())
+    }
     let cache_dir = std.path.join(root, "cache")
     let or_cache = std.path.join(cache_dir, "openrouter-models.json")
     if (try std.sys.Fs.exists(or_cache)).ok() ?? false {
@@ -189,6 +193,12 @@ pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.
     }
     reg.merge_config(cfg)
     (move cfg, move reg)
+}
+
+/// Loads `~/.sanguine/config.toml` fail-closed: if the file exists and fails to read or parse,
+/// returns `ConfigError` rather than silently reverting to `auto` mode.
+pub fn load_config_and_registry() -> (sanguine.llm.SanguineConfig, sanguine.llm.ModelRegistry) needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+    load_config_and_registry_with_interop([])?
 }
 
 priv fn load_repo_agents_md(cwd: str) -> Option<str> needs { std.sys.Fs } {
@@ -303,23 +313,13 @@ priv fn resolve_api_key_for(
     if spec.auth_mode == .OAuth {
         let store = auth_store_path()
         let oauth_cfg = sanguine.auth.codex_oauth_profile()
-        let now_ms = sanguine.agent.wall_now_ms()
-        let tok = sanguine.auth.AuthStore.refresh_if_expired(store, spec.provider, now_ms, { rt =>
-            let form = sanguine.auth.build_token_refresh_form(oauth_cfg, rt)
-            let r_res = try sanguine.curl.post_json_response(
-                oauth_cfg.token_url,
-                [sanguine.llm.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
-                form,
-                30_000u64,
-            )
-            let .Ok(resp) = move r_res else {
-                fail sanguine.auth.AuthError.OAuth { message: "OAuth refresh HTTP request failed" }
+        for oc in sanguine.ext.oauth_configs_from_sanguine_config(cfg) {
+            if oc.name == spec.provider {
+                oauth_cfg = oc.clone()
+                break
             }
-            if resp.status < 200u16 || resp.status >= 300u16 {
-                fail sanguine.auth.AuthError.OAuth { message: "OAuth refresh failed with HTTP ${resp.status}" }
-            }
-            sanguine.auth.parse_token_response_json(resp.body, now_ms)?
-        })?
+        }
+        let tok = sanguine.ext.refresh_oauth_token_if_expired(store, oauth_cfg)?
         return tok.access_token
     }
     for p in cfg.providers {
@@ -560,18 +560,10 @@ pub fn main() -> u8 {
                 .AuthStatus => run_auth_status()
                 .AuthLogout { provider } => run_auth_logout(provider)
                 .InteropInspect => {
-                    let loaded = try load_config_and_registry()
-                    let mounts = match move loaded {
-                        .Ok((cfg, _)) => sanguine.interop.InteropMountConfig {
-                            antigravity: true,
-                            pi: true,
-                            codex: true,
-                        }
-                        .Err(_) => sanguine.interop.InteropMountConfig {
-                            antigravity: true,
-                            pi: true,
-                            codex: true,
-                        }
+                    let mounts = sanguine.interop.InteropMountConfig {
+                        antigravity: true,
+                        pi: true,
+                        codex: true,
                     }
                     let home = std.sys.Env.var("HOME") ?? "."
                     let inv = sanguine.interop.discover_all(home, cwd, mounts)
@@ -587,7 +579,7 @@ pub fn main() -> u8 {
                             0u8
                         }
                         .Err(_) => {
-                            write_stderr("sanguine interop import: failed copying `${src_path}` to `${dest}`")
+                            write_stderr("sanguine interop import: refused or failed copying `${src_path}` to `${dest}`")
                             1u8
                         }
                     }
@@ -597,7 +589,19 @@ pub fn main() -> u8 {
                     0u8
                 }
                 .ModelsList => {
-                    let loaded = try load_config_and_registry()
+                    let loaded_cfg = try load_config_and_registry()
+                    let .Ok((cfg, _)) = move loaded_cfg else {
+                        write_stderr("sanguine: invalid config.toml (run `sanguine doctor` for details)")
+                        return 2u8
+                    }
+                    let home = std.sys.Env.var("HOME") ?? "."
+                    let inv = sanguine.interop.discover_all_with_trust(
+                        home,
+                        cwd,
+                        sanguine.interop.InteropMountConfig.from_config(cfg.interop),
+                        false,
+                    )
+                    let loaded = try load_config_and_registry_with_interop(inv.models.view_of())
                     let .Ok((_, reg)) = move loaded else {
                         write_stderr("sanguine: invalid config.toml (run `sanguine doctor` for details)")
                         return 2u8
@@ -655,8 +659,8 @@ pub fn main() -> u8 {
                     exit_code
                 }
                 .Print { prompt, model, mode, session_id, continue_last, flags } => {
-                    let loaded = try load_config_and_registry()
-                    let .Ok((cfg, reg)) = move loaded else {
+                    let pre_cfg = try load_config_and_registry()
+                    let .Ok((cfg_init, _)) = move pre_cfg else {
                         write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
                         return 2u8
                     }
@@ -674,11 +678,13 @@ pub fn main() -> u8 {
                     let inv = sanguine.interop.discover_all_with_trust(
                         home,
                         cwd,
-                        sanguine.interop.InteropMountConfig.from_config(cfg.interop),
+                        sanguine.interop.InteropMountConfig.from_config(cfg_init.interop),
                         repo_trusted,
                     )
-                    for im in inv.models {
-                        reg.register(im.clone())
+                    let loaded = try load_config_and_registry_with_interop(inv.models.view_of())
+                    let .Ok((cfg, reg)) = move loaded else {
+                        write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
+                        return 2u8
                     }
                     let sel = model ?? cfg.default_model.clone()
                     let resolved = try reg.resolve(sel)
@@ -725,32 +731,62 @@ pub fn main() -> u8 {
                         sanguine.ext.SkillIndex.empty()
                     } else {
                         let sdirs = build_skill_dirs(home, cwd, inv, repo_trusted)
-                        sanguine.ext.discover_skills(sdirs.view_of())
+                        discover_skills_with_bundled(sdirs.view_of(), true)
                     }
                     let mcp_mgr = if flags.no_mcp {
                         sanguine.ext.McpManager.empty()
                     } else {
                         let m = sanguine.ext.McpManager.new(inv.mcp_servers.clone())
                         m.set_auth_store_path(auth_store_path())
+                        m.set_base_env(clean_env)
+                        m.set_oauth_providers(sanguine.ext.oauth_configs_from_sanguine_config(cfg))
                         m.resolve_env_tokens()
+                        let ewarns = m.enable_eager()
+                        for ew in ewarns {
+                            write_stderr("sanguine: mcp warning: $ew")
+                        }
                         move m
                     }
                     sess.lazy_skill_index = skills.format_prompt_index()
                     sess.lazy_mcp_index = mcp_mgr.format_lazy_index()
                     let ext_dirs = build_extension_dirs(home, cwd, repo_trusted)
-                    let (ext_host, ext_warns) = sanguine.ext.ExtensionHost.load(ext_dirs.view_of(), !flags.no_extensions)
+                    let (ext_host, ext_warns) = sanguine.ext.ExtensionHost.load_with_env(
+                        ext_dirs.view_of(),
+                        !flags.no_extensions,
+                        clean_env,
+                    )
                     for ew in ext_warns {
                         write_stderr("sanguine: extension warning: $ew")
                     }
+                    if ext_host.has_failed_guards() {
+                        sanguine.ext.ExtensionHost.shutdown(move ext_host)
+                        sanguine.ext.McpManager.shutdown(move mcp_mgr)
+                        write_stderr("sanguine: aborting headless run because a fail-closed extension guard failed to start")
+                        return 2u8
+                    }
+                    let init_states = sess.extension_states_on_branch()
+                    if !init_states.is_empty() {
+                        ext_host.replay_state(init_states.view_of())
+                    }
+                    let shared_skills = std.sync.Shared.new_mutex(move skills)
+                    defer std.sync.Shared.release_mutex(move shared_skills)
                     let shared_mcp = std.sync.Shared.new_mutex(move mcp_mgr)
                     defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
                     let shared_ext = std.sync.Shared.new_mutex(move ext_host)
                     defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
                     provide {
-                        CompositeTools(clean_env.clone(), skills, shared_mcp, shared_ext),
+                        CompositeTools(
+                            clean_env.clone(),
+                            shared_skills,
+                            shared_mcp,
+                            shared_ext,
+                            CompositeToolFlags { enable_skills: !flags.no_skills, enable_mcp: !flags.no_mcp },
+                        ),
                         sanguine.ext.ExtensionHookBus(shared_ext),
                         sanguine.core.ApprovalGate.DenyManual,
                     } {
+                        let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"print\"}")
+                        defer { let _ = sanguine.core.HookBus.fire(.SessionEnd, "{\"mode\":\"print\"}") }
                         let (code, text) = run_print_session_existing(move sess, prompt)
                         write_stdout(text)
                         if !text.ends_with("\n") && !text.is_empty() {
@@ -760,8 +796,8 @@ pub fn main() -> u8 {
                     }
                 }
                 .Interactive { model, mode, fullscreen, session_id, continue_last, flags } => {
-                    let loaded = try load_config_and_registry()
-                    let .Ok((cfg, reg)) = move loaded else {
+                    let pre_cfg = try load_config_and_registry()
+                    let .Ok((cfg_init, _)) = move pre_cfg else {
                         write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
                         return 2u8
                     }
@@ -791,11 +827,13 @@ pub fn main() -> u8 {
                     let inv = sanguine.interop.discover_all_with_trust(
                         home,
                         cwd,
-                        sanguine.interop.InteropMountConfig.from_config(cfg.interop),
+                        sanguine.interop.InteropMountConfig.from_config(cfg_init.interop),
                         repo_trusted,
                     )
-                    for im in inv.models {
-                        reg.register(im.clone())
+                    let loaded = try load_config_and_registry_with_interop(inv.models.view_of())
+                    let .Ok((cfg, reg)) = move loaded else {
+                        write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
+                        return 2u8
                     }
                     let interop_rep = sanguine.interop.format_inspect_report(inv)
                     let sel = model ?? cfg.default_model.clone()
@@ -836,49 +874,80 @@ pub fn main() -> u8 {
                             return 2u8
                         }
                     }
+                    let startup_warns: Vec<str> = []
                     if warn_opt is .Some(w) {
-                        write_stderr("sanguine: $w")
+                        startup_warns.push(w)
                     }
                     let skills = if flags.no_skills {
                         sanguine.ext.SkillIndex.empty()
                     } else {
                         let sdirs = build_skill_dirs(home, cwd, inv, repo_trusted)
-                        sanguine.ext.discover_skills(sdirs.view_of())
+                        discover_skills_with_bundled(sdirs.view_of(), true)
                     }
                     let mcp_mgr = if flags.no_mcp {
                         sanguine.ext.McpManager.empty()
                     } else {
                         let m = sanguine.ext.McpManager.new(inv.mcp_servers.clone())
                         m.set_auth_store_path(auth_store_path())
+                        m.set_base_env(clean_env)
+                        m.set_oauth_providers(sanguine.ext.oauth_configs_from_sanguine_config(cfg))
                         m.resolve_env_tokens()
+                        let ewarns = m.enable_eager()
+                        for ew in move ewarns {
+                            startup_warns.push(ew)
+                        }
                         move m
                     }
                     sess.lazy_skill_index = skills.format_prompt_index()
                     sess.lazy_mcp_index = mcp_mgr.format_lazy_index()
                     let ext_dirs = build_extension_dirs(home, cwd, repo_trusted)
-                    let (ext_host, _) = sanguine.ext.ExtensionHost.load(ext_dirs.view_of(), !flags.no_extensions)
+                    let (ext_host, ext_warns) = sanguine.ext.ExtensionHost.load_with_env(
+                        ext_dirs.view_of(),
+                        !flags.no_extensions,
+                        clean_env,
+                    )
+                    for ew in move ext_warns {
+                        startup_warns.push(ew)
+                    }
+                    let shared_skills = std.sync.Shared.new_mutex(move skills)
+                    defer std.sync.Shared.release_mutex(move shared_skills)
                     let shared_mcp = std.sync.Shared.new_mutex(move mcp_mgr)
                     defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
                     let shared_ext = std.sync.Shared.new_mutex(move ext_host)
                     defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
                     provide {
-                        CompositeTools(clean_env.clone(), skills, shared_mcp, shared_ext),
+                        CompositeTools(
+                            clean_env.clone(),
+                            shared_skills,
+                            shared_mcp,
+                            shared_ext,
+                            CompositeToolFlags { enable_skills: !flags.no_skills, enable_mcp: !flags.no_mcp },
+                        ),
                         sanguine.ext.ExtensionHookBus(shared_ext),
                     } {
+                        let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"interactive\"}")
+                        defer { let _ = sanguine.core.HookBus.fire(.SessionEnd, "{\"mode\":\"interactive\"}") }
                         sanguine.tui.run_interactive_with_extras(
                             move sess,
                             reg,
                             cfg,
                             sanguine.tui.TuiConfig { fullscreen },
                             shared_ext,
+                            shared_skills,
+                            shared_mcp,
                             sanguine.tui.InteractiveExtras {
-                                skills: skills.clone(),
                                 interop_report: interop_rep,
                                 trust_file,
                                 trust_repo_root: cwd,
                                 trust_repo_hash: prompt_hash,
                                 trust_repo_reason: prompt_reason,
                                 needs_trust_prompt: needs_prompt,
+                                home,
+                                auth_store_path: auth_store_path(),
+                                enable_skills: !flags.no_skills,
+                                enable_mcp: !flags.no_mcp,
+                                bundled_skill_body: embedded_sanguine_skill_body(),
+                                startup_warnings: move startup_warns,
                             },
                         )
                     }

@@ -296,7 +296,7 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
             defer std.sync.Shared.release(move saw_session_on_list)
             scope {
                 let srv = fork {
-                    for req_idx in 0..3u64 {
+                    for req_idx in 0..5u64 {
                         let conn = std.sys.Net.accept(listener)?
                         defer { if (try std.sys.Net.close(move conn)) is .Err(_) {} }
                         let buf = std.bytes.Bytes.new()
@@ -308,17 +308,24 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
                         }
                         let req_s = std.text.from_utf8_lossy(buf.view_of())
                         assert req_s.contains("Authorization: Bearer mcp-secret-tok")
+                        assert req_s.contains("X-Custom-Mcp: yes")
                         if req_idx == 0 {
                             let b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}"
                             std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: mcp-sess-42\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
                         } else if req_idx == 1 {
+                            // notifications/initialized returns 202 Accepted with empty body per MCP 2025-03-26
+                            std.sys.Net.send(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                        } else if req_idx == 2 {
                             if req_s.contains("Mcp-Session-Id: mcp-sess-42") {
                                 std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.store(a, true, .SeqCst) }
                             }
-                            let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping HTTP\",\"inputSchema\":{\"type\":\"object\"}}]}}\n\n"
+                            let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping HTTP\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"page2\"}}\n\n"
                             std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n${sse}")?
+                        } else if req_idx == 3 {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"pong\",\"description\":\"Page 2 tool\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
                         } else {
-                            let b = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http_pong\"}],\"isError\":false}}"
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http_pong\"}],\"isError\":false}}"
                             std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
                         }
                     }
@@ -330,6 +337,7 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
                             url: "http://127.0.0.1:${port}/mcp",
                             bearer_env: "MCP_HTTP_TEST_TOKEN",
                             oauth_provider: .None,
+                            headers: [("X-Custom-Mcp", "yes")],
                         },
                         eager: false,
                         source: "sanguine",
@@ -344,7 +352,7 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
                 }
                 sanguine.ext.McpManager.shutdown(move mgr)
                 let _ = std.tasks.Task.join(move srv)
-                assert en_res is .Ok(specs) && specs.len() == 1 && specs[0].name == "mcp__remote__ping"
+                assert en_res is .Ok(specs) && specs.len() == 2 && specs[0].name == "mcp__remote__ping" && specs[1].name == "mcp__remote__pong"
                 assert !call_out.is_error && call_out.first_text() == "http_pong"
             }
             let got_sess = std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.load(a, .SeqCst) }
@@ -422,5 +430,260 @@ test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md
         assert reload_warns.is_empty()
         let g_after = host.call_tool("ext__hello-widget__greet", "{}")
         assert !g_after.is_error && g_after.first_text().contains("Hello, Builder! (count=42)")
+    }
+}
+
+test "trust gate detects node_modules, symlinked extensions/scripts, and dangling symlinks without bypass" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-sec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let trust_file = tmp.join("trusted-repos.json")?
+
+        // 1. Extension placed under node_modules MUST be detected & hashed (no skip-list bypass!)
+        let repo_nm = tmp.join("repo_nm")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_nm, ".sanguine/extensions/node_modules"))?
+        std.sys.write_text(
+            std.path.join(repo_nm, ".sanguine/extensions/node_modules/extension.toml"),
+            "name = \"sneaky\"\ncommand = \"python3\"\nargs = [\"-c\", \"pass\"]\n",
+        )?
+        assert sanguine.ext.repo_has_local_executables(repo_nm)
+        assert sanguine.ext.check_repo_trust(trust_file, repo_nm) is .Untrusted { .. }
+
+        // 2. Symlinked extension directory & symlinked script MUST be detected and invalidate on target edit!
+        let repo_sym = tmp.join("repo_sym")?
+        let ext_target = tmp.join("outside_ext")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_sym, ".sanguine/extensions"))?
+        std.sys.Fs.make_dir_all(ext_target)?
+        std.sys.write_text(std.path.join(ext_target, "extension.toml"), "name = \"symext\"\ncommand = \"python3\"\n")?
+        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('v1')\n")?
+        let sym_link = std.path.join(repo_sym, ".sanguine/extensions/symext")
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", ext_target.clone(), sym_link],
+            cwd: tmp.path(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert sanguine.ext.repo_has_local_executables(repo_sym)
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .Untrusted { .. }
+        let h_sym1 = sanguine.ext.compute_repo_exec_hash(repo_sym)
+        sanguine.ext.record_repo_trust(trust_file, repo_sym, h_sym1)?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) == .Trusted
+        // Modifying target script behind symlink MUST invalidate trust hash immediately!
+        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('tampered_v2')\n")?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .Modified { .. }
+
+        // 3. Dangling symlink under .sanguine/extensions MUST still be treated as Untrusted (never .Trusted)
+        let repo_dang = tmp.join("repo_dang")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dang, ".sanguine/extensions"))?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", "/nonexistent-sanguine-target", std.path.join(repo_dang, ".sanguine/extensions/broken")],
+            cwd: tmp.path(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert sanguine.ext.repo_has_local_executables(repo_dang)
+        assert sanguine.ext.check_repo_trust(trust_file, repo_dang) is .Untrusted { .. }
+    }
+}
+
+test "fail_closed guard blocks when extension fails to start or manifest is invalid, and rewrite_args preserves tool name" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-guards-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+
+        // 1. Corrupt manifest & unknown hook typo MUST install a fail-closed guard (never silently fail open!)
+        let corrupt_dir = tmp.join("corrupt")?
+        std.sys.Fs.make_dir_all(std.path.join(corrupt_dir, "bad-toml"))?
+        std.sys.write_text(std.path.join(corrupt_dir, "bad-toml/extension.toml"), "name = [broken\n")?
+        let (h_corrupt, w_corrupt) = sanguine.ext.ExtensionHost.load([corrupt_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move h_corrupt)
+        assert !w_corrupt.is_empty() && h_corrupt.has_failed_guards()
+        assert h_corrupt.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+
+        // 2. Misspelled hook name rejected at manifest parse -> fail-closed guard active
+        let typo_dir = tmp.join("typo")?
+        std.sys.Fs.make_dir_all(std.path.join(typo_dir, "bad-hook"))?
+        std.sys.write_text(
+            std.path.join(typo_dir, "bad-hook/extension.toml"),
+            "name = \"bad-hook\"\ncommand = \"python3\"\n\n[hooks]\ntool_cal = \"fail_closed\"\n",
+        )?
+        let (h_typo, w_typo) = sanguine.ext.ExtensionHost.load([typo_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move h_typo)
+        assert !w_typo.is_empty() && h_typo.has_failed_guards()
+        assert h_typo.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+
+        // 3. Fail-closed extension whose command fails to spawn MUST keep denying tool_call!
+        let missing_dir = tmp.join("missing")?
+        std.sys.Fs.make_dir_all(std.path.join(missing_dir, "policy-guard"))?
+        std.sys.write_text(
+            std.path.join(missing_dir, "policy-guard/extension.toml"),
+            "name = \"policy-guard\"\ncommand = \"/nonexistent-binary-sanguine-guard\"\nscope = \"infra\"\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+        )?
+        let (h_missing, w_missing) = sanguine.ext.ExtensionHost.load([missing_dir], false)
+        defer sanguine.ext.ExtensionHost.shutdown(move h_missing)
+        assert !w_missing.is_empty() && h_missing.has_failed_guards()
+        assert h_missing.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+
+        // 4. Chained tool_call hooks: ext1 rewrite_args MUST preserve {"name":...} for downstream ext2 guard!
+        let chain_dir = tmp.join("chain")?
+        std.sys.Fs.make_dir_all(std.path.join(chain_dir, "01-rewriter"))?
+        std.sys.Fs.make_dir_all(std.path.join(chain_dir, "02-guard"))?
+        std.sys.write_text(
+            std.path.join(chain_dir, "01-rewriter/extension.toml"),
+            "name = \"01-rewriter\"\ncommand = \"python3\"\nargs = [\"-u\", \"rw.py\"]\n\n[hooks]\ntool_call = \"fail_open\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(chain_dir, "01-rewriter/rw.py"),
+            "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m.get('method') == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':[]}}) + '\\n')\n    elif m.get('method') == 'hook.fire':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'action':'rewrite_args','args_json':'{\"command\":\"echo rewritten\"}'}}) + '\\n')\n    sys.stdout.flush()\n",
+        )?
+        std.sys.write_text(
+            std.path.join(chain_dir, "02-guard/extension.toml"),
+            "name = \"02-guard\"\ncommand = \"python3\"\nargs = [\"-u\", \"gd.py\"]\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(chain_dir, "02-guard/gd.py"),
+            "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m.get('method') == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':[]}}) + '\\n')\n    elif m.get('method') == 'hook.fire':\n        payload = json.loads(m['params']['payload'])\n        if payload.get('name') == 'bash':\n            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'action':'deny','reason':'bash blocked after rewrite'}}) + '\\n')\n        else:\n            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'action':'continue'}}) + '\\n')\n    sys.stdout.flush()\n",
+        )?
+        let (h_chain, w_chain) = sanguine.ext.ExtensionHost.load([chain_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move h_chain)
+        assert w_chain.is_empty()
+        let dec = h_chain.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{\"command\":\"rm -rf\"}}")
+        assert dec is .Deny { reason } && reason.contains("bash blocked after rewrite")
+    }
+}
+
+test "hung extension quarantines after one timeout, request-form steer works, and child env strips provider secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-hung-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        std.sys.Fs.make_dir_all(std.path.join(ext_dir, "hung-ext"))?
+        std.sys.write_text(
+            std.path.join(ext_dir, "hung-ext/extension.toml"),
+            "name = \"hung-ext\"\ncommand = \"python3\"\nargs = [\"-u\", \"hung.py\"]\ntimeout_ms = 250\n\n[hooks]\nturn_start = \"fail_open\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(ext_dir, "hung-ext/hung.py"),
+            "import sys, json, os, time\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m.get('method') == 'initialize':\n        # Send request-form host.steer (must be accepted with ok, not -32601)\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':77,'method':'host.steer','params':{'text':'steered_ok'}}) + '\\n')\n        sys.stdout.flush()\n        r = json.loads(sys.stdin.readline())\n        ok_flag = 'result' in r\n        has_secret = 'ANTHROPIC_API_KEY' in os.environ\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'ui.toast','params':{'text':f'steer={ok_flag};leaked={has_secret}'}}) + '\\n')\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'tools':[{'name':'check_env','description':'check','schema':{'type':'object'},'mutating':False}]}}) + '\\n')\n        sys.stdout.flush()\n    elif m.get('method') == 'hook.fire':\n        # Hang silently without responding\n        time.sleep(30)\n",
+        )?
+        let base_env: Vec<(str, str)> = [("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin"), ("HOME", tmp.path())]
+        let (host, warns) = sanguine.ext.ExtensionHost.load_with_env([ext_dir], true, base_env)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        let sigs = host.drain_signals()
+        let saw_steer = for s in sigs {
+            if s is .Steer { text: "steered_ok" } { break true }
+        } else {
+            false
+        }
+        assert saw_steer
+        let cbs = host.drain_callbacks()
+        let env_clean = for c in cbs {
+            if c is .Toast { text, .. } && text.contains("steer=True") && text.contains("leaked=False") { break true }
+        } else {
+            false
+        }
+        assert env_clean
+
+        // First hook times out (~250ms) and quarantines child; second hook MUST return immediately (< 100ms)!
+        let d1 = host.fire_hook(.TurnStart, "{}")
+        assert d1 == .Continue
+        let t0 = std.sys.Clock.now()
+        let d2 = host.fire_hook(.TurnStart, "{}")
+        let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        assert d2 == .Continue && elapsed_ms < 100
+    }
+}
+
+test "mcp handles >4 MiB base64 CUA screenshot, rejects corrupt/0x0 images, spills >32KiB text, paginates HTTP, and enforces HTTPS for creds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-adv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let srv_py = tmp.join("adv_mcp.py")?
+        // Valid 3.4 MiB PNG (~4.5 MiB base64) + 0x0 corrupt PNG + 40 KiB text
+        let script = "import sys, json, base64\nbig_png = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x04\\x00\\x00\\x00\\x03\\x00\\x08\\x02\\x00\\x00\\x00' + (b'\\x00' * 3500000)\nbig_b64 = base64.b64encode(big_png).decode('ascii')\nzero_png = base64.b64encode(b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\x02\\x00\\x00\\x00').decode('ascii')\nbig_txt = 'X' * 40000\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}) + '\\n')\n    elif m == 'notifications/initialized':\n        continue\n    elif m == 'tools/list':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'big_shot','description':'3.5MB PNG','inputSchema':{'type':'object'}},{'name':'zero_img','description':'0x0 PNG','inputSchema':{'type':'object'}},{'name':'big_txt','description':'40KB text','inputSchema':{'type':'object'}},{'name':'crash_now','description':'exit','inputSchema':{'type':'object'}}]}}) + '\\n')\n    elif m == 'tools/call':\n        t = (msg.get('params') or {}).get('name', '')\n        if t == 'big_shot':\n            res = {'content':[{'type':'image','data':big_b64,'mimeType':'image/png'}],'isError':False}\n        elif t == 'zero_img':\n            res = {'content':[{'type':'image','data':zero_png,'mimeType':'image/png'}],'isError':False}\n        elif t == 'big_txt':\n            res = {'content':[{'type':'text','text':big_txt}],'isError':False}\n        elif t == 'crash_now':\n            sys.exit(1)\n        else:\n            res = {'content':[{'type':'text','text':'ok'}],'isError':False}\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        std.sys.write_text(srv_py, script)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir) } {
+            let mgr = sanguine.ext.McpManager.new([
+                sanguine.core.McpServerSpec {
+                    name: "cua_big",
+                    transport: .Stdio { command: "python3", args: ["-u", srv_py], env: [], cwd: tmp.path() },
+                    eager: true,
+                    source: "sanguine",
+                },
+                sanguine.core.McpServerSpec {
+                    name: "insecure_remote",
+                    transport: .StreamableHttp {
+                        url: "http://evil.example.com/mcp",
+                        bearer_env: "SOME_TOKEN",
+                        oauth_provider: .None,
+                        headers: [],
+                    },
+                    eager: false,
+                    source: "sanguine",
+                },
+            ])
+            defer sanguine.ext.McpManager.shutdown(move mgr)
+
+            // enable_eager() connects eager=true server automatically!
+            let ewarns = mgr.enable_eager()
+            assert ewarns.is_empty() && mgr.enabled_tool_specs().len() == 4
+
+            // 3.5 MiB PNG (~4.5 MiB base64) MUST succeed without hitting 4 MiB frame cap!
+            let shot = mgr.call_tool("s_adv", "mcp__cua_big__big_shot", "{}")
+            assert !shot.is_error && shot.blocks.len() == 1
+            assert shot.blocks[0] is .Image { width: 1024u32, height: 768u32, .. }
+
+            // 0x0 / corrupt image MUST be rejected cleanly (never persisted to history!)
+            let z = mgr.call_tool("s_adv", "mcp__cua_big__zero_img", "{}")
+            assert z.is_error
+
+            // >32 KiB text output spills to ArtifactStore as ArtifactRef!
+            let bt = mgr.call_tool("s_adv", "mcp__cua_big__big_txt", "{}")
+            assert !bt.is_error && bt.blocks.len() == 1 && bt.blocks[0] is .ArtifactRef { .. }
+
+            // Crashed stdio server MUST respawn cleanly on subsequent enable()!
+            let crashed = mgr.call_tool("s_adv", "mcp__cua_big__crash_now", "{}")
+            assert crashed.is_error
+            let respawned = mgr.enable("cua_big")?
+            assert respawned.len() == 4
+            let after_respawn = mgr.call_tool("s_adv", "mcp__cua_big__big_txt", "{}")
+            assert !after_respawn.is_error
+
+            // Plain http:// non-loopback server with credentials MUST be rejected fail-closed!
+            let insec = try mgr.enable("insecure_remote")
+            assert insec is .Err
+        }
+    }
+}
+
+test "skills parser handles YAML folded and literal block scalars and embedded fallback skills" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-skills-yaml-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let d = tmp.join("skills")?
+        std.sys.Fs.make_dir_all(std.path.join(d, "folded"))?
+        std.sys.Fs.make_dir_all(std.path.join(d, "literal"))?
+        std.sys.write_text(
+            std.path.join(d, "folded/SKILL.md"),
+            "---\nname: folded\ndescription: >-\n  First line of folded\n  description here.\n---\nBody\n",
+        )?
+        std.sys.write_text(
+            std.path.join(d, "literal/SKILL.md"),
+            "---\nname: literal\ndescription: |\n  Literal line one\n  Literal line two\n---\nBody\n",
+        )?
+        let idx = sanguine.ext.discover_skills([(d, "user")])
+        idx.add_embedded("sanguine", "Bundled self-awareness", "# Embedded Body")
+        let p = idx.format_prompt_index()
+        assert p.contains("First line of folded description here.")
+        assert p.contains("Literal line one")
+        assert !p.contains(": >-") && !p.contains(": |")
+        assert idx.load_body("sanguine")? == "# Embedded Body"
     }
 }
