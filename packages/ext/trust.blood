@@ -1,0 +1,191 @@
+namespace sanguine.ext
+
+@derive(Eq, Show)
+pub enum TrustStatus {
+    Trusted
+    Untrusted { reason: str }
+    Modified { old_hash: str, new_hash: str }
+}
+
+priv fn collect_files_recursive(
+    dir: str,
+    rel_prefix: str,
+    mut out: Vec<(str, str)>,
+    depth: u64,
+) needs { std.sys.Fs } {
+    if depth > 16 {
+        return
+    }
+    let list_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = move list_res else {
+        return
+    }
+    for e in move entries {
+        if e.name == "." || e.name == ".." || e.name == ".git" || e.name == "__pycache__" || e.name == "node_modules" {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
+        if e.kind is .Dir {
+            collect_files_recursive(full, rel, mut out, depth + 1)
+        } else if e.kind is .File {
+            out.push((rel, full))
+        }
+    }
+}
+
+priv fn add_if_file(repo_root: str, rel: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let full = std.path.join(repo_root, rel)
+    if (try std.sys.Fs.stat(full)) is .Ok(st) && st.kind is .File {
+        out.push((rel.clone(), full))
+    }
+}
+
+priv fn sort_pairs_by_rel(mut items: Vec<(str, str)>) {
+    let n = items.len()
+    let i: u64 = 1
+    while i < n {
+        let j = i
+        while j > 0 && items[j].0 < items[j - 1].0 {
+            let tmp_r = items[j - 1].0.clone()
+            let tmp_f = items[j - 1].1.clone()
+            items[j - 1] = (items[j].0.clone(), items[j].1.clone())
+            items[j] = (tmp_r, tmp_f)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn collect_repo_exec_files(repo_root: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let norm = std.path.normalize(repo_root)
+    let files: Vec<(str, str)> = []
+    collect_files_recursive(std.path.join(norm, ".sanguine/extensions"), ".sanguine/extensions", mut files, 0)
+    add_if_file(norm, ".sanguine/mcp.json", mut files)
+    add_if_file(norm, ".sanguine/config.toml", mut files)
+    collect_files_recursive(std.path.join(norm, ".pi/extensions"), ".pi/extensions", mut files, 0)
+    add_if_file(norm, ".pi/mcp.json", mut files)
+    add_if_file(norm, ".codex/config.toml", mut files)
+    sort_pairs_by_rel(mut files)
+    files
+}
+
+/// Returns `true` if `repo_root` contains any repo-local executable extension or MCP/config
+/// files that require user trust approval before loading.
+pub fn repo_has_local_executables(repo_root: str) -> bool needs { std.sys.Fs } {
+    !collect_repo_exec_files(repo_root).is_empty()
+}
+
+/// Computes a deterministic SHA-256 hex digest over all repo-local executable extension
+/// scripts and MCP/tool config files under `repo_root`.
+pub fn compute_repo_exec_hash(repo_root: str) -> str needs { std.sys.Fs } {
+    let files = collect_repo_exec_files(repo_root)
+    let acc = std.bytes.Bytes.new()
+    for pair in move files {
+        acc.push_str(pair.0)
+        acc.push_byte(0u8)
+        let bytes_res = try std.sys.Fs.read(pair.1)
+        match move bytes_res {
+            .Ok(b) => {
+                acc.push_u64(b.len())
+                acc.push_byte(0u8)
+                acc.push_bytes(b.view_of())
+            }
+            .Err(_) => {
+                acc.push_str("UNREADABLE")
+            }
+        }
+        acc.push_byte(0u8)
+    }
+    let digest = std.crypto.sha256(acc.view_of())
+    std.enc.hex_32(digest)
+}
+
+priv fn load_trust_map(trust_file: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if !((try std.sys.Fs.exists(trust_file)).ok() ?? false) {
+        return out
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(trust_file)
+    let .Some(raw) = move raw_opt else {
+        return out
+    }
+    let root_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
+    let .Some(root) = move root_opt else {
+        return out
+    }
+    if root is .Object { keys, values } {
+        let count = std.num.min<u64>(keys.len(), values.len())
+        for i in 0..count {
+            if values[i] is .Str { value: h } {
+                out.push((keys[i].clone(), h.clone()))
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_trust_map(entries: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for i in 0..entries.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(std.json.encode(entries[i].0))
+        out.push_byte(':')
+        out.push_str(std.json.encode(entries[i].1))
+    }
+    out.push_str("}\n")
+    out.to_str() ?? "{}\n"
+}
+
+/// Checks whether `repo_root`'s local executable config matches its recorded SHA-256 trust hash.
+/// Repos without any local executable configs return `.Trusted` automatically.
+pub fn check_repo_trust(trust_file: str, repo_root: str) -> TrustStatus needs { std.sys.Fs } {
+    if !repo_has_local_executables(repo_root) {
+        return .Trusted
+    }
+    let norm = std.path.normalize(repo_root)
+    let cur_hash = compute_repo_exec_hash(norm)
+    let entries = load_trust_map(trust_file)
+    for pair in move entries {
+        if pair.0 == norm {
+            if pair.1 == cur_hash {
+                return .Trusted
+            }
+            return .Modified { old_hash: pair.1, new_hash: cur_hash }
+        }
+    }
+    .Untrusted { reason: "repository contains local extensions or MCP configs not yet trusted" }
+}
+
+/// Persists SHA-256 trust approval for `repo_root` into `trust_file` under an exclusive lock.
+pub fn record_repo_trust(
+    trust_file: str,
+    repo_root: str,
+    hash: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = (try std.path.parent(trust_file)).ok() ?? ""
+    if !dir.is_empty() {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    let norm = std.path.normalize(repo_root)
+    let lp = "${trust_file}.lock"
+    std.sys.Fs.with_lock(lp, .Exclusive, { =>
+        let entries = load_trust_map(trust_file)
+        let updated: Vec<(str, str)> = []
+        let replaced = false
+        for pair in move entries {
+            if pair.0 == norm {
+                updated.push((norm.clone(), hash.clone()))
+                replaced = true
+            } else {
+                updated.push(move pair)
+            }
+        }
+        if !replaced {
+            updated.push((norm.clone(), hash.clone()))
+        }
+        let encoded = encode_trust_map(updated.view_of())
+        std.sys.Fs.write(trust_file, std.bytes.of_str(encoded))?
+    })?
+}

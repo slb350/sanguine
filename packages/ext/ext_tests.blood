@@ -1,0 +1,106 @@
+namespace sanguine.ext.tests
+
+test "repo trust gate approves hashed repo and invalidates immediately when executable config changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let trust_file = tmp.join("trusted-repos.json")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".sanguine/extensions/demo"))?
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/extension.toml"),
+            "name = \"demo\"\ncommand = \"python3\"\nargs = [\"main.py\"]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
+            "print('ok')\n",
+        )?
+
+        // Before approval, repo with local executables is Untrusted
+        assert sanguine.ext.repo_has_local_executables(repo)
+        let st0 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st0 is .Untrusted { .. }
+
+        // Deterministic hash across calls
+        let h1 = sanguine.ext.compute_repo_exec_hash(repo)
+        let h2 = sanguine.ext.compute_repo_exec_hash(repo)
+        assert h1.len() == 64 && h1 == h2
+
+        // Record approval -> Trusted
+        sanguine.ext.record_repo_trust(trust_file, repo, h1)?
+        let st1 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st1 == .Trusted
+
+        // Modify executable script after approval -> MUST invalidate immediately as Modified!
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
+            "print('tampered')\n",
+        )?
+        let h3 = sanguine.ext.compute_repo_exec_hash(repo)
+        assert h3 != h1
+        let st2 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st2 is .Modified { old_hash, new_hash } && old_hash == h1 && new_hash == h3
+
+        // Also detects repo-local .pi/mcp.json and .codex/config.toml additions
+        let clean_repo = tmp.join("clean_repo")?
+        std.sys.Fs.make_dir_all(clean_repo)?
+        assert !sanguine.ext.repo_has_local_executables(clean_repo)
+        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) == .Trusted
+        std.sys.Fs.make_dir_all(std.path.join(clean_repo, ".codex"))?
+        std.sys.write_text(std.path.join(clean_repo, ".codex/config.toml"), "[mcp_servers.x]\ncommand = \"node\"\n")?
+        assert sanguine.ext.repo_has_local_executables(clean_repo)
+        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) is .Untrusted { .. }
+    }
+}
+
+test "skill discovery indexes YAML frontmatter lazily with repo > user > external precedence and loads full body on demand" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-skills-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo_skills = tmp.join("repo_skills")?
+        let user_skills = tmp.join("user_skills")?
+        let ext_skills = tmp.join("ext_skills")?
+
+        std.sys.Fs.make_dir_all(std.path.join(repo_skills, "shared"))?
+        std.sys.write_text(
+            std.path.join(repo_skills, "shared/SKILL.md"),
+            "---\nname: shared\ndescription: Repo override wins\n---\n# Repo Body\nSECRET_REPO_BODY_MARKER\n",
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(user_skills, "shared"))?
+        std.sys.write_text(
+            std.path.join(user_skills, "shared/SKILL.md"),
+            "---\nname: shared\ndescription: User version loses\n---\n# User Body\n",
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(user_skills, "blood-tips"))?
+        std.sys.write_text(
+            std.path.join(user_skills, "blood-tips/SKILL.md"),
+            "---\nname: blood-tips\ndescription: \"Blood 0.0.19 idioms\"\n---\nUse `move` and `needs`.\n",
+        )?
+        std.sys.Fs.make_dir_all(std.path.join(ext_skills, "ag-only"))?
+        std.sys.write_text(
+            std.path.join(ext_skills, "ag-only/SKILL.md"),
+            "---\nname: ag-only\ndescription: Imported from Antigravity\n---\nExternal instructions.\n",
+        )?
+
+        let idx = sanguine.ext.discover_skills([
+            (repo_skills, "repo"),
+            (user_skills, "user"),
+            (ext_skills, "antigravity"),
+        ])
+        assert idx.skills.len() == 3
+
+        // Prompt index includes names & descriptions ONLY, never full bodies!
+        let prompt_table = idx.format_prompt_index()
+        assert prompt_table.contains("shared") && prompt_table.contains("Repo override wins")
+        assert !prompt_table.contains("User version loses")
+        assert prompt_table.contains("blood-tips") && prompt_table.contains("Blood 0.0.19 idioms")
+        assert prompt_table.contains("ag-only")
+        assert !prompt_table.contains("SECRET_REPO_BODY_MARKER")
+
+        // On-demand load returns full body of winning precedence entry
+        let body = idx.load_body("shared")?
+        assert body.contains("SECRET_REPO_BODY_MARKER")
+        let missing: Option<str> = try idx.load_body("nonexistent-skill")
+        assert missing is .None
+    }
+}

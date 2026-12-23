@@ -1,0 +1,185 @@
+namespace sanguine.ext
+
+@derive(Eq, Show)
+pub struct SkillEntry {
+    pub name: str
+    pub description: str
+    pub path: str
+    pub source: str
+}
+
+@derive(Eq, Show)
+pub struct SkillIndex {
+    pub skills: Vec<SkillEntry>
+}
+
+pub fn SkillIndex.empty() -> SkillIndex {
+    SkillIndex { skills: [] }
+}
+
+priv fn strip_yaml_quotes(raw: str) -> str {
+    let t = raw.trim()
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1..t.len() - 1].clone()
+        }
+    }
+    t
+}
+
+/// Reads at most the YAML frontmatter header (first 4 KiB) of a `SKILL.md` file without
+/// loading or retaining the full Markdown body in memory.
+priv fn parse_skill_frontmatter(path: str, fallback_name: str, source: str) -> Option<SkillEntry> needs { std.sys.Fs } {
+    let open_res = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move open_res else {
+        return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let read_res = try std.sys.Fs.read_at(fd, 0u64, 4096u64, mut buf)
+    if read_res is .Err(_) {
+        return .None
+    }
+    let head = std.text.from_utf8_lossy(buf.view_of())
+    let lines = head.split("\n")
+    let name = fallback_name.clone()
+    let desc = ""
+    if !lines.is_empty() && lines[0].trim() == "---" {
+        let i: u64 = 1
+        while i < lines.len() {
+            let line = lines[i].trim()
+            if line == "---" || line == "..." {
+                break
+            }
+            if line.starts_with("name:") {
+                let v = strip_yaml_quotes(line[5..line.len()])
+                if !v.is_empty() {
+                    name = v
+                }
+            } else if line.starts_with("description:") {
+                let v = strip_yaml_quotes(line[12..line.len()])
+                if !v.is_empty() {
+                    desc = v
+                }
+            }
+            i += 1
+        }
+    }
+    if name.is_empty() {
+        return .None
+    }
+    .Some(SkillEntry {
+        name,
+        description: if desc.is_empty() { "Markdown skill" } else { desc },
+        path: path.clone(),
+        source: source.clone(),
+    })
+}
+
+priv fn has_skill(skills: [SkillEntry], name: str) -> bool {
+    for s in skills {
+        if s.name == name { break true }
+    } else {
+        false
+    }
+}
+
+priv fn scan_skill_dir(dir: str, source: str, mut out: Vec<SkillEntry>, depth: u64) needs { std.sys.Fs } {
+    if depth > 2 {
+        return
+    }
+    let direct = std.path.join(dir, "SKILL.md")
+    if (try std.sys.Fs.exists(direct)).ok() ?? false {
+        let parts = std.path.normalize(dir).split("/")
+        let fallback = if parts.is_empty() { "skill" } else { parts[parts.len() - 1] }
+        if parse_skill_frontmatter(direct, fallback, source) is .Some(entry) {
+            if !has_skill(out.view_of(), entry.name) {
+                out.push(move entry)
+            }
+        }
+        return
+    }
+    let list_res = try std.sys.Fs.list(dir)
+    let .Ok(entries) = move list_res else {
+        return
+    }
+    // Sort directory names deterministically so discovery order is reproducible across OSes
+    let names: Vec<str> = []
+    for e in move entries {
+        if (e.kind is .Dir || e.kind is .Symlink) && !e.name.starts_with(".") {
+            names.push(e.name)
+        }
+    }
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 && names[j] < names[j - 1] {
+            let tmp = names[j - 1].clone()
+            names[j - 1] = names[j].clone()
+            names[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    for sub in move names {
+        scan_skill_dir(std.path.join(dir, sub), source, mut out, depth + 1)
+    }
+}
+
+/// Discovers Markdown skills lazily across `dirs` (list of `(directory, source_label)` in
+/// descending precedence order, e.g., repo > user > antigravity > pi > codex).
+/// Parses YAML frontmatter only; full bodies are loaded on demand via `SkillIndex.load_body`.
+pub fn discover_skills(dirs: [(str, str)]) -> SkillIndex needs { std.sys.Fs } {
+    let out: Vec<SkillEntry> = []
+    for pair in dirs {
+        if !pair.0.is_empty() && ((try std.sys.Fs.exists(pair.0)).ok() ?? false) {
+            scan_skill_dir(pair.0, pair.1, mut out, 0)
+        }
+    }
+    SkillIndex { skills: move out }
+}
+
+pub fn SkillIndex.find(idx: SkillIndex, name: str) -> Option<SkillEntry> {
+    for s in idx.skills {
+        if s.name == name {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+/// Formats a compact, cache-stable skill index (`name`, `description`, `path`) for Turn 1
+/// system prompts without including any full skill bodies.
+pub fn SkillIndex.format_prompt_index(idx: SkillIndex) -> str {
+    if idx.skills.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("# Available Skills (call `load_skill` on demand)\n")
+    for s in idx.skills {
+        out.push_str("- **")
+        out.push_str(s.name)
+        out.push_str("** (")
+        out.push_str(s.source)
+        out.push_str("): ")
+        out.push_str(s.description)
+        out.push_str(" [")
+        out.push_str(s.path)
+        out.push_str("]\n")
+    }
+    out.to_str() ?? ""
+}
+
+/// Loads the full UTF-8 body of `name` from disk on demand.
+pub fn SkillIndex.load_body(
+    idx: SkillIndex,
+    name: str,
+) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+    let .Some(entry) = idx.find(name) else {
+        fail std.NotFound {}
+    }
+    let raw = std.sys.Fs.read(entry.path)?
+    std.text.from_utf8_lossy(raw.view_of())
+}
