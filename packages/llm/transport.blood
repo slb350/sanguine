@@ -171,3 +171,57 @@ pub layer LlmTransport.Stub(state: std.sync.Shared<std.sync.Mutex<StubState>>): 
         }
     }
 }
+
+/// Builds a provider-specific streaming `StreamRequest` (URL, auth/protocol headers, and encoded
+/// JSON body with hydrated images) shared by `sanguine.agent` and `sanguine.compaction`.
+/// Never injects artificial client-side `max_tokens` caps (`remaining_ctx` is informational only).
+pub fn build_stream_request(
+    spec: ModelSpec,
+    thinking: ThinkingLevel,
+    api_key: str,
+    req: ChatRequest,
+    remaining_ctx: u64,
+    images: Map<str, Vec<u8>>,
+) -> StreamRequest {
+    let _ = remaining_ctx
+    let headers: Vec<HttpHeader> = [
+        HttpHeader { name: "Content-Type", value: "application/json" },
+        HttpHeader { name: "Accept", value: "text/event-stream" },
+    ]
+    let base = sanguine.core.trim_trailing_slash(spec.base_url)
+    match spec.kind {
+        .Anthropic => {
+            if !api_key.is_empty() {
+                headers.push(HttpHeader { name: "x-api-key", value: api_key.clone() })
+            }
+            headers.push(HttpHeader { name: "anthropic-version", value: "2023-06-01" })
+            let url = if base.ends_with("/v1") { "${base}/messages" } else { "${base}/v1/messages" }
+            let body = anthropic_encode_request_with_images(spec, thinking, req, images)
+            StreamRequest { url, headers: move headers, body }
+        }
+        .OpenAiResponses => {
+            if !api_key.is_empty() {
+                headers.push(HttpHeader { name: "Authorization", value: "Bearer ${api_key}" })
+                if extract_jwt_chatgpt_account_id(api_key) is .Some(acct_id) {
+                    headers.push(HttpHeader { name: "chatgpt-account-id", value: acct_id })
+                }
+            }
+            headers.push(HttpHeader { name: "originator", value: "sanguine" })
+            let url = "${base}/responses"
+            let body = openai_responses_encode_request_with_images(spec, thinking, req, images)
+            StreamRequest { url, headers: move headers, body }
+        }
+        _ => {
+            if !api_key.is_empty() {
+                headers.push(HttpHeader { name: "Authorization", value: "Bearer ${api_key}" })
+            }
+            if spec.kind == .OpenRouter {
+                headers.push(HttpHeader { name: "HTTP-Referer", value: "https://github.com/slb350/sanguine" })
+                headers.push(HttpHeader { name: "X-Title", value: "Sanguine" })
+            }
+            let url = "${base}/chat/completions"
+            let body = openai_chat_encode_request_with_images(spec, thinking, req, images)
+            StreamRequest { url, headers: move headers, body }
+        }
+    }
+}

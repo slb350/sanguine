@@ -8,6 +8,15 @@ pub struct ContextPart {
     pub digest: str
 }
 
+/// Points at one content block inside a tool result replaced by Tier 0 observation masking.
+@derive(Eq, Show, std.Json)
+pub struct MaskedPart {
+    pub entry_id: str
+    pub block: u64
+    pub part: u64
+    pub replacement: ContentBlock
+}
+
 @derive(Eq, Show, std.Json)
 pub enum EntryKind {
     Message { msg: Message }
@@ -16,6 +25,7 @@ pub enum EntryKind {
     ModeSwitch { mode: ExecutionMode }
     Checkpoint { oid: str, note: str }
     CompactionCheckpoint { compacted_up_to_id: str, summary: str, state_json: str }
+    ObservationMask { masks: Vec<MaskedPart>, edited_from_id: str, tokens_freed: u64 }
     ExtensionState { ext: str, state_json: str }
     Meta { key: str, value: str }
     /// The exact `system` text and `tools` sent from here on. Never edited while the branch lives.

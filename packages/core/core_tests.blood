@@ -109,3 +109,29 @@ test "McpTransportKind Show redacts env values, custom headers, URL userinfo, an
     assert !s2.contains("pass123") && !s2.contains("tok_secret") && !s2.contains("HEADER_SECRET_XYZ")
     assert sanguine.core.redact_url_secrets("https://u:p@host/p?token=abc") == "https://host/p?<redacted>"
 }
+
+test "SessionTree round-trips EntryKind.ObservationMask cleanly via JSONL" {
+    let tree = sanguine.core.SessionTree.new()
+    let id1 = tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("hi") })
+    let id2 = tree.append(.Some(id1.clone()), 2u64, .ObservationMask {
+        masks: [
+            sanguine.core.MaskedPart {
+                entry_id: id1.clone(),
+                block: 0u64,
+                part: 0u64,
+                replacement: .ArtifactRef { artifact_id: "a1.txt", preview: "head", byte_len: 9999u64 },
+            },
+        ],
+        edited_from_id: id1.clone(),
+        tokens_freed: 2400u64,
+    })
+    let jsonl = tree.to_jsonl()
+    let rep = sanguine.core.SessionTree.from_jsonl(jsonl)?
+    assert rep.dropped_trailing_bytes == 0u64
+    let path = rep.tree.branch_path(id2)?
+    assert path.len() == 2
+    assert path[1].kind is .ObservationMask { masks, edited_from_id, tokens_freed }
+        && masks.len() == 1
+        && edited_from_id == id1
+        && tokens_freed == 2400u64
+}

@@ -1,0 +1,77 @@
+namespace sanguine.compaction
+
+/// Newest messages filling this share of `n_ctx` (plus the newest tool message) are left alone by Tier 0.
+pub const TIER0_KEEP_PCT: u64 = 20
+/// Minimum share of `n_ctx` that a Tier 0 pass must free to justify invalidating prompt cache & reasoning.
+pub const TIER0_MIN_GAIN_PCT: u64 = 10
+/// Tool text outputs larger than this threshold (in bytes) are eligible for Tier 0 artifact masking.
+pub const TIER0_MASK_TEXT_BYTES: u64 = 2_048
+/// Maximum preview size (in bytes) retained inline inside a Tier 0 `.ArtifactRef`.
+pub const TIER0_PREVIEW_BYTES: u64 = 256
+
+@derive(Eq, Show)
+pub enum Tier0Outcome {
+    NoOp
+    Masked {
+        masks: Vec<sanguine.core.MaskedPart>
+        edited_from_id: str
+        tokens_freed: u64
+    }
+}
+
+pub fn approx_tokens(text: str) -> u64 {
+    (text.len() + 3u64) / 4u64
+}
+
+pub fn estimate_image_tokens(width: u32, height: u32) -> u64 {
+    let px = width.to_u64() * height.to_u64()
+    if px > 0u64 { std.num.max<u64>(256u64, px / 750u64) } else { 1024u64 }
+}
+
+pub fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
+    match b {
+        .Text { text } => (approx_tokens(text), 0u64)
+        .Thinking { text, signature } => {
+            let sealed = match signature {
+                .Some(sig) => approx_tokens(sig)
+                .None => 0u64
+            }
+            (approx_tokens(text) + sealed, 0u64)
+        }
+        .ProviderItem { kind, item_json, .. } => {
+            (if kind == "reasoning" { approx_tokens(item_json) } else { 0u64 }, 0u64)
+        }
+        .RedactedThinking { data } => (approx_tokens(data), 0u64)
+        .ToolUse { name, args_json, .. } => (approx_tokens(name) + approx_tokens(args_json) + 12u64, 0u64)
+        .ToolResult { content, .. } => {
+            let txt: u64 = 8u64
+            let img: u64 = 0u64
+            for c in content {
+                let (ct, ci) = estimate_block_tokens(c)
+                txt += ct
+                img += ci
+            }
+            (txt, img)
+        }
+        .Image { width, height, .. } => (0u64, estimate_image_tokens(width, height))
+        .ArtifactRef { preview, .. } => (approx_tokens(preview) + 16u64, 0u64)
+    }
+}
+
+pub fn estimate_message_tokens(msg: sanguine.core.Message) -> u64 {
+    let total: u64 = 4u64
+    for b in msg.blocks {
+        let (t, im) = estimate_block_tokens(b)
+        total += t + im
+    }
+    total
+}
+
+pub fn estimate_entry_tokens(entry: sanguine.core.SessionEntry) -> u64 {
+    match entry.kind {
+        .Message { msg } => estimate_message_tokens(msg)
+        .ContextUpdate { text, .. } => approx_tokens(text) + 4u64
+        .CompactionCheckpoint { summary, state_json, .. } => approx_tokens(summary) + approx_tokens(state_json) + 16u64
+        _ => 0u64
+    }
+}

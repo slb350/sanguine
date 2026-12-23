@@ -1,0 +1,284 @@
+namespace sanguine.compaction.tests
+
+priv fn user_msg(text: str) -> sanguine.core.EntryKind {
+    .Message { msg: sanguine.core.Message.user_text(text) }
+}
+
+priv fn assistant_msg(move blocks: Vec<sanguine.core.ContentBlock>) -> sanguine.core.EntryKind {
+    .Message { msg: sanguine.core.Message { role: .Assistant, blocks: move blocks } }
+}
+
+priv fn tool_msg(tool_use_id: str, move content: Vec<sanguine.core.ContentBlock>) -> sanguine.core.EntryKind {
+    .Message {
+        msg: sanguine.core.Message {
+            role: .Tool,
+            blocks: [.ToolResult { tool_use_id: tool_use_id.clone(), content: move content, is_error: false }],
+        },
+    }
+}
+
+test "tier0 masks bulky older tool text and stale tool images while preserving recent output and edit diffs" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let tree = sanguine.core.SessionTree.new()
+        let img1_id = sanguine.core.ArtifactStore.put_bytes("s_t0", "png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])?
+        let img2_id = sanguine.core.ArtifactStore.put_bytes("s_t0", "png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])?
+
+        let bulky_read = std.text.repeat("line_of_source_code\n", 500) // 10_000 bytes (~2500 tok)
+        let diff_body = "--- a/src/app.blood\n+++ b/src/app.blood\n@@ -1,4 +1,4 @@\n${std.text.repeat("+added_line_for_diff_preservation\n", 100)}" // > 2048 bytes unified diff
+        let recent_read = std.text.repeat("recent_active_output\n", 150) // ~3150 bytes (~788 tok)
+
+        // Turn 1: bulky read + edit diff
+        let p = tree.append(.None, 1u64, user_msg("inspect files"))
+        p = tree.append(.Some(p), 2u64, assistant_msg([
+            .ToolUse { id: "c1", name: "read", args_json: "{}" },
+            .ToolUse { id: "c2", name: "edit", args_json: "{}" },
+        ]))
+        let t1_read = tree.append(.Some(p), 3u64, tool_msg("c1", [.Text { text: bulky_read.clone() }]))
+        let t1_diff = tree.append(.Some(t1_read.clone()), 4u64, tool_msg("c2", [.Text { text: diff_body.clone() }]))
+        p = tree.append(.Some(t1_diff.clone()), 5u64, assistant_msg([.Text { text: "turn 1 done" }]))
+
+        // Turn 2: stale tool-returned CUA screenshot image
+        p = tree.append(.Some(p), 6u64, user_msg("take screenshot"))
+        p = tree.append(.Some(p), 7u64, assistant_msg([.ToolUse { id: "c3", name: "mcp__cua__shot", args_json: "{}" }]))
+        let t2_img = tree.append(.Some(p), 8u64, tool_msg("c3", [
+            .Text { text: "captured" },
+            .Image { media_type: .Png, artifact_id: img1_id.clone(), width: 1280u32, height: 800u32 },
+        ]))
+        p = tree.append(.Some(t2_img.clone()), 9u64, assistant_msg([.Text { text: "turn 2 done" }]))
+
+        // Turn 3 & Turn 4: recent active output + recent tool image (within newest 20% of n_ctx = 20_000 -> 4_000 tokens)
+        p = tree.append(.Some(p), 10u64, user_msg("check recent"))
+        p = tree.append(.Some(p), 11u64, assistant_msg([.ToolUse { id: "c4", name: "read", args_json: "{}" }]))
+        let t3_recent = tree.append(.Some(p), 12u64, tool_msg("c4", [.Text { text: recent_read.clone() }]))
+        p = tree.append(.Some(t3_recent.clone()), 13u64, assistant_msg([.Text { text: "turn 3 done" }]))
+
+        p = tree.append(.Some(p), 14u64, user_msg("latest screenshot"))
+        p = tree.append(.Some(p), 15u64, assistant_msg([.ToolUse { id: "c5", name: "mcp__cua__shot", args_json: "{}" }]))
+        let t4_img = tree.append(.Some(p), 16u64, tool_msg("c5", [
+            .Image { media_type: .Png, artifact_id: img2_id.clone(), width: 1280u32, height: 800u32 },
+        ]))
+        let leaf = tree.append(.Some(t4_img.clone()), 17u64, assistant_msg([.Text { text: "turn 4 done" }]))
+
+        let branch = tree.branch_path(leaf)?
+        // n_ctx = 12_000 -> keep 20% = 2_400 tok (covers turns 3-4: ~788 + ~1365 = ~2200 tok), min gain 10% = 1_200 tok
+        let outcome = sanguine.compaction.run_tier0_mask("s_t0", branch.view_of(), 12_000u64)
+        match outcome {
+            .Masked { masks, edited_from_id, tokens_freed } => {
+                assert edited_from_id == t1_read
+                assert tokens_freed >= 1_200u64
+                assert masks.len() == 2
+                let mask_leaf = tree.append(.Some(leaf), 18u64, .ObservationMask {
+                    masks: masks.clone(),
+                    edited_from_id: edited_from_id.clone(),
+                    tokens_freed,
+                })
+                let masked = sanguine.compaction.apply_masks(tree.branch_path(mask_leaf)?)
+
+                // Turn 1 bulky read spilled to ArtifactStore with preview <= 256 bytes
+                let saw_art_ref = false
+                let saw_diff_intact = false
+                let saw_img1_handle = false
+                let saw_t3_intact = false
+                let saw_t4_img_intact = false
+                for e in masked {
+                    if e.id == t1_read && e.kind is .Message { msg } {
+                        if msg.blocks[0] is .ToolResult { content, .. } {
+                            if content[0] is .ArtifactRef { artifact_id, preview, byte_len } {
+                                assert preview.len() <= sanguine.compaction.TIER0_PREVIEW_BYTES
+                                assert byte_len == bulky_read.len()
+                                let raw = sanguine.core.ArtifactStore.get_bytes("s_t0", artifact_id)?
+                                assert std.text.from_utf8_lossy(raw.view_of()) == bulky_read
+                                saw_art_ref = true
+                            }
+                        }
+                    }
+                    if e.id == t1_diff && e.kind is .Message { msg } {
+                        if msg.blocks[0] is .ToolResult { content, .. } {
+                            if content[0] is .Text { text } && text == diff_body {
+                                saw_diff_intact = true
+                            }
+                        }
+                    }
+                    if e.id == t2_img && e.kind is .Message { msg } {
+                        if msg.blocks[0] is .ToolResult { content, .. } {
+                            if content[1] is .Text { text } {
+                                assert text == "[image 1280x800 image/png -> artifact:${img1_id}; call read_artifact to re-inspect]"
+                                saw_img1_handle = true
+                            }
+                        }
+                    }
+                    if e.id == t3_recent && e.kind is .Message { msg } {
+                        if msg.blocks[0] is .ToolResult { content, .. } {
+                            if content[0] is .Text { text } && text == recent_read {
+                                saw_t3_intact = true
+                            }
+                        }
+                    }
+                    if e.id == t4_img && e.kind is .Message { msg } {
+                        if msg.blocks[0] is .ToolResult { content, .. } {
+                            if content[0] is .Image { artifact_id, .. } && artifact_id == img2_id {
+                                saw_t4_img_intact = true
+                            }
+                        }
+                    }
+                }
+                assert saw_art_ref && saw_diff_intact && saw_img1_handle && saw_t3_intact && saw_t4_img_intact
+            }
+            .NoOp => assert false
+        }
+    }
+}
+
+test "tier0 preserves user-attached images and strips signed reasoning from earliest edited message onward" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let tree = sanguine.core.SessionTree.new()
+        let user_img_id = sanguine.core.ArtifactStore.put_bytes("s_uimg", "png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])?
+        let big_out = std.text.repeat("verbose_log_line\n", 700) // ~11.9 KB (~2975 tok)
+
+        // Turn 1: user-attached image + signed thinking + provider item
+        let u1 = tree.append(.None, 1u64, .Message {
+            msg: sanguine.core.Message {
+                role: .User,
+                blocks: [
+                    .Text { text: "look at this diagram" },
+                    .Image { media_type: .Png, artifact_id: user_img_id.clone(), width: 1024u32, height: 1024u32 },
+                ],
+            },
+        })
+        let a1 = tree.append(.Some(u1.clone()), 2u64, assistant_msg([
+            .Thinking { text: "turn1 thought", signature: .Some("sig_t1") },
+            .ProviderItem { provider: "openai", kind: "reasoning", item_json: "{\"id\":\"rs_1\"}" },
+            .Text { text: "I see the diagram." },
+        ]))
+
+        // Turn 2: bulky tool result followed by signed thinking + redacted thinking + provider item
+        let u2 = tree.append(.Some(a1.clone()), 3u64, user_msg("run check"))
+        let a2_call = tree.append(.Some(u2), 4u64, assistant_msg([.ToolUse { id: "c1", name: "read", args_json: "{}" }]))
+        let t2 = tree.append(.Some(a2_call), 5u64, tool_msg("c1", [.Text { text: big_out }]))
+        let a2 = tree.append(.Some(t2.clone()), 6u64, assistant_msg([
+            .Thinking { text: "turn2 thought", signature: .Some("sig_t2") },
+            .RedactedThinking { data: "enc_t2" },
+            .ProviderItem { provider: "openai", kind: "reasoning", item_json: "{\"id\":\"rs_2\"}" },
+            .Text { text: "checked." },
+        ]))
+
+        // Turn 3: recent active tool (~1_500 tok) + signed thinking + provider item
+        let u3 = tree.append(.Some(a2.clone()), 7u64, user_msg("next"))
+        let a3_call = tree.append(.Some(u3), 8u64, assistant_msg([.ToolUse { id: "c2", name: "read", args_json: "{}" }]))
+        let t3 = tree.append(.Some(a3_call), 9u64, tool_msg("c2", [.Text { text: std.text.repeat("recent_ok\n", 600) }]))
+        let a3 = tree.append(.Some(t3), 10u64, assistant_msg([
+            .Thinking { text: "turn3 thought", signature: .Some("sig_t3") },
+            .ProviderItem { provider: "openai", kind: "reasoning", item_json: "{\"id\":\"rs_3\"}" },
+            .Text { text: "done." },
+        ]))
+
+        let branch = tree.branch_path(a3)?
+        // n_ctx = 10_000 -> keep 20% = 2_000 tok (covers turn 3's ~1_500 tok), min gain 10% = 1_000 tok
+        let outcome = sanguine.compaction.run_tier0_mask("s_uimg", branch.view_of(), 10_000u64)
+        match outcome {
+            .Masked { masks, edited_from_id, tokens_freed } => {
+                assert edited_from_id == t2
+                let m_id = tree.append(.Some(a3.clone()), 11u64, .ObservationMask {
+                    masks: masks.clone(),
+                    edited_from_id: edited_from_id.clone(),
+                    tokens_freed,
+                })
+                let masked = sanguine.compaction.apply_masks(tree.branch_path(m_id)?)
+                for e in masked {
+                    if e.id == u1 && e.kind is .Message { msg } {
+                        assert msg.blocks.any({ b => b is .Image { artifact_id, .. } && artifact_id == user_img_id })
+                    }
+                    if e.id == a1 && e.kind is .Message { msg } {
+                        assert msg.blocks.any({ b => b is .Thinking { signature: .Some("sig_t1"), .. } })
+                        assert msg.blocks.any({ b => b is .ProviderItem { .. } })
+                    }
+                    if (e.id == a2 || e.id == a3) && e.kind is .Message { msg } {
+                        assert !msg.blocks.any({ b => b is .Thinking { .. } || b is .RedactedThinking { .. } || b is .ProviderItem { .. } })
+                        assert msg.blocks.any({ b => b is .Text { .. } })
+                    }
+                }
+            }
+            .NoOp => assert false
+        }
+    }
+}
+
+test "tier0 masks inside one long turn" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let tree = sanguine.core.SessionTree.new()
+        let p = tree.append(.None, 1u64, user_msg("autonomous 40-step refactor"))
+        let step_body = std.text.repeat("x", 10_000) // ~2500 tokens each, 40 steps = ~100_000 tokens
+        let tool_ids: Vec<str> = []
+        for i in 0..40u64 {
+            p = tree.append(.Some(p), 2u64 + i * 2u64, assistant_msg([.ToolUse { id: "s_${i}", name: "read", args_json: "{}" }]))
+            p = tree.append(.Some(p), 3u64 + i * 2u64, tool_msg("s_${i}", [.Text { text: step_body.clone() }]))
+            tool_ids.push(p.clone())
+        }
+        let branch = tree.branch_path(p)?
+        // n_ctx = 100_000 -> keep newest 20% (~20_000 tok = ~7-8 newest steps), mask the ~32 older steps!
+        let outcome = sanguine.compaction.run_tier0_mask("s_long", branch.view_of(), 100_000u64)
+        match outcome {
+            .Masked { masks, edited_from_id, tokens_freed } => {
+                assert edited_from_id == tool_ids[0]
+                assert masks.len() >= 28 && masks.len() <= 35
+                assert tokens_freed >= 60_000u64
+                // Newest step MUST NOT be masked
+                let last_id = tool_ids[39]
+                assert !masks.any({ m => m.entry_id == last_id })
+            }
+            .NoOp => assert false
+        }
+    }
+}
+
+test "tier0 returns NoOp when a pass would free less than the minimum gain" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        // 1. Nothing eligible
+        let t1 = sanguine.core.SessionTree.new()
+        let p1 = t1.append(.None, 1u64, user_msg("hi"))
+        p1 = t1.append(.Some(p1), 2u64, assistant_msg([.Text { text: "hello" }]))
+        assert sanguine.compaction.run_tier0_mask("s_noop", t1.branch_path(p1)?.view_of(), 20_000u64) == .NoOp
+
+        // 2. Single 3 KB output (~750 tok) against n_ctx = 20_000 (min gain 10% = 2_000 tok) -> NoOp
+        let t2 = sanguine.core.SessionTree.new()
+        let p2 = t2.append(.None, 1u64, user_msg("check"))
+        p2 = t2.append(.Some(p2), 2u64, assistant_msg([.ToolUse { id: "c1", name: "read", args_json: "{}" }]))
+        p2 = t2.append(.Some(p2), 3u64, tool_msg("c1", [.Text { text: std.text.repeat("a", 3_000) }]))
+        p2 = t2.append(.Some(p2), 4u64, assistant_msg([.ToolUse { id: "c2", name: "read", args_json: "{}" }]))
+        p2 = t2.append(.Some(p2), 5u64, tool_msg("c2", [.Text { text: "recent" }]))
+        assert sanguine.compaction.run_tier0_mask("s_noop", t2.branch_path(p2)?.view_of(), 20_000u64) == .NoOp
+    }
+}
+
+test "a mask entry holds references and survives a JSONL round trip" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let tree = sanguine.core.SessionTree.new()
+        let huge = std.text.repeat("Z", 100_000)
+        let p = tree.append(.None, 1u64, user_msg("dump"))
+        p = tree.append(.Some(p), 2u64, assistant_msg([.ToolUse { id: "c1", name: "bash", args_json: "{}" }]))
+        let t_big = tree.append(.Some(p), 3u64, tool_msg("c1", [.Text { text: huge }]))
+        p = tree.append(.Some(t_big), 4u64, assistant_msg([.ToolUse { id: "c2", name: "read", args_json: "{}" }]))
+        p = tree.append(.Some(p), 5u64, tool_msg("c2", [.Text { text: "recent" }]))
+        let before_jsonl = tree.to_jsonl()
+
+        let outcome = sanguine.compaction.run_tier0_mask("s_rt", tree.branch_path(p)?.view_of(), 50_000u64)
+        match outcome {
+            .Masked { masks, edited_from_id, tokens_freed } => {
+                let leaf = tree.append(.Some(p), 6u64, .ObservationMask {
+                    masks: masks.clone(),
+                    edited_from_id: edited_from_id.clone(),
+                    tokens_freed,
+                })
+                let after_jsonl = tree.to_jsonl()
+                let delta = after_jsonl.len() - before_jsonl.len()
+                assert delta < 2_048u64
+                let reloaded = sanguine.core.SessionTree.from_jsonl(after_jsonl)?
+                assert reloaded.dropped_trailing_bytes == 0u64
+                assert reloaded.tree.branch_path(leaf)?.len() == 6
+                let masked = sanguine.compaction.apply_masks(reloaded.tree.branch_path(leaf)?)
+                assert masked[2].kind is .Message { msg } && msg.blocks[0] is .ToolResult { content, .. } && content[0] is .ArtifactRef { .. }
+            }
+            .NoOp => assert false
+        }
+    }
+}

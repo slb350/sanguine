@@ -1,0 +1,268 @@
+namespace sanguine.compaction
+
+/// Drops all provider-bound reasoning blocks (`.Thinking`, `.RedactedThinking`, `.ProviderItem`)
+/// while preserving text, tool calls, tool results, images, and artifact refs verbatim.
+pub fn strip_reasoning_blocks(msg: sanguine.core.Message) -> sanguine.core.Message {
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    for b in msg.blocks {
+        match b {
+            .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => {}
+            _ => blocks.push(b.clone())
+        }
+    }
+    sanguine.core.Message { role: msg.role, blocks: move blocks }
+}
+
+priv fn find_entry_index(branch: [sanguine.core.SessionEntry], id: str) -> Option<u64> {
+    for i in 0..branch.len() {
+        if branch[i].id == id {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+}
+
+/// Applies every `ObservationMask` on `branch` in order, replacing the referenced tool-result
+/// parts and stripping reasoning blocks from each mask's `edited_from_id` up to that mask entry.
+pub fn apply_masks(move branch: Vec<sanguine.core.SessionEntry>) -> Vec<sanguine.core.SessionEntry> {
+    let out = move branch
+    let n = out.len()
+    for mi in 0..n {
+        let mask_pair: Option<(Vec<sanguine.core.MaskedPart>, str)> = match out[mi].kind {
+            .ObservationMask { masks, edited_from_id, .. } => .Some((masks.clone(), edited_from_id.clone()))
+            _ => .None
+        }
+        let .Some((masks, edited_from_id)) = move mask_pair else { continue }
+
+        for mp in masks {
+            let .Some(ei) = find_entry_index(out.view_of(), mp.entry_id) else { continue }
+            if ei >= mi { continue }
+            if out[ei].kind is .Message { msg } {
+                let updated = msg.clone()
+                if mp.block < updated.blocks.len() {
+                    if updated.blocks[mp.block] is .ToolResult { tool_use_id, content, is_error } {
+                        let new_content = content.clone()
+                        if mp.part < new_content.len() {
+                            new_content[mp.part] = mp.replacement.clone()
+                            updated.blocks[mp.block] = .ToolResult {
+                                tool_use_id: tool_use_id.clone(),
+                                content: move new_content,
+                                is_error,
+                            }
+                            out[ei].kind = .Message { msg: move updated }
+                        }
+                    }
+                }
+            }
+        }
+
+        if find_entry_index(out.view_of(), edited_from_id) is .Some(from_idx) && from_idx < mi {
+            for k in from_idx..mi {
+                if out[k].kind is .Message { msg } {
+                    let stripped = strip_reasoning_blocks(msg)
+                    out[k].kind = .Message { msg: move stripped }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn is_diff_text(text: str) -> bool {
+    let has_unified = (text.starts_with("--- ") || text.contains("\n--- "))
+        && text.contains("\n+++ ")
+        && text.contains("\n@@ ")
+    has_unified || text.starts_with("diff --git ") || text.contains("\ndiff --git ")
+}
+
+priv enum MaskCandidate {
+    Text {
+        entry_id: str
+        block: u64
+        part: u64
+        raw_text: str
+        preview: str
+        saved_tokens: u64
+    }
+    Image {
+        entry_id: str
+        block: u64
+        part: u64
+        replacement_text: str
+        saved_tokens: u64
+    }
+}
+
+priv fn active_start_after_compaction(branch: [sanguine.core.SessionEntry]) -> u64 {
+    let i = branch.len()
+    while i > 0 {
+        i -= 1
+        if branch[i].kind is .CompactionCheckpoint { compacted_up_to_id, .. } {
+            if find_entry_index(branch, compacted_up_to_id) is .Some(cut_idx) {
+                return std.num.min<u64>(cut_idx + 1u64, branch.len())
+            }
+            return std.num.min<u64>(i + 1u64, branch.len())
+        }
+    }
+    0u64
+}
+
+/// Computes the index at which the protected recent suffix begins: protects the newest messages
+/// fitting within `TIER0_KEEP_PCT` of `n_ctx`, and ALWAYS protects the newest `.Tool` message.
+priv fn compute_protected_start(effective: [sanguine.core.SessionEntry], active_start: u64, n_ctx: u64) -> u64 {
+    let len = effective.len()
+    if active_start >= len {
+        return len
+    }
+    let last_tool_idx: Option<u64> = {
+        let j = len
+        let found: Option<u64> = .None
+        while j > active_start {
+            j -= 1
+            if effective[j].kind is .Message { msg } && msg.role == .Tool {
+                found = .Some(j)
+                break
+            }
+        }
+        found
+    }
+    let keep_budget = (n_ctx * TIER0_KEEP_PCT) / 100u64
+    let kept_tokens: u64 = 0
+    let protect_from = len
+    let i = len
+    while i > active_start {
+        i -= 1
+        let tok = estimate_entry_tokens(effective[i])
+        let must_keep_for_tool = match last_tool_idx {
+            .Some(lt) => i >= lt
+            .None => false
+        }
+        if !must_keep_for_tool && kept_tokens > 0u64 && kept_tokens + tok > keep_budget {
+            break
+        }
+        protect_from = i
+        kept_tokens += tok
+        if !must_keep_for_tool && kept_tokens >= keep_budget {
+            break
+        }
+    }
+    protect_from
+}
+
+/// Scans all active `.Tool` entries older than the protected 20% window in a single pass for
+/// bulky non-diff text (`> TIER0_MASK_TEXT_BYTES`) and stale tool `.Image` blocks. Returns `.NoOp`
+/// (without writing any artifacts) when total savings are below `TIER0_MIN_GAIN_PCT` of `n_ctx`.
+pub fn run_tier0_mask(
+    session_id: str,
+    branch: [sanguine.core.SessionEntry],
+    n_ctx: u64,
+) -> Tier0Outcome needs { sanguine.core.ArtifactStore } {
+    if branch.is_empty() || n_ctx == 0u64 {
+        return .NoOp
+    }
+    let effective = apply_masks(branch.to_vec())
+    let active_start = active_start_after_compaction(effective.view_of())
+    let protect_from = compute_protected_start(effective.view_of(), active_start, n_ctx)
+    if protect_from <= active_start {
+        return .NoOp
+    }
+
+    let candidates: Vec<MaskCandidate> = []
+    let est_saved: u64 = 0
+    for ei in active_start..protect_from {
+        let entry = effective[ei]
+        let .Message { msg } = entry.kind else { continue }
+        if msg.role != .Tool {
+            continue
+        }
+        for bi in 0..msg.blocks.len() {
+            let .ToolResult { content, .. } = msg.blocks[bi] else { continue }
+            for pi in 0..content.len() {
+                match content[pi] {
+                    .Text { text } => {
+                        if text.len() > TIER0_MASK_TEXT_BYTES && !is_diff_text(text) {
+                            let cut = text.floor_char_boundary(std.num.min<u64>(text.len(), TIER0_PREVIEW_BYTES))
+                            let preview = text[0..cut].clone()
+                            let old_tok = approx_tokens(text)
+                            let new_tok = approx_tokens(preview) + 16u64
+                            let saved = if old_tok > new_tok { old_tok - new_tok } else { 0u64 }
+                            if saved > 0u64 {
+                                est_saved += saved
+                                candidates.push(.Text {
+                                    entry_id: entry.id.clone(),
+                                    block: bi,
+                                    part: pi,
+                                    raw_text: text.clone(),
+                                    preview,
+                                    saved_tokens: saved,
+                                })
+                            }
+                        }
+                    }
+                    .Image { media_type, artifact_id, width, height } => {
+                        let repl = "[image ${width}x${height} ${media_type.mime()} -> artifact:${artifact_id}; call read_artifact to re-inspect]"
+                        let old_tok = estimate_image_tokens(width, height)
+                        let new_tok = approx_tokens(repl)
+                        let saved = if old_tok > new_tok { old_tok - new_tok } else { 0u64 }
+                        est_saved += saved
+                        candidates.push(.Image {
+                            entry_id: entry.id.clone(),
+                            block: bi,
+                            part: pi,
+                            replacement_text: repl,
+                            saved_tokens: saved,
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    let min_gain = (n_ctx * TIER0_MIN_GAIN_PCT) / 100u64
+    if candidates.is_empty() || est_saved < min_gain || est_saved == 0u64 {
+        return .NoOp
+    }
+
+    let masks: Vec<sanguine.core.MaskedPart> = []
+    let actual_saved: u64 = 0
+    for cand in move candidates {
+        match move cand {
+            .Text { entry_id, block, part, raw_text, preview, saved_tokens } => {
+                let bytes = std.bytes.of_str(raw_text)
+                if (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", bytes.view_of())) is .Ok(art_id) {
+                    actual_saved += saved_tokens
+                    masks.push(sanguine.core.MaskedPart {
+                        entry_id,
+                        block,
+                        part,
+                        replacement: .ArtifactRef {
+                            artifact_id: art_id,
+                            preview,
+                            byte_len: raw_text.len(),
+                        },
+                    })
+                }
+            }
+            .Image { entry_id, block, part, replacement_text, saved_tokens } => {
+                actual_saved += saved_tokens
+                masks.push(sanguine.core.MaskedPart {
+                    entry_id,
+                    block,
+                    part,
+                    replacement: .Text { text: replacement_text },
+                })
+            }
+        }
+    }
+    if masks.is_empty() || actual_saved < min_gain {
+        return .NoOp
+    }
+    let edited_from_id = masks[0].entry_id.clone()
+    .Masked {
+        masks: move masks,
+        edited_from_id,
+        tokens_freed: actual_saved,
+    }
+}

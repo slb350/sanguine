@@ -45,61 +45,12 @@ priv fn build_stream_request(
     req: sanguine.llm.ChatRequest,
     images: Map<str, Vec<u8>>,
 ) -> sanguine.llm.StreamRequest {
-    let headers: Vec<sanguine.llm.HttpHeader> = [
-        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
-        sanguine.llm.HttpHeader { name: "Accept", value: "text/event-stream" },
-    ]
-    let base = sanguine.core.trim_trailing_slash(sess.model_spec.base_url)
-    match sess.model_spec.kind {
-        .Anthropic => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "x-api-key", value: sess.api_key.clone() })
-            }
-            headers.push(sanguine.llm.HttpHeader { name: "anthropic-version", value: "2023-06-01" })
-            let url = if base.ends_with("/v1") { "${base}/messages" } else { "${base}/v1/messages" }
-            let body = sanguine.llm.anthropic_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
-        .OpenAiResponses => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
-                if sanguine.llm.extract_jwt_chatgpt_account_id(sess.api_key) is .Some(acct_id) {
-                    headers.push(sanguine.llm.HttpHeader { name: "chatgpt-account-id", value: acct_id })
-                }
-            }
-            headers.push(sanguine.llm.HttpHeader { name: "originator", value: "sanguine" })
-            let url = "${base}/responses"
-            let body = sanguine.llm.openai_responses_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
-        _ => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
-            }
-            if sess.model_spec.kind == .OpenRouter {
-                headers.push(sanguine.llm.HttpHeader { name: "HTTP-Referer", value: "https://github.com/slb350/sanguine" })
-                headers.push(sanguine.llm.HttpHeader { name: "X-Title", value: "Sanguine" })
-            }
-            let url = "${base}/chat/completions"
-            let body = sanguine.llm.openai_chat_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
+    let remaining = if sess.last_budget.n_ctx > sess.last_budget.total_tokens {
+        sess.last_budget.n_ctx - sess.last_budget.total_tokens
+    } else {
+        0u64
     }
+    sanguine.llm.build_stream_request(sess.model_spec, sess.thinking, sess.api_key, req, remaining, images)
 }
 
 @derive(Copy, Eq)

@@ -1,0 +1,10 @@
+Package {
+    name: "sanguine.compaction"
+    src: "."
+    deps: [
+        Dep { name: "sanguine.core" }
+        Dep { name: "sanguine.llm" }
+    ]
+    caps: [.Clock, .Scheduler]
+    test_caps: [.Fs, .Clock, .Scheduler, .Random]
+}
