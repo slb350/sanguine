@@ -64,10 +64,18 @@ priv fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
     }
 }
 
-/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch.
-pub fn build_prompt(
+@derive(Eq, Show)
+pub struct PromptExtras {
+    pub lazy_skill_index: str = ""
+    pub lazy_mcp_index: str = ""
+}
+
+/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch,
+/// placing static lazy skill & MCP indexes in the Turn-1 prefix before dynamic history.
+pub fn build_prompt_with_extras(
     base_prompt: str,
     agents_md: Option<str>,
+    extras: PromptExtras,
     tools: [sanguine.core.ToolSpec],
     branch: [sanguine.core.SessionEntry],
     mode: sanguine.core.ExecutionMode,
@@ -80,6 +88,14 @@ pub fn build_prompt(
             sys.push_str("\n\n## Project Instructions (AGENTS.md)\n")
             sys.push_str(am)
         }
+    }
+    if !extras.lazy_skill_index.trim().is_empty() {
+        sys.push_str("\n\n")
+        sys.push_str(extras.lazy_skill_index)
+    }
+    if !extras.lazy_mcp_index.trim().is_empty() {
+        sys.push_str("\n\n")
+        sys.push_str(extras.lazy_mcp_index)
     }
     if mode == .Sdd {
         sys.push_str(sdd_mode_addendum())
@@ -122,4 +138,16 @@ pub fn build_prompt(
         tools: move tool_vec,
     }
     (move req, budget)
+}
+
+/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch.
+pub fn build_prompt(
+    base_prompt: str,
+    agents_md: Option<str>,
+    tools: [sanguine.core.ToolSpec],
+    branch: [sanguine.core.SessionEntry],
+    mode: sanguine.core.ExecutionMode,
+    n_ctx: u64,
+) -> (sanguine.llm.ChatRequest, ContextBudget) {
+    build_prompt_with_extras(base_prompt, agents_md, PromptExtras {}, tools, branch, mode, n_ctx)
 }

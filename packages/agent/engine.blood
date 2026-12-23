@@ -50,6 +50,8 @@ pub struct AgentSession {
     pub last_usage: sanguine.core.TokenUsage
     pub session_approved_tools: Set<str>
     pub max_steps_per_turn: u64 = 64
+    pub lazy_skill_index: str = ""
+    pub lazy_mcp_index: str = ""
 }
 
 pub fn AgentSession.new(
@@ -77,6 +79,8 @@ pub fn AgentSession.new(
         last_usage: sanguine.core.TokenUsage {},
         session_approved_tools: Set.new(),
         max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
+        lazy_skill_index: "",
+        lazy_mcp_index: "",
     }
 }
 
@@ -113,6 +117,47 @@ pub fn AgentSession.switch_branch(mut s: AgentSession, leaf_id: str) -> bool {
     } else {
         false
     }
+}
+
+/// Appends a branch-scoped `ExtensionState` entry onto the session tree.
+pub fn AgentSession.append_extension_state(
+    mut s: AgentSession,
+    ext: str,
+    state_json: str,
+    ts_ms: u64,
+) {
+    let id = s.tree.append(
+        s.active_leaf.clone(),
+        ts_ms,
+        .ExtensionState { ext: ext.clone(), state_json: state_json.clone() },
+    )
+    s.active_leaf = .Some(id)
+}
+
+/// Returns the latest `(ext, state_json)` per extension along the active branch
+/// for `/tree` branch switches and `/reload` `state.restore` replay.
+pub fn AgentSession.extension_states_on_branch(s: AgentSession) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let .Some(lid) = s.active_leaf else {
+        return out
+    }
+    let branch = (try s.tree.branch_path(lid)).ok() ?? []
+    for entry in move branch {
+        if entry.kind is .ExtensionState { ext, state_json } {
+            let replaced = for i in 0..out.len() {
+                if out[i].0 == ext {
+                    out[i] = (ext.clone(), state_json.clone())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                out.push((ext, state_json))
+            }
+        }
+    }
+    out
 }
 
 pub fn AgentSession.persist(s: AgentSession) -> Option<str> needs { std.sys.Fs } {
@@ -645,9 +690,13 @@ pub fn run_turn_live(
                 .None => []
             }
             let specs = sanguine.core.ToolRunner.specs()
-            let (chat_req, budget) = build_prompt(
+            let (chat_req, budget) = build_prompt_with_extras(
                 default_base_prompt(),
                 sess.agents_md,
+                PromptExtras {
+                    lazy_skill_index: sess.lazy_skill_index.clone(),
+                    lazy_mcp_index: sess.lazy_mcp_index.clone(),
+                },
                 specs.view_of(),
                 branch.view_of(),
                 sess.mode,

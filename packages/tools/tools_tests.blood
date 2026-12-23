@@ -394,3 +394,11 @@ test "find enforces slash-bounded single wildcards, braces, classes, utf8 ?, and
         assert !f_dot_root.is_error && f_dot_root.first_text().contains("ci.yml") && f_dot_root.first_text().contains(".hidden_ci")
     }
 }
+
+test "lazy_discovery_specs provides non-mutating load_skill, mcp_search, and mcp_enable tools" {
+    let specs = sanguine.tools.lazy_discovery_specs()
+    assert specs.len() == 3
+    assert specs[0].name == "load_skill" && !specs[0].mutating
+    assert specs[1].name == "mcp_search" && !specs[1].mutating
+    assert specs[2].name == "mcp_enable" && !specs[2].mutating
+}

@@ -1,0 +1,27 @@
+namespace sanguine.tools
+
+/// Built-in non-mutating discovery tools for lazy Markdown skills and lazy MCP servers.
+/// Combined at runtime with `default_specs()`, enabled MCP tools, and extension tools
+/// without introducing circular dependencies into `sanguine.tools`.
+pub fn lazy_discovery_specs() -> Vec<sanguine.core.ToolSpec> {
+    [
+        sanguine.core.ToolSpec {
+            name: "load_skill",
+            description: "Load the full instructions of an available Markdown skill by name.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+            mutating: false,
+        },
+        sanguine.core.ToolSpec {
+            name: "mcp_search",
+            description: "Search available MCP servers and enabled MCP tools by keyword.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}",
+            mutating: false,
+        },
+        sanguine.core.ToolSpec {
+            name: "mcp_enable",
+            description: "Connect to a lazy MCP server by name and register its tools for the current session.",
+            schema_json: "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\"}},\"required\":[\"server\"]}",
+            mutating: false,
+        },
+    ]
+}

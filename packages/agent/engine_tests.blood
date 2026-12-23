@@ -555,3 +555,82 @@ test "agent session honors configurable max_steps_per_turn cap" {
         assert sent_count == 2
     }
 }
+
+priv layer DenyPreRequestHook: sanguine.core.HookBus {
+    fn fire(point: sanguine.core.HookPoint, _payload: str) -> sanguine.core.HookDecision {
+        if point == .PreRequest {
+            return .Deny { reason: "blocked by fail_closed pre_request policy" }
+        }
+        .Continue
+    }
+}
+
+test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tracks branch-scoped extension_state, and enforces PreRequest deny" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let sess = sanguine.agent.AgentSession.new("s_ext", "/w", "/sessions/s_ext.jsonl", spec, lvl, .Auto, "")
+    sess.lazy_skill_index = "# Available Skills\n- **sanguine**: self-awareness"
+    sess.lazy_mcp_index = "# Available MCP Servers\n- **cua**: lazy"
+
+    let (req1, _) = sanguine.agent.build_prompt_with_extras(
+        sanguine.agent.default_base_prompt(),
+        sess.agents_md,
+        sanguine.agent.PromptExtras {
+            lazy_skill_index: sess.lazy_skill_index.clone(),
+            lazy_mcp_index: sess.lazy_mcp_index.clone(),
+        },
+        [],
+        [],
+        .Auto,
+        128_000,
+    )
+    assert req1.system.contains("Available Skills") && req1.system.contains("Available MCP Servers")
+
+    // Record branch A extension state, then branch from root to branch B and record different state
+    let root_id = sess.tree.append(.None, 100u64, .Message { msg: sanguine.core.Message.user_text("root") })
+    sess.active_leaf = .Some(root_id.clone())
+    sess.append_extension_state("demo", "{\"v\":1}", 200u64)
+    sess.append_extension_state("demo", "{\"v\":2}", 300u64)
+    sess.append_extension_state("other", "{\"on\":true}", 350u64)
+    let branch_a_leaf = sess.active_leaf.clone()
+
+    // Branch B off root_id should NOT see branch A's extension states!
+    assert sess.switch_branch(root_id)
+    sess.append_extension_state("demo", "{\"v\":99}", 400u64)
+    let st_b = sess.extension_states_on_branch()
+    assert st_b.len() == 1 && st_b[0].0 == "demo" && st_b[0].1 == "{\"v\":99}"
+
+    // Switching back to branch A restores latest v=2 + other
+    if branch_a_leaf is .Some(aid) {
+        assert sess.switch_branch(aid)
+    }
+    let st_a = sess.extension_states_on_branch()
+    assert st_a.len() == 2
+
+    // PreRequest deny blocks LLM request before transport is touched
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        DenyPreRequestHook,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.agent.run_turn(mut sess, "hello", inbox, ev_sink, cs.token())
+        assert out is .Failed { message } && message.contains("pre_request")
+        let n_reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert n_reqs == 0
+    }
+}
