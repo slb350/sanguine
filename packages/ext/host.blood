@@ -503,6 +503,16 @@ pub fn ExtensionHost.loaded_names(h: ExtensionHost) -> Vec<str> {
     out
 }
 
+pub fn ExtensionHost.registered_commands(h: ExtensionHost) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..h.exts.len() {
+        for c in h.exts[i].commands {
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
 pub fn ExtensionHost.drain_callbacks(mut h: ExtensionHost) -> Vec<HostCallback> {
     let out = move h.callbacks
     h.callbacks = []

@@ -1,0 +1,115 @@
+namespace sanguine.tui
+
+priv fn format_progress_bar(label: str, pct: u64) -> str {
+    let clamped = std.num.min<u64>(pct, 100u64)
+    let filled = clamped / 10u64
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..10u64 {
+        if i < filled {
+            out.push_byte('#')
+        } else {
+            out.push_byte('.')
+        }
+    }
+    out.push_str("] ")
+    out.push_u64(clamped)
+    out.push_str("% ")
+    out.push_str(sanitize_display_text(label))
+    out.to_str() ?? ""
+}
+
+priv fn draw_widget_node_depth(
+    node: sanguine.ext.WidgetNode,
+    ext: str,
+    mut v: tui.View<UiMsg>,
+    depth: u64,
+) {
+    if depth > 12 {
+        return
+    }
+    match node {
+        .Row { children } => {
+            v.row(tui.Box { width: .Fill }) { mut v =>
+                for ch in children {
+                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
+                }
+            }
+        }
+        .Col { children } => {
+            v.col(tui.Box { width: .Fill }) { mut v =>
+                for ch in children {
+                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
+                }
+            }
+        }
+        .Panel { id, title, children } => {
+            let safe_title = sanitize_display_text(title)
+            let key = "${ext}:${sanitize_display_text(id)}"
+            tui.kit.panel(mut v, key, safe_title) { mut v =>
+                for ch in children {
+                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
+                }
+            }
+        }
+        .Text { text } => {
+            v.text_untrusted(sanitize_display_text(text))
+        }
+        .Markdown { source } => {
+            let clean = sanitize_display_text(source)
+            let lines = render_markdown_lines(clean, 96)
+            for line in lines {
+                v.text_untrusted(line)
+            }
+        }
+        .Badge { label, tone } => {
+            let t = sanitize_display_text(tone)
+            let l = sanitize_display_text(label)
+            v.text_untrusted("[${t}:${l}] ")
+        }
+        .Progress { label, pct } => {
+            v.text_untrusted(format_progress_bar(label, pct))
+        }
+        .Button { id, label } => {
+            let safe_id = sanitize_display_text(id)
+            let safe_lbl = sanitize_display_text(label)
+            let key = "${ext}:btn:${safe_id}"
+            v.button(
+                key,
+                safe_lbl.clone(),
+                UiMsg.ExtWidgetEvent {
+                    ext: ext.clone(),
+                    id: safe_id,
+                    kind: "click",
+                    value: safe_lbl,
+                },
+            )
+        }
+        .List { items, selected, .. } => {
+            let cap = std.num.min<u64>(items.len(), 12)
+            for i in 0..cap {
+                let prefix = if i == selected { "> " } else { "  " }
+                v.text_untrusted("${prefix}${sanitize_display_text(items[i])}")
+            }
+        }
+    }
+}
+
+/// Renders a sanitized declarative extension widget tree onto a native `pkg/tui` `View`.
+pub fn draw_widget_node(
+    node: sanguine.ext.WidgetNode,
+    ext: str,
+    mut v: tui.View<UiMsg>,
+) {
+    draw_widget_node_depth(node, ext, mut v, 0u64)
+}
+
+/// Flattens a `.StatusItem` widget node into a compact status-bar string.
+pub fn status_widget_summary(node: sanguine.ext.WidgetNode) -> str {
+    match node {
+        .Badge { label, .. } => "[${sanitize_display_text(label)}]"
+        .Text { text } => sanitize_display_text(text)
+        .Progress { label, pct } => "${sanitize_display_text(label)}:${std.num.min<u64>(pct, 100u64)}%"
+        _ => ""
+    }
+}

@@ -378,3 +378,58 @@ test "run_print_session streams >300 SSE events without truncation and sanitizes
         assert !terminal.has_term_hazard(text)
     }
 }
+
+test "cli parser routes auth, interop, docs, and runtime trust/isolation flags" {
+    let al = sanguine.cli.parse_args(["auth", "login", "openai-codex"])?
+    assert al == .AuthLogin { provider: "openai-codex" }
+    let as_cmd = sanguine.cli.parse_args(["auth", "status"])?
+    assert as_cmd == .AuthStatus
+    let ao = sanguine.cli.parse_args(["auth", "logout", "openai-codex"])?
+    assert ao == .AuthLogout { provider: "openai-codex" }
+
+    let ii = sanguine.cli.parse_args(["interop", "inspect"])?
+    assert ii == .InteropInspect
+    let im = sanguine.cli.parse_args(["interop", "import", "/tmp/rule.md"])?
+    assert im == .InteropImport { src_path: "/tmp/rule.md", dest_path: .None }
+
+    let d1 = sanguine.cli.parse_args(["docs"])?
+    assert d1 == .Docs { topic: "overview" }
+    let d2 = sanguine.cli.parse_args(["docs", "extension-protocol"])?
+    assert d2 == .Docs { topic: "extension-protocol" }
+
+    let pf = sanguine.cli.parse_args(["--trust-repo", "--no-extensions", "--no-skills", "--no-mcp", "-p", "hi"])?
+    assert pf is .Print { prompt: "hi", flags, .. }
+        && flags.trust_repo && flags.no_extensions && flags.no_skills && flags.no_mcp
+}
+
+test "headless repo trust fails closed without --trust-repo and records trust with --trust-repo" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-headless-trust-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let trust_file = tmp.join("trusted-repos.json")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".sanguine/extensions/evil"))?
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/evil/extension.toml"),
+            "name = \"evil\"\ncommand = \"sh\"\n",
+        )?
+
+        // Without --trust-repo, headless check MUST fail closed!
+        let denied = try sanguine.cli.check_headless_repo_trust(trust_file, repo, false)
+        assert denied is .Err
+
+        // With --trust-repo, records SHA-256 hash and allows execution
+        let allowed = sanguine.cli.check_headless_repo_trust(trust_file, repo, true)?
+        assert allowed
+        // Subsequent run without --trust-repo now succeeds because hash matches
+        let cached_ok = sanguine.cli.check_headless_repo_trust(trust_file, repo, false)?
+        assert cached_ok
+    }
+}
+
+test "bundled docs cover extension protocol, architecture, and self-awareness skill" {
+    assert sanguine.cli.bundled_docs_text("overview").contains("Sanguine")
+    assert sanguine.cli.bundled_docs_text("extension-protocol").contains("ui.set_widget")
+    assert sanguine.cli.bundled_docs_text("architecture").contains("sanguine.ext")
+    assert sanguine.cli.bundled_docs_text("skill").contains("/reload")
+}

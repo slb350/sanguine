@@ -335,6 +335,7 @@ test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, 
                         source: "sanguine",
                     },
                 ])
+                mgr.resolve_env_tokens()
                 let en_res = try mgr.enable("remote")
                 let call_out = if en_res is .Ok(_) {
                     mgr.call_tool("s_http", "mcp__remote__ping", "{}")

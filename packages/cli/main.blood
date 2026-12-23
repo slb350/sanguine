@@ -135,9 +135,12 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     }
 
     let out = std.bytes.Bytes.new()
-    out.push_str("sanguine doctor (v0.1.0-m1, built with Blood 0.0.19)\n")
+    out.push_str("sanguine doctor (v0.2.0-m2, built with Blood 0.0.19)\n")
     out.push_str("  config:           ${cfg_path} (${cfg_status})\n")
     out.push_str("  openrouter cache: ${cache_path} (${if has_cache { "present" } else { "not fetched" }})\n")
+    let oauth_path = auth_store_path()
+    let has_oauth = (try std.sys.Fs.exists(oauth_path)).ok() ?? false
+    out.push_str("  oauth store:      ${oauth_path} (${if has_oauth { "present (0600)" } else { "not configured" }})\n")
     out.push_str("  transport:        system libcurl (audited OS TLS)\n")
     out.push_str("  credentials (redacted):\n")
     out.push_str("    ANTHROPIC_API_KEY:  ${check_env_status("ANTHROPIC_API_KEY")}\n")
@@ -146,6 +149,7 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     out.push_str("    OPENROUTER_API_KEY: ${check_env_status("OPENROUTER_API_KEY")}\n")
     out.push_str("    KIMI_API_KEY:       ${check_env_status("KIMI_API_KEY")}\n")
     out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
+    out.push_str("    MINIMAX_API_KEY:    ${check_env_status("MINIMAX_API_KEY")}\n")
     out.to_str() ?? ""
 }
 
@@ -295,7 +299,29 @@ pub fn open_or_resume_session(
 priv fn resolve_api_key_for(
     spec: sanguine.llm.ModelSpec,
     cfg: sanguine.llm.SanguineConfig,
-) -> str needs { sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Clock, sanguine.curl.CurlSys, sanguine.auth.AuthResolver } fails { sanguine.auth.AuthError } {
+    if spec.auth_mode == .OAuth {
+        let store = auth_store_path()
+        let oauth_cfg = sanguine.auth.codex_oauth_profile()
+        let now_ms = sanguine.agent.wall_now_ms()
+        let tok = sanguine.auth.AuthStore.refresh_if_expired(store, spec.provider, now_ms, { rt =>
+            let form = sanguine.auth.build_token_refresh_form(oauth_cfg, rt)
+            let r_res = try sanguine.curl.post_json_response(
+                oauth_cfg.token_url,
+                [sanguine.llm.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
+                form,
+                30_000u64,
+            )
+            let .Ok(resp) = move r_res else {
+                fail sanguine.auth.AuthError.OAuth { message: "OAuth refresh HTTP request failed" }
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail sanguine.auth.AuthError.OAuth { message: "OAuth refresh failed with HTTP ${resp.status}" }
+            }
+            sanguine.auth.parse_token_response_json(resp.body, now_ms)?
+        })?
+        return tok.access_token
+    }
     for p in cfg.providers {
         if p.name == spec.provider {
             if !p.api_key_cmd.is_empty() {
@@ -523,8 +549,48 @@ pub fn main() -> u8 {
                     0u8
                 }
                 .Version => {
-                    write_stdout("sanguine 0.1.0-m1 (Blood 0.0.19)\n")
+                    write_stdout("sanguine 0.2.0-m2 (Blood 0.0.19)\n")
                     0u8
+                }
+                .Docs { topic } => {
+                    write_stdout(bundled_docs_text(topic))
+                    0u8
+                }
+                .AuthLogin { provider } => run_auth_login(provider)
+                .AuthStatus => run_auth_status()
+                .AuthLogout { provider } => run_auth_logout(provider)
+                .InteropInspect => {
+                    let loaded = try load_config_and_registry()
+                    let mounts = match move loaded {
+                        .Ok((cfg, _)) => sanguine.interop.InteropMountConfig {
+                            antigravity: true,
+                            pi: true,
+                            codex: true,
+                        }
+                        .Err(_) => sanguine.interop.InteropMountConfig {
+                            antigravity: true,
+                            pi: true,
+                            codex: true,
+                        }
+                    }
+                    let home = std.sys.Env.var("HOME") ?? "."
+                    let inv = sanguine.interop.discover_all(home, cwd, mounts)
+                    write_stdout(sanguine.interop.format_inspect_report(inv))
+                    0u8
+                }
+                .InteropImport { src_path, dest_path } => {
+                    let dest = dest_path ?? std.path.join(cwd, "AGENTS.md")
+                    let res = try sanguine.interop.import_rule_snippet(src_path, dest)
+                    match move res {
+                        .Ok(_) => {
+                            write_stdout("Imported snippet from `${src_path}` into `${dest}` (source untouched).\n")
+                            0u8
+                        }
+                        .Err(_) => {
+                            write_stderr("sanguine interop import: failed copying `${src_path}` to `${dest}`")
+                            1u8
+                        }
+                    }
                 }
                 .Doctor => {
                     write_stdout(build_doctor_report())
@@ -588,11 +654,31 @@ pub fn main() -> u8 {
                     }
                     exit_code
                 }
-                .Print { prompt, model, mode, session_id, continue_last } => {
+                .Print { prompt, model, mode, session_id, continue_last, flags } => {
                     let loaded = try load_config_and_registry()
                     let .Ok((cfg, reg)) = move loaded else {
                         write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
                         return 2u8
+                    }
+                    let trust_file = trust_store_path()
+                    let trust_res = try check_headless_repo_trust(trust_file, cwd, flags.trust_repo)
+                    let .Ok(repo_trusted) = trust_res else {
+                        let emsg = match trust_res {
+                            .Err(e) => e.message
+                            .Ok(_) => "untrusted repository"
+                        }
+                        write_stderr("sanguine: $emsg")
+                        return 2u8
+                    }
+                    let home = std.sys.Env.var("HOME") ?? "."
+                    let inv = sanguine.interop.discover_all_with_trust(
+                        home,
+                        cwd,
+                        sanguine.interop.InteropMountConfig.from_config(cfg.interop),
+                        repo_trusted,
+                    )
+                    for im in inv.models {
+                        reg.register(im.clone())
                     }
                     let sel = model ?? cfg.default_model.clone()
                     let resolved = try reg.resolve(sel)
@@ -602,7 +688,7 @@ pub fn main() -> u8 {
                     }
                     let key_res = try resolve_api_key_for(spec, cfg)
                     let .Ok(api_key) = move key_res else {
-                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor`)")
+                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor` or `sanguine auth status`)")
                         return 2u8
                     }
                     let req_sid: Option<str> = match session_id {
@@ -635,7 +721,36 @@ pub fn main() -> u8 {
                     if warn_opt is .Some(w) {
                         write_stderr("sanguine: $w")
                     }
-                    provide { sanguine.core.ApprovalGate.DenyManual } {
+                    let skills = if flags.no_skills {
+                        sanguine.ext.SkillIndex.empty()
+                    } else {
+                        let sdirs = build_skill_dirs(home, cwd, inv, repo_trusted)
+                        sanguine.ext.discover_skills(sdirs.view_of())
+                    }
+                    let mcp_mgr = if flags.no_mcp {
+                        sanguine.ext.McpManager.empty()
+                    } else {
+                        let m = sanguine.ext.McpManager.new(inv.mcp_servers.clone())
+                        m.set_auth_store_path(auth_store_path())
+                        m.resolve_env_tokens()
+                        move m
+                    }
+                    sess.lazy_skill_index = skills.format_prompt_index()
+                    sess.lazy_mcp_index = mcp_mgr.format_lazy_index()
+                    let ext_dirs = build_extension_dirs(home, cwd, repo_trusted)
+                    let (ext_host, ext_warns) = sanguine.ext.ExtensionHost.load(ext_dirs.view_of(), !flags.no_extensions)
+                    for ew in ext_warns {
+                        write_stderr("sanguine: extension warning: $ew")
+                    }
+                    let shared_mcp = std.sync.Shared.new_mutex(move mcp_mgr)
+                    defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
+                    let shared_ext = std.sync.Shared.new_mutex(move ext_host)
+                    defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+                    provide {
+                        CompositeTools(clean_env.clone(), skills, shared_mcp, shared_ext),
+                        sanguine.ext.ExtensionHookBus(shared_ext),
+                        sanguine.core.ApprovalGate.DenyManual,
+                    } {
                         let (code, text) = run_print_session_existing(move sess, prompt)
                         write_stdout(text)
                         if !text.ends_with("\n") && !text.is_empty() {
@@ -644,12 +759,45 @@ pub fn main() -> u8 {
                         code
                     }
                 }
-                .Interactive { model, mode, fullscreen, session_id, continue_last } => {
+                .Interactive { model, mode, fullscreen, session_id, continue_last, flags } => {
                     let loaded = try load_config_and_registry()
                     let .Ok((cfg, reg)) = move loaded else {
                         write_stderr("sanguine: invalid ~/.sanguine/config.toml (fail-closed; run `sanguine doctor`)")
                         return 2u8
                     }
+                    let trust_file = trust_store_path()
+                    let trust_st = sanguine.ext.check_repo_trust(trust_file, cwd)
+                    let (repo_trusted, needs_prompt, prompt_hash, prompt_reason) = match move trust_st {
+                        .Trusted => (true, false, "", "")
+                        .Untrusted { reason } => {
+                            if flags.trust_repo {
+                                let h = sanguine.ext.compute_repo_exec_hash(cwd)
+                                let _ = (try sanguine.ext.record_repo_trust(trust_file, cwd, h)).ok()
+                                (true, false, "", "")
+                            } else {
+                                (false, true, sanguine.ext.compute_repo_exec_hash(cwd), reason)
+                            }
+                        }
+                        .Modified { new_hash, .. } => {
+                            if flags.trust_repo {
+                                let _ = (try sanguine.ext.record_repo_trust(trust_file, cwd, new_hash)).ok()
+                                (true, false, "", "")
+                            } else {
+                                (false, true, new_hash, "repo-local executable config changed since last approval")
+                            }
+                        }
+                    }
+                    let home = std.sys.Env.var("HOME") ?? "."
+                    let inv = sanguine.interop.discover_all_with_trust(
+                        home,
+                        cwd,
+                        sanguine.interop.InteropMountConfig.from_config(cfg.interop),
+                        repo_trusted,
+                    )
+                    for im in inv.models {
+                        reg.register(im.clone())
+                    }
+                    let interop_rep = sanguine.interop.format_inspect_report(inv)
                     let sel = model ?? cfg.default_model.clone()
                     let resolved = try reg.resolve(sel)
                     let .Ok((spec, lvl)) = move resolved else {
@@ -658,7 +806,7 @@ pub fn main() -> u8 {
                     }
                     let key_res = try resolve_api_key_for(spec, cfg)
                     let .Ok(api_key) = move key_res else {
-                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor`)")
+                        write_stderr("sanguine: missing credentials for `${spec.provider}` (check `sanguine doctor` or `sanguine auth status`)")
                         return 2u8
                     }
                     let req_sid: Option<str> = match session_id {
@@ -691,7 +839,49 @@ pub fn main() -> u8 {
                     if warn_opt is .Some(w) {
                         write_stderr("sanguine: $w")
                     }
-                    sanguine.tui.run_interactive(move sess, reg, cfg, sanguine.tui.TuiConfig { fullscreen })
+                    let skills = if flags.no_skills {
+                        sanguine.ext.SkillIndex.empty()
+                    } else {
+                        let sdirs = build_skill_dirs(home, cwd, inv, repo_trusted)
+                        sanguine.ext.discover_skills(sdirs.view_of())
+                    }
+                    let mcp_mgr = if flags.no_mcp {
+                        sanguine.ext.McpManager.empty()
+                    } else {
+                        let m = sanguine.ext.McpManager.new(inv.mcp_servers.clone())
+                        m.set_auth_store_path(auth_store_path())
+                        m.resolve_env_tokens()
+                        move m
+                    }
+                    sess.lazy_skill_index = skills.format_prompt_index()
+                    sess.lazy_mcp_index = mcp_mgr.format_lazy_index()
+                    let ext_dirs = build_extension_dirs(home, cwd, repo_trusted)
+                    let (ext_host, _) = sanguine.ext.ExtensionHost.load(ext_dirs.view_of(), !flags.no_extensions)
+                    let shared_mcp = std.sync.Shared.new_mutex(move mcp_mgr)
+                    defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
+                    let shared_ext = std.sync.Shared.new_mutex(move ext_host)
+                    defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+                    provide {
+                        CompositeTools(clean_env.clone(), skills, shared_mcp, shared_ext),
+                        sanguine.ext.ExtensionHookBus(shared_ext),
+                    } {
+                        sanguine.tui.run_interactive_with_extras(
+                            move sess,
+                            reg,
+                            cfg,
+                            sanguine.tui.TuiConfig { fullscreen },
+                            shared_ext,
+                            sanguine.tui.InteractiveExtras {
+                                skills: skills.clone(),
+                                interop_report: interop_rep,
+                                trust_file,
+                                trust_repo_root: cwd,
+                                trust_repo_hash: prompt_hash,
+                                trust_repo_reason: prompt_reason,
+                                needs_trust_prompt: needs_prompt,
+                            },
+                        )
+                    }
                 }
             }
         }

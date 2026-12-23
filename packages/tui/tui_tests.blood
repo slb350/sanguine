@@ -363,3 +363,93 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
         assert sanguine.agent.wall_now_ms() > 1_700_000_000_000u64
     }
 }
+
+test "declarative WidgetNode renders Panel, Badge, Progress, Button, and List cleanly without layout audit issues" {
+    let st = sample_state()
+    let widget = sanguine.ext.WidgetNode.Panel {
+        id: "build_panel",
+        title: "Build Status \x1b]52;c;ZXZpbA==\x07",
+        children: [
+            .Row {
+                children: [
+                    .Badge { label: "PASS", tone: "ok" },
+                    .Progress { label: "Tests", pct: 80u64 },
+                ],
+            },
+            .Button { id: "rerun", label: "Rerun" },
+            .List { id: "items", items: ["core", "ext"], selected: 1u64 },
+        ],
+    }
+    st.apply_widget_update(sanguine.ext.WidgetUpdate {
+        ext: "ci-ext",
+        slot: .AboveInput,
+        node: .Some(move widget),
+    })
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    let screen = app.text()
+    assert screen.contains("Build Status") && screen.contains("PASS") && screen.contains("80%")
+    assert screen.contains("Rerun") && screen.contains("ext")
+    assert !screen.contains("ZXZpbA==")
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+}
+
+test "slash commands /reload, /skill:<name>, /interop, and RepoTrust modal y/n decisions work cleanly" {
+    let st = sample_state()
+    st.interop_report = "Sanguine Interop\n  MCP servers (1):\n    - cua-driver"
+    st.ext_commands = ["/ping"]
+
+    // /reload sets pending_reload and returns Reload event outcome on Enter
+    let _ = st.input.paste("/reload")
+    let out_r = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_r == .Reload
+
+    // /skill:sanguine triggers LoadSkill
+    let _ = st.input.paste("/skill:sanguine")
+    let out_s = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_s == .LoadSkill { name: "sanguine" }
+
+    // Registered extension command /ping arg routes as ExtCommand
+    let _ = st.input.paste("/ping world")
+    let out_ext = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out_ext == .ExtCommand { cmd: "/ping", args: "world" }
+
+    // /interop opens Interop overlay and renders report
+    assert sanguine.tui.handle_slash_command(mut st, "/interop")
+    assert st.overlay == .Interop
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("cua-driver")
+
+    // RepoTrust modal handles y (approve) and n (deny)
+    st.overlay = .RepoTrust
+    st.trust_repo_root = "/work/untrusted"
+    st.trust_repo_hash = "abcdef0123456789"
+    st.trust_repo_reason = "contains .sanguine/extensions"
+    let dec_y = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert dec_y == .TrustRepo { approved: true } && st.overlay == .None
+
+    st.overlay = .RepoTrust
+    let dec_n = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert dec_n == .TrustRepo { approved: false } && st.overlay == .None
+}

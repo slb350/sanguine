@@ -16,6 +16,7 @@ priv struct LiveMcpServer {
     priv procs: Vec<RpcProc>
     priv http_session_id: Option<str>
     priv http_next_id: i64
+    priv resolved_bearer: str
     priv enabled: bool
     priv tools: Vec<sanguine.core.ToolSpec>
 }
@@ -44,11 +45,24 @@ pub fn McpManager.new(move specs: Vec<sanguine.core.McpServerSpec>) -> McpManage
             procs: [],
             http_session_id: .None,
             http_next_id: 1i64,
+            resolved_bearer: "",
             enabled: false,
             tools: [],
         })
     }
     McpManager { servers: move servers, auth_store_path: "" }
+}
+
+/// Captures `bearer_env` values from the process environment on the main thread so worker
+/// threads calling `McpManager.enable` / `call_tool` never touch non-shareable `std.sys.Env`.
+pub fn McpManager.resolve_env_tokens(mut m: McpManager) needs { std.sys.Env } {
+    for s in mut m.servers {
+        if s.spec.transport is .StreamableHttp { bearer_env, .. } && !bearer_env.is_empty() {
+            if std.sys.Env.var(bearer_env) is .Some(v) {
+                s.resolved_bearer = v.trim()
+            }
+        }
+    }
 }
 
 pub fn McpManager.set_auth_store_path(mut m: McpManager, path: str) {
@@ -216,17 +230,12 @@ priv fn extract_jsonrpc_result_from_body(
 }
 
 priv fn resolve_http_auth_header(
-    bearer_env: str,
+    resolved_bearer: str,
     oauth_provider: Option<str>,
     auth_store_path: str,
-) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    if !bearer_env.is_empty() {
-        if std.sys.Env.var(bearer_env) is .Some(v) {
-            let trimmed = v.trim()
-            if !trimmed.is_empty() {
-                return .Some("Bearer $trimmed")
-            }
-        }
+) -> Option<str> needs { std.sys.Fs } {
+    if !resolved_bearer.is_empty() {
+        return .Some("Bearer $resolved_bearer")
     }
     if oauth_provider is .Some(prov) && !auth_store_path.is_empty() {
         if (try sanguine.auth.AuthStore.load_token(auth_store_path, prov)) is .Ok(.Some(tok)) {
@@ -241,12 +250,11 @@ priv fn resolve_http_auth_header(
 priv fn mcp_http_rpc(
     mut srv: LiveMcpServer,
     url: str,
-    bearer_env: str,
     oauth_provider: Option<str>,
     auth_store_path: str,
     method: str,
     params_json: Option<str>,
-) -> str needs { std.sys.Env, std.sys.Fs, sanguine.curl.CurlSys } fails { McpError } {
+) -> str needs { std.sys.Fs, sanguine.curl.CurlSys } fails { McpError } {
     let req_id = srv.http_next_id
     srv.http_next_id += 1
     let msg = jsonrpc.Message.Request {
@@ -264,7 +272,7 @@ priv fn mcp_http_rpc(
         sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
         sanguine.llm.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
     ]
-    if resolve_http_auth_header(bearer_env, oauth_provider, auth_store_path) is .Some(auth_v) {
+    if resolve_http_auth_header(srv.resolved_bearer, oauth_provider, auth_store_path) is .Some(auth_v) {
         headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: auth_v })
     }
     if srv.http_session_id is .Some(sid) {
@@ -329,7 +337,6 @@ pub fn McpManager.enable(
     mut m: McpManager,
     server_name: str,
 ) -> Vec<sanguine.core.ToolSpec> needs {
-    std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
@@ -374,9 +381,9 @@ pub fn McpManager.enable(
                     }
                 }
             }
-            .StreamableHttp { url, bearer_env, oauth_provider } => {
-                let _ = mcp_http_rpc(mut s, url, bearer_env, oauth_provider, auth_path, "initialize", .Some(init_params))?
-                let raw_list = mcp_http_rpc(mut s, url, bearer_env, oauth_provider, auth_path, "tools/list", .Some("{}"))?
+            .StreamableHttp { url, oauth_provider, .. } => {
+                let _ = mcp_http_rpc(mut s, url, oauth_provider, auth_path, "initialize", .Some(init_params))?
+                let raw_list = mcp_http_rpc(mut s, url, oauth_provider, auth_path, "tools/list", .Some("{}"))?
                 s.tools = parse_mcp_tools_list(server_name, raw_list)
                 s.enabled = true
                 return s.tools.clone()
@@ -552,7 +559,6 @@ pub fn McpManager.call_tool(
     qualified_tool: str,
     args_json: str,
 ) -> sanguine.core.ToolOutput needs {
-    std.sys.Env,
     std.sys.Fs,
     std.sys.Clock,
     sanguine.curl.CurlSys,
@@ -583,8 +589,8 @@ pub fn McpManager.call_tool(
                 }
                 return sanguine.core.ToolOutput.error("MCP stdio process for `${s.spec.name}` is not running")
             }
-            .StreamableHttp { url, bearer_env, oauth_provider } => {
-                let res = try mcp_http_rpc(mut s, url, bearer_env, oauth_provider, auth_path, "tools/call", .Some(params))
+            .StreamableHttp { url, oauth_provider, .. } => {
+                let res = try mcp_http_rpc(mut s, url, oauth_provider, auth_path, "tools/call", .Some(params))
                 match move res {
                     .Ok(raw) => return decode_mcp_tool_result(session_id, raw)
                     .Err(e) => return sanguine.core.ToolOutput.error("MCP HTTP tool `${qualified_tool}` failed: ${std.text.show(e)}")

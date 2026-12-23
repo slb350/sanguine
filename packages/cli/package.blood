@@ -9,6 +9,8 @@ Package {
         Dep { name: "sanguine.curl", caps: [.Net, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "sanguine.tools", caps: [.Env, .Fs, .Process, .Clock, .Scheduler], allow_ffi: true }
         Dep { name: "sanguine.agent", caps: [.Fs, .Clock, .Scheduler] }
+        Dep { name: "sanguine.ext", caps: [.Env, .Fs, .Net, .Process, .Random, .Clock, .Scheduler], allow_ffi: true }
+        Dep { name: "sanguine.interop", caps: [.Fs, .Env] }
         Dep { name: "sanguine.tui", caps: [.Env, .Fs, .Net, .Random, .Process, .Clock, .Stdio, .Tty, .Scheduler], allow_ffi: true }
         Dep { name: "pty", source: .Blood, allow_ffi: true }
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }

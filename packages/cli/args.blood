@@ -1,5 +1,13 @@
 namespace sanguine.cli
 
+@derive(Copy, Eq, Show)
+pub struct RuntimeFlags {
+    pub trust_repo: bool = false
+    pub no_extensions: bool = false
+    pub no_skills: bool = false
+    pub no_mcp: bool = false
+}
+
 @derive(Eq, Show)
 pub enum CliCommand {
     Interactive {
@@ -8,6 +16,7 @@ pub enum CliCommand {
         fullscreen: bool
         session_id: Option<str>
         continue_last: bool
+        flags: RuntimeFlags = RuntimeFlags {}
     }
     Print {
         prompt: str
@@ -15,9 +24,16 @@ pub enum CliCommand {
         mode: Option<sanguine.core.ExecutionMode>
         session_id: Option<str>
         continue_last: bool = false
+        flags: RuntimeFlags = RuntimeFlags {}
     }
     ModelsList
     ModelsRefresh
+    AuthLogin { provider: str }
+    AuthStatus
+    AuthLogout { provider: str }
+    InteropInspect
+    InteropImport { src_path: str, dest_path: Option<str> }
+    Docs { topic: str }
     Doctor
     Help
     Version
@@ -29,7 +45,7 @@ pub struct ArgError {
 }
 
 pub fn usage_text() -> str {
-    "sanguine 0.1.0-m1 — fast, extensible coding agent harness written in Blood\n\nUsage:\n  sanguine [--model P/M:T] [--mode auto|sdd|manual] [--fullscreen] [--continue | --session ID]\n  sanguine -p <prompt> [--model P/M:T] [--mode auto|sdd|manual]\n  sanguine models list | refresh\n  sanguine doctor\n  sanguine --version | --help\n\nModes:\n  auto    (default) autonomous execution\n  sdd     spec-driven development + software factory mode\n  manual  explicit approval before mutating tools (write/edit/bash)\n"
+    "sanguine 0.2.0-m2 — fast, extensible coding agent harness written in Blood\n\nUsage:\n  sanguine [--model P/M:T] [--mode auto|sdd|manual] [--fullscreen] [--continue | --session ID] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine -p <prompt> [--model P/M:T] [--mode auto|sdd|manual] [--continue] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine models list | refresh\n  sanguine auth login <provider> | status | logout <provider>\n  sanguine interop inspect | import <src_path> [dest_agents_md]\n  sanguine docs [overview|extension-protocol|architecture|skill]\n  sanguine doctor\n  sanguine --version | --help\n\nModes:\n  auto    (default) autonomous execution\n  sdd     spec-driven development + software factory mode\n  manual  explicit approval before mutating tools (write/edit/bash)\n"
 }
 
 priv fn join_words(words: [str]) -> str {
@@ -76,6 +92,55 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
             }
             fail ArgError { message: "unknown models subcommand: `${argv[1]}` (expected `list` or `refresh`)" }
         }
+        if first == "auth" {
+            if argv.len() < 2 {
+                fail ArgError { message: "`auth` requires subcommand: `login <provider>`, `status`, or `logout <provider>`" }
+            }
+            if argv[1] == "status" {
+                if argv.len() > 2 {
+                    fail ArgError { message: "unexpected argument `${argv[2]}` after `auth status`" }
+                }
+                return .AuthStatus
+            }
+            if argv[1] == "login" {
+                if argv.len() != 3 {
+                    fail ArgError { message: "`auth login` requires exactly one `<provider>` (e.g. `openai-codex`)" }
+                }
+                return .AuthLogin { provider: argv[2].clone() }
+            }
+            if argv[1] == "logout" {
+                if argv.len() != 3 {
+                    fail ArgError { message: "`auth logout` requires exactly one `<provider>`" }
+                }
+                return .AuthLogout { provider: argv[2].clone() }
+            }
+            fail ArgError { message: "unknown auth subcommand: `${argv[1]}` (expected `login`, `status`, or `logout`)" }
+        }
+        if first == "interop" {
+            if argv.len() < 2 || argv[1] == "inspect" {
+                if argv.len() > 2 {
+                    fail ArgError { message: "unexpected argument `${argv[2]}` after `interop inspect`" }
+                }
+                return .InteropInspect
+            }
+            if argv[1] == "import" {
+                if argv.len() < 3 || argv.len() > 4 {
+                    fail ArgError { message: "`interop import` requires `<src_path>` and optional `[dest_agents_md]`" }
+                }
+                let dest: Option<str> = if argv.len() == 4 { .Some(argv[3].clone()) } else { .None }
+                return .InteropImport { src_path: argv[2].clone(), dest_path: dest }
+            }
+            fail ArgError { message: "unknown interop subcommand: `${argv[1]}` (expected `inspect` or `import`)" }
+        }
+        if first == "docs" {
+            if argv.len() == 1 {
+                return .Docs { topic: "overview" }
+            }
+            if argv.len() == 2 {
+                return .Docs { topic: argv[1].clone() }
+            }
+            fail ArgError { message: "unexpected argument `${argv[2]}` after `docs`" }
+        }
     }
 
     let model: Option<str> = .None
@@ -83,6 +148,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     let fullscreen = false
     let session_id: Option<str> = .None
     let continue_last = false
+    let flags = RuntimeFlags {}
     let prompt_parts: Vec<str> = []
     let after_dd = false
 
@@ -101,6 +167,18 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
         }
         if a == "--fullscreen" {
             fullscreen = true
+            i += 1
+        } else if a == "--trust-repo" {
+            flags.trust_repo = true
+            i += 1
+        } else if a == "--no-extensions" {
+            flags.no_extensions = true
+            i += 1
+        } else if a == "--no-skills" {
+            flags.no_skills = true
+            i += 1
+        } else if a == "--no-mcp" {
+            flags.no_mcp = true
             i += 1
         } else if a == "--continue" || a == "-c" {
             continue_last = true
@@ -147,7 +225,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     }
 
     if !prompt_parts.is_empty() {
-        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id, continue_last }
+        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id, continue_last, flags }
     }
-    .Interactive { model, mode, fullscreen, session_id, continue_last }
+    .Interactive { model, mode, fullscreen, session_id, continue_last, flags }
 }

@@ -17,6 +17,8 @@ pub enum OverlayKind {
     Tree
     ContextHud
     ModelPicker
+    Interop
+    RepoTrust
 }
 
 @derive(Eq, Show)
@@ -50,6 +52,8 @@ pub enum UiMsg {
     AgentEv { ev: sanguine.core.AgentEvent }
     RequestApproval { tool_name: str, args_preview: str }
     WorkerIdle
+    ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
+    ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
     ToggleFullscreen
     CloseOverlay
     SelectTreeNode { id: str }
@@ -102,6 +106,15 @@ pub struct AppState {
     pub last_inline_rows: u16 = 16u16
     pub pending_quit: bool = false
     pub pending_unknown_slash: bool = false
+    pub pending_reload: bool = false
+    pub pending_skill_load: Option<str> = .None
+    pub pending_ext_command: Option<(str, str)> = .None
+    pub ext_commands: Vec<str> = []
+    pub ext_widgets: Vec<sanguine.ext.WidgetUpdate> = []
+    pub interop_report: str = ""
+    pub trust_repo_root: str = ""
+    pub trust_repo_hash: str = ""
+    pub trust_repo_reason: str = ""
 }
 
 pub fn AppState.new(
@@ -150,7 +163,30 @@ pub fn AppState.new(
         last_inline_rows: 16u16,
         pending_quit: false,
         pending_unknown_slash: false,
+        pending_reload: false,
+        pending_skill_load: .None,
+        pending_ext_command: .None,
+        ext_commands: [],
+        ext_widgets: [],
+        interop_report: "",
+        trust_repo_root: "",
+        trust_repo_hash: "",
+        trust_repo_reason: "",
     }
+}
+
+pub fn AppState.apply_widget_update(mut s: AppState, move upd: sanguine.ext.WidgetUpdate) {
+    let out: Vec<sanguine.ext.WidgetUpdate> = []
+    for existing in s.ext_widgets {
+        if existing.ext == upd.ext && existing.slot == upd.slot {
+            continue
+        }
+        out.push(existing.clone())
+    }
+    if upd.node is .Some(_) {
+        out.push(move upd)
+    }
+    s.ext_widgets = move out
 }
 
 pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
@@ -369,6 +405,9 @@ priv fn is_slash_command_candidate(trimmed: str) -> bool {
 pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     s.pending_quit = false
     s.pending_unknown_slash = false
+    s.pending_reload = false
+    s.pending_skill_load = .None
+    s.pending_ext_command = .None
     let cmd = raw.trim()
     if !is_slash_command_candidate(cmd) {
         return false
@@ -413,12 +452,55 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /fullscreen (Ctrl+F) /quit PgUp/PgDn=scroll Esc=cancel"
+        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        return true
+    }
+    if cmd == "/reload" {
+        s.pending_reload = true
+        s.status_notice = "reloading extensions and skills..."
+        return true
+    }
+    if cmd == "/interop" {
+        s.overlay = .Interop
+        return true
+    }
+    if cmd.starts_with("/skill:") {
+        let name = cmd[7..cmd.len()].trim()
+        if name.is_empty() {
+            s.status_notice = "usage: /skill:<name>"
+        } else {
+            s.pending_skill_load = .Some(name.clone())
+            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+        }
+        return true
+    }
+    if cmd == "/skill" || cmd.starts_with("/skill ") {
+        let name = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        if name.is_empty() {
+            s.status_notice = "usage: /skill:<name>"
+        } else {
+            s.pending_skill_load = .Some(name.clone())
+            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+        }
         return true
     }
     if cmd == "/quit" || cmd == "/exit" {
         s.pending_quit = true
         return true
+    }
+    // Check registered extension slash commands
+    let sp_idx = for i in 0..cmd.len() {
+        if cmd.byte(i) == ' ' || cmd.byte(i) == '\t' { break i }
+    } else {
+        cmd.len()
+    }
+    let head = cmd[0..sp_idx]
+    let tail = if sp_idx < cmd.len() { cmd[sp_idx..cmd.len()].trim() } else { "" }
+    for ec in s.ext_commands {
+        if ec == head {
+            s.pending_ext_command = .Some((head.clone(), tail))
+            return true
+        }
     }
     s.pending_unknown_slash = true
     s.status_notice = "unknown command: ${sanitize_display_text(cmd)} (try /help)"

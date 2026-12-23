@@ -48,6 +48,27 @@ pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
                 }
             }
         }
+        .Interop => {
+            tui.kit.panel(mut v, "interop_view", "Cross-Harness Interop (/interop — read-only, Esc to close)") { mut v =>
+                if s.interop_report.trim().is_empty() {
+                    v.text("(no external harnesses mounted; enable under [interop] in ~/.sanguine/config.toml)")
+                } else {
+                    let lines = s.interop_report.split("\n")
+                    let limit = std.num.min<u64>(lines.len(), 18)
+                    for i in 0..limit {
+                        v.text_untrusted(sanitize_display_text(lines[i]))
+                    }
+                }
+            }
+        }
+        .RepoTrust => {
+            tui.kit.panel(mut v, "repo_trust", "Repository Trust Approval Required") { mut v =>
+                v.text_untrusted("Repo:   ${sanitize_display_text(s.trust_repo_root)}")
+                v.text_untrusted("SHA256: ${sanitize_display_text(s.trust_repo_hash)}")
+                v.text_untrusted("Reason: ${sanitize_display_text(s.trust_repo_reason)}")
+                v.text("Allow repo-local extensions/MCP configs? [y] Trust & Save / [n/Esc] Skip")
+            }
+        }
     }
     if s.pending_approval_tool is .Some(tname) {
         tui.kit.panel(mut v, "manual_gate", "Manual Mode Approval Required") { mut v =>
