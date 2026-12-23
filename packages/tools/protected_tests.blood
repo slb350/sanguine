@@ -1,0 +1,153 @@
+namespace sanguine.tools.tests
+
+priv fn link(target: str, at: str, cwd: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command {
+        program: "ln",
+        args: ["-s", target.clone(), at.clone()],
+        cwd: cwd.clone(),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5_000_000_000u64,
+    })?
+}
+
+test "file tools refuse credential stores by path, case, and symlink" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/tmp/unused-sanguine-artifacts") } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-protected-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(w, ".gemini/antigravity-cli"))?
+        for dir in [".sanguine", ".codex", ".pi/agent"] {
+            std.sys.Fs.make_dir_all(std.path.join(w, dir))?
+            std.sys.write_text(std.path.join(w, "${dir}/auth.json"), "{\"k\":\"TOKEN_XYZ\"}")?
+        }
+        std.sys.write_text(std.path.join(w, ".sanguine/trusted-repos.json"), "{}")?
+        std.sys.write_text(std.path.join(w, ".pi/agent/models.json"), "{\"apiKey\":\"TOKEN_XYZ\"}")?
+        std.sys.write_text(std.path.join(w, ".gemini/antigravity-cli/antigravity-oauth-token"), "TOKEN_XYZ")?
+        std.sys.write_text(std.path.join(w, ".gemini/oauth_creds.json"), "{\"k\":\"TOKEN_XYZ\"}")?
+        std.sys.write_text(std.path.join(w, "auth.json"), "{\"k\":\"ordinary project file\"}")?
+        link(std.path.join(w, ".sanguine/auth.json"), std.path.join(w, "notes.txt"), w)?
+        link(std.path.join(w, ".sanguine"), std.path.join(w, "cfg"), w)?
+
+        let leaked: Vec<str> = []
+        for p in [".sanguine/auth.json", ".codex/auth.json", ".pi/agent/auth.json", "x/../.sanguine/auth.json", "notes.txt", "cfg/auth.json", ".SANGUINE/Auth.json", ".\u{17F}anguine/auth.json", ".pi/agent/models.json", ".gemini/oauth_creds.json", ".gemini/antigravity-cli/antigravity-oauth-token"] {
+            let r = sanguine.tools.run_read(w, "s", "{\"path\":${std.json.encode(p)}}")
+            if !r.is_error || r.first_text().contains("TOKEN_XYZ") { leaked.push(p.clone()) }
+        }
+        assert leaked == []
+        assert sanguine.tools.run_read(w, "s", "{\"path\":\".sanguine/auth.json\"}").first_text().contains("credential")
+        let wr = sanguine.tools.run_write(w, "{\"path\":\"cfg/auth.json\",\"content\":\"{}\"}")
+        let ed = sanguine.tools.run_edit(w, "{\"path\":\"notes.txt\",\"old_text\":\"TOKEN_XYZ\",\"new_text\":\"x\"}")
+        assert wr.is_error && ed.is_error
+        assert std.sys.Fs.read_text(std.path.join(w, ".sanguine/auth.json"))?.contains("TOKEN_XYZ")
+
+        // The agent can look at the trust list but can't approve a repository by editing it.
+        assert !sanguine.tools.run_read(w, "s", "{\"path\":\".sanguine/trusted-repos.json\"}").is_error
+        assert sanguine.tools.run_write(w, "{\"path\":\".sanguine/trusted-repos.json\",\"content\":\"{}\"}").is_error
+        // APFS treats U+017F as `s`, so these name the same file.
+        assert sanguine.tools.run_write(w, "{\"path\":\".sanguine/tru\u{17F}ted-repos.json\",\"content\":\"{}\"}").is_error
+        std.sys.Fs.remove(std.path.join(w, ".sanguine/trusted-repos.json"))?
+        assert sanguine.tools.run_write(w, "{\"path\":\".sanguine/tru\u{17F}ted-repos.json\",\"content\":\"{}\"}").is_error
+        // An unrelated auth.json is just a file.
+        assert sanguine.tools.run_read(w, "s", "{\"path\":\"auth.json\"}").first_text().contains("ordinary")
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let g = sanguine.tools.run_grep(w, "{\"pattern\":\"TOKEN_XYZ|ordinary\",\"include_hidden\":true}", cs.token())
+        assert !g.is_error && g.first_text().contains("ordinary") && !g.first_text().contains("TOKEN_XYZ")
+    }
+}
+
+test "write keeps the line endings of the file it replaces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/dos.txt", "a\r\nb\r\n")?
+        let out = sanguine.tools.run_write("/w", "{\"path\":\"dos.txt\",\"content\":\"a\\nc\\n\"}")
+        assert !out.is_error && out.first_text().contains("CRLF")
+        assert std.sys.Fs.read_text("/w/dos.txt")? == "a\r\nc\r\n"
+        // Content that already uses CRLF, or files that mix endings, are written as given.
+        let _ = sanguine.tools.run_write("/w", "{\"path\":\"dos.txt\",\"content\":\"x\\r\\ny\\r\\n\"}")
+        assert std.sys.Fs.read_text("/w/dos.txt")? == "x\r\ny\r\n"
+        std.sys.write_text("/w/mixed.txt", "a\r\nb\n")?
+        let _ = sanguine.tools.run_write("/w", "{\"path\":\"mixed.txt\",\"content\":\"q\\n\"}")
+        assert std.sys.Fs.read_text("/w/mixed.txt")? == "q\n"
+        let _ = sanguine.tools.run_write("/w", "{\"path\":\"new.txt\",\"content\":\"q\\n\"}")
+        assert std.sys.Fs.read_text("/w/new.txt")? == "q\n"
+    }
+}
+
+test "read refuses anything that is not a regular file, and empty results say so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/tmp/unused-sanguine-artifacts") } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-fifo-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tmp.path()
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "mkfifo",
+            args: ["pipe"],
+            cwd: w.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        std.sys.write_text(std.path.join(w, "a.txt"), "hello\n")?
+        assert sanguine.tools.run_read(w, "s", "{\"path\":\"pipe\"}").first_text().contains("not a regular file")
+        assert sanguine.tools.run_read(w, "s", "{\"path\":\".\"}").is_error
+        assert sanguine.tools.run_edit(w, "{\"path\":\"pipe\",\"old_text\":\"a\",\"new_text\":\"b\"}").is_error
+        assert sanguine.tools.run_write(w, "{\"path\":\"pipe\",\"content\":\"b\"}").is_error
+        let past = sanguine.tools.run_read(w, "s", "{\"path\":\"a.txt\",\"offset\":9}")
+        assert !past.is_error && past.first_text().contains("1 line")
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.tools.run_grep(w, "{\"pattern\":\"nomatch\"}", cs.token()).first_text().contains("no matches")
+        assert sanguine.tools.run_find(w, "{\"pattern\":\"*.zig\"}", cs.token()).first_text().contains("no ")
+    }
+}
+
+test "a credential store that is a link is protected where it really is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/tmp/unused-sanguine-artifacts") } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-linked-store-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(w, "dotfiles/codex"))?
+        std.sys.Fs.make_dir_all(std.path.join(w, ".gemini"))?
+        std.sys.write_text(std.path.join(w, "dotfiles/codex/creds.json"), "TOKEN_XYZ")?
+        std.sys.write_text(std.path.join(w, "dotfiles/gemini.json"), "TOKEN_XYZ")?
+        std.sys.write_text(std.path.join(w, "dotfiles/notes.md"), "TOKEN_XYZ in a file that is no store")?
+        std.sys.Fs.make_dir_all(std.path.join(w, ".codex"))?
+        link("../dotfiles/codex/creds.json", "auth.json", std.path.join(w, ".codex"))?
+        link("../dotfiles/gemini.json", "mcp-oauth-tokens.json", std.path.join(w, ".gemini"))?
+        // The trust list may be read, but not written.
+        std.sys.Fs.make_dir_all(std.path.join(w, ".sanguine"))?
+        std.sys.write_text(std.path.join(w, "dotfiles/trust.json"), "{}")?
+        link("../dotfiles/trust.json", "trusted-repos.json", std.path.join(w, ".sanguine"))?
+        assert !sanguine.tools.run_read(w, "s", "{\"path\":\"dotfiles/trust.json\"}").is_error
+        let edited = sanguine.tools.run_write(w, "{\"path\":\"dotfiles/trust.json\",\"content\":\"x\"}")
+        assert edited.is_error && edited.first_text().contains("only the user can change it")
+        for p in ["dotfiles/codex/creds.json", "dotfiles/gemini.json", ".codex/auth.json"] {
+            let got = sanguine.tools.run_read(w, "s", "{\"path\":${std.json.encode(p)}}")
+            assert got.is_error && got.first_text().contains("credential")
+        }
+        assert !sanguine.tools.run_read(w, "s", "{\"path\":\"dotfiles/notes.md\"}").is_error
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let found = sanguine.tools.run_grep(w, "{\"pattern\":\"TOKEN_XYZ\",\"include_hidden\":true}", cs.token()).first_text()
+        assert found.contains("notes.md") && !found.contains("creds.json") && !found.contains("gemini.json")
+    }
+}
+
+test "a trust list can't be created where the directory it belongs in really is" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/tmp/unused-sanguine-artifacts") } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-linked-dir-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let w = tmp.path()
+        std.sys.Fs.make_dir_all(std.path.join(w, "dotfiles/sanguine"))?
+        link("dotfiles/sanguine", ".sanguine", w)?
+        let write = "\"content\":\"{}\"}"
+        for p in ["dotfiles/sanguine/trusted-repos.json", "dotfiles/sanguine/Trusted-Repos.json", ".sanguine/trusted-repos.json"] {
+            assert sanguine.tools.run_write(w, "{\"path\":${std.json.encode(p)},$write").is_error
+        }
+        for p in ["dotfiles/sanguine/notes.json", "dotfiles/trusted-repos.json"] {
+            assert !sanguine.tools.run_write(w, "{\"path\":${std.json.encode(p)},$write").is_error
+        }
+    }
+}

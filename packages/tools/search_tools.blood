@@ -185,25 +185,16 @@ priv fn parse_glob_atoms(pat: str) -> Vec<GlobAtom> {
 }
 
 priv fn class_matches(negated: bool, chars: [u32], ranges: [(u32, u32)], ch: u32) -> bool {
-    let hit_char = for x in chars {
-        if x == ch { break true }
-    } else {
-        false
-    }
+    let hit_char = chars.any({ x => x == ch })
     let hit = if hit_char {
         true
     } else {
-        for r in ranges {
-            if ch >= r.0 && ch <= r.1 { break true }
-        } else {
-            false
-        }
+        ranges.any({ r => ch >= r.0 && ch <= r.1 })
     }
     if negated { !hit } else { hit }
 }
 
-priv fn glob_match_single(pat: str, t: [u32]) -> bool {
-    let atoms = parse_glob_atoms(pat)
+priv fn glob_match_single(atoms: [GlobAtom], t: [u32]) -> bool {
     let n = t.len()
     let dp = make_bool_row(n + 1)
     let next = make_bool_row(n + 1)
@@ -269,15 +260,18 @@ priv fn glob_match_single(pat: str, t: [u32]) -> bool {
     dp[n]
 }
 
-priv fn glob_match(pat: str, text: str) -> bool {
-    let t = to_scalars(text)
-    let variants = expand_braces(pat)
-    for v in variants {
-        if glob_match_single(v, t.view_of()) {
-            return true
-        }
+/// A pattern ready for use, with one entry for each choice its braces offer.
+priv fn compile_glob(pat: str) -> Vec<Vec<GlobAtom>> {
+    let out: Vec<Vec<GlobAtom>> = []
+    for v in expand_braces(pat) {
+        out.push(parse_glob_atoms(v))
     }
-    false
+    out
+}
+
+priv fn glob_match(glob: [Vec<GlobAtom>], text: str) -> bool {
+    let t = to_scalars(text)
+    glob.any({ atoms => glob_match_single(atoms.view_of(), t.view_of()) })
 }
 
 priv fn references_dot_segment(s: str) -> bool {
@@ -325,11 +319,7 @@ pub fn run_grep(
     }
     let rel_root = (try { cur.field("path")?.as_str()? }).ok() ?? "."
     let include_hidden = (try { cur.field("include_hidden")?.as_bool()? }).ok() ?? false
-    let root = if rel_root.starts_with("/") {
-        std.path.normalize(rel_root)
-    } else {
-        std.path.normalize(std.path.join(cwd, rel_root))
-    }
+    let root = resolve_path(cwd, rel_root)
     let exists = (try std.sys.Fs.exists(root)).ok() ?? false
     if !exists {
         return sanguine.core.ToolOutput.error("grep: path does not exist: `$root`")
@@ -352,6 +342,9 @@ pub fn run_grep(
         if !(entry.kind is .File) {
             continue
         }
+        if (try std.sys.Fs.stat(entry.path)) is .Ok(st) && st.len > MAX_GREP_FILE_BYTES {
+            continue
+        }
         let bytes_res = try std.sys.Fs.read(entry.path)
         let .Ok(data) = move bytes_res else { continue }
         if data.len() > MAX_GREP_FILE_BYTES || looks_binary(data.view_of()) {
@@ -363,18 +356,22 @@ pub fn run_grep(
             .Err(_) => continue
         }
         let lines = text.split("\n")
+        let vetted = false
         for i in 0..lines.len() {
             if cancel.is_cancelled() {
                 return sanguine.core.ToolOutput.error("grep: cancelled by user")
             }
             let line = lines[i]
             if matcher.is_match(line) {
+                // Asked only about files with a match, since it takes dozens of file lookups.
+                if !vetted && sanguine.core.protected_reason(entry.path, .Read) is .Some(_) { break }
+                vetted = true
                 out.push_str(entry.rel)
                 out.push_byte(':')
                 out.push_u64(i + 1)
                 out.push_byte(':')
                 if line.len() > MAX_GREP_LINE_BYTES {
-                    let cut = utf8_floor_boundary(line, MAX_GREP_LINE_BYTES)
+                    let cut = line.floor_char_boundary(MAX_GREP_LINE_BYTES)
                     out.push_str(line[0..cut])
                     out.push_str("...[truncated]")
                 } else {
@@ -389,7 +386,7 @@ pub fn run_grep(
             }
         }
     }
-    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+    sanguine.core.ToolOutput.text(if hits == 0 { "(no matches)" } else { out.to_str() ?? "" })
 }
 
 pub fn run_find(
@@ -404,11 +401,7 @@ pub fn run_find(
     let pat = (try { cur.field("pattern")?.as_str()? }).ok() ?? "*"
     let rel_root = (try { cur.field("path")?.as_str()? }).ok() ?? "."
     let include_hidden = (try { cur.field("include_hidden")?.as_bool()? }).ok() ?? false
-    let root = if rel_root.starts_with("/") {
-        std.path.normalize(rel_root)
-    } else {
-        std.path.normalize(std.path.join(cwd, rel_root))
-    }
+    let root = resolve_path(cwd, rel_root)
     let exists = (try std.sys.Fs.exists(root)).ok() ?? false
     if !exists {
         return sanguine.core.ToolOutput.error("find: path does not exist: `$root`")
@@ -419,6 +412,7 @@ pub fn run_find(
     opts.hidden = allow_hidden
     let w = walk.Walk.new(opts)
     let out = std.bytes.Bytes.new()
+    let glob = compile_glob(pat)
     let count: u64 = 0
     while w.next() is .Some(entry) {
         if cancel.is_cancelled() {
@@ -427,7 +421,7 @@ pub fn run_find(
         if !(entry.kind is .File) {
             continue
         }
-        if glob_match(pat, entry.name) || glob_match(pat, entry.rel) {
+        if glob_match(glob.view_of(), entry.name) || glob_match(glob.view_of(), entry.rel) {
             out.push_str(entry.rel)
             out.push_byte('\n')
             count += 1
@@ -437,5 +431,5 @@ pub fn run_find(
             }
         }
     }
-    sanguine.core.ToolOutput.text(out.to_str() ?? "")
+    sanguine.core.ToolOutput.text(if count == 0 { "(no matching files)" } else { out.to_str() ?? "" })
 }

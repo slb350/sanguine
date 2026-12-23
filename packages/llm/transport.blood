@@ -1,20 +1,7 @@
 namespace sanguine.llm
 
-priv fn ascii_lower_str(s: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b >= 'A' && b <= 'Z' {
-            out.push_byte(b + 32u8)
-        } else {
-            out.push_byte(b)
-        }
-    }
-    out.to_str() ?? ""
-}
-
 priv fn is_sensitive_header(name: str) -> bool {
-    let low = ascii_lower_str(name.trim())
+    let low = std.text.ascii_lower_str(name.trim())
     low == "authorization"
         || low == "x-api-key"
         || low == "api-key"
@@ -65,7 +52,7 @@ pub struct StreamRequest {
 impl std.Show for StreamRequest {
     fn show(r: StreamRequest, mut s: str) {
         s.push("StreamRequest { url: ")
-        s.push(r.url)
+        s.push(sanguine.core.redact_url_secrets(r.url))
         s.push(", headers: [")
         for i in 0..r.headers.len() {
             if i > 0 { s.push(", ") }
@@ -89,7 +76,10 @@ pub enum StreamEvent {
     RedactedThinking { data: str }
     ToolCallStart { id: str, name: str }
     ToolCallArgsDelta { id: str, delta: str }
-    ToolCallEnd { id: str }
+    /// The current text or thinking block is finished; later deltas start a new one.
+    BlockEnd
+    /// A provider output item to replay verbatim. Also ends the current block.
+    OutputItem { kind: str, item_json: str }
     Usage { usage: sanguine.core.TokenUsage }
     Done { reason: sanguine.core.StopReason }
     Error { kind: str, message: str }
@@ -155,7 +145,10 @@ pub layer LlmTransport.Stub(state: std.sync.Shared<std.sync.Mutex<StubState>>): 
             fail TransportError.Network { message: "stub queue exhausted" }
         }
         if resp.delay_ms > 0 {
-            if (try std.tasks.sleep(std.time.millis(resp.delay_ms.to_i64()))) is .Err(_) {}
+            // Like the real one, it gives up while it waits.
+            if cancel.wait_timeout(resp.delay_ms * 1_000_000) {
+                fail TransportError.Cancelled {}
+            }
             if cancel.is_cancelled() {
                 fail TransportError.Cancelled {}
             }

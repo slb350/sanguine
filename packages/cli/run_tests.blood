@@ -1,0 +1,186 @@
+namespace sanguine.cli.tests
+
+priv fn local_spec(env: str) -> sanguine.llm.ModelSpec {
+    sanguine.llm.ModelSpec {
+        provider: "lan",
+        id: "m",
+        kind: .LocalOpenAi,
+        base_url: "http://192.168.0.9/v1",
+        n_ctx: 32768,
+        max_output_tokens: 8192,
+        supports_images: false,
+        thinking_levels: [.Off],
+        api_key_env: env.clone(),
+    }
+}
+
+test "a local provider sends the key it names and works without one" {
+    let cfg = sanguine.llm.SanguineConfig.default()
+    provide { std.sys.Env.Test, std.sys.Process.Test, sanguine.auth.AuthResolver.Live } {
+        std.sys.Env.Test.set("LAN_KEY", "lan-key")
+        assert sanguine.ext.resolve_provider_key(local_spec("LAN_KEY"), cfg)? == "lan-key"
+        assert sanguine.ext.resolve_provider_key(local_spec(""), cfg)? == ""
+        assert sanguine.ext.resolve_provider_key(local_spec("UNSET_KEY"), cfg)? == ""
+        let cloud = local_spec("UNSET_KEY")
+        cloud.kind = .OpenAiChat
+        assert (try sanguine.ext.resolve_provider_key(cloud, cfg)) is .Err
+    }
+}
+
+test "headless mode says when the reply hit the output limit" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [b"data: {\"choices\":[{\"delta\":{\"content\":\"half an ans\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n".to_vec()] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        EmptyTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("cut", "/w", "/sessions/cut.jsonl", local_spec(""), .Off, .Auto, "")
+        let (code, text) = sanguine.cli.run_print_session_existing(move sess, "go")
+        assert text.contains("half an ans") && text.contains("output limit")
+        assert code == 1u8
+    }
+}
+
+test "a damaged trust entry is reported, not a crash" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-short-hash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let ext = std.path.join(repo, ".sanguine/extensions/x")
+        std.sys.Fs.make_dir_all(ext)?
+        std.sys.write_text(std.path.join(ext, "extension.toml"), "name = \"x\"\ncommand = \"true\"\n")?
+        let store = tmp.join("trusted.json")?
+        sanguine.ext.record_repo_trust(store, repo, "abc")?
+        let res = try sanguine.cli.check_headless_repo_trust(store, repo, false)
+        assert res is .Err(e) && e.message.contains("abc")
+    }
+}
+
+/// Queues four follow-ups every time signals are drained, up to twelve.
+priv layer ChattyHooks(left: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.HookBus {
+    fn fire(_point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        let out: Vec<sanguine.core.ExtensionSignal> = []
+        for i in 0..4u64 {
+            let n = std.sync.Shared.with(left) { a => std.sync.Atomic.load(a, .SeqCst) }
+            if n == 0 { break }
+            std.sync.Shared.with(left) { a => std.sync.Atomic.store(a, n - 1, .SeqCst) }
+            out.push(.FollowUp { text: "f$i" })
+        }
+        out
+    }
+}
+
+test "headless mode doesn't hang when an extension queues many prompts" {
+    let answer = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let scripted: Vec<sanguine.llm.StubResponse> = []
+    for _ in 0..13u64 {
+        scripted.push(sanguine.llm.StubResponse { chunks: [answer.clone()] })
+    }
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move scripted))
+    defer std.sync.Shared.release_mutex(move stub)
+    let left = std.sync.Shared.new_atomic<u64>(12u64)
+    defer std.sync.Shared.release_atomic(move left)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        ChattyHooks(left),
+        sanguine.core.ApprovalGate.AutoAllow,
+        EmptyTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("many", "/w", "/sessions/many.jsonl", local_spec(""), .Off, .Auto, "")
+        let (code, _) = sanguine.cli.run_print_session_existing(move sess, "go")
+        assert code == 0u8
+        assert std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() } == 13
+    }
+}
+
+test "AGENTS.md can't point outside the project" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-agents-md-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo)?
+        std.sys.write_text(tmp.join("secret.txt")?, "OUTSIDE")?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", "../secret.txt", "AGENTS.md"],
+            cwd: repo.clone(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        let sess = sanguine.agent.AgentSession.new("s", repo, "", local_spec(""), .Off, .Auto, "")
+        let warned = sess.load_agents_md()
+        assert warned is .Some(w) && w.contains("outside")
+        assert sess.agents_md is .None
+        std.sys.Fs.remove(std.path.join(repo, "AGENTS.md"))?
+        std.sys.write_text(std.path.join(repo, "AGENTS.md"), "house rules")?
+        assert sess.load_agents_md() is .None
+        assert sess.agents_md == .Some("house rules")
+    }
+}
+
+test "headless mode names the queued prompts that a failed turn left behind" {
+    // The first step answers; the follow-up's request finds nothing to answer it.
+    let answer = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([sanguine.llm.StubResponse { chunks: [move answer] }]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let left = std.sync.Shared.new_atomic<u64>(3u64)
+    defer std.sync.Shared.release_atomic(move left)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        ChattyHooks(left), sanguine.core.ApprovalGate.AutoAllow, EmptyTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("left", "/w", "/sessions/left.jsonl", local_spec(""), .Off, .Auto, "")
+        let (code, out) = sanguine.cli.run_print_session_existing(move sess, "go")
+        assert code == 1u8 && out.contains("[error]")
+        assert out.contains("[not run] queued prompt: f1") && out.contains("[not run] queued prompt: f2")
+    }
+}
+
+/// Why `id` can't be opened, or `""` if it can.
+priv fn lock_refusal(dir: str, id: str) -> str needs { std.sys.Fs } {
+    let res = try sanguine.cli.lock_session(dir, id)
+    match move res {
+        .Ok(l) => {
+            sanguine.cli.SessionLock.release(move l)
+            ""
+        }
+        .Err(e) => e.message
+    }
+}
+
+test "a session can be open only once at a time" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-lock-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("sessions")?
+        let first = sanguine.cli.lock_session(dir, "s1")?
+        // Still running when Sanguine lets go of the session, which it must not hold on to.
+        let spawned = try std.sys.spawn_io(std.sys.Command {
+            program: "sleep", args: ["30"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64,
+        }, std.sys.SpawnOptions.piped())
+        let meanwhile = (lock_refusal(dir, "s1"), lock_refusal(dir, "s2"))
+        sanguine.cli.SessionLock.release(move first)
+        let afterwards = lock_refusal(dir, "s1")
+        let child = (move spawned)?
+        std.sys.IoChild.abort(move child)
+        assert meanwhile.0.contains("session `s1` is open in another Sanguine") && meanwhile.1 == ""
+        assert afterwards == ""
+        assert lock_refusal(dir, "../x").contains("invalid session ID")
+    }
+}

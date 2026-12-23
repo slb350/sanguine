@@ -1,0 +1,208 @@
+namespace sanguine.ext
+
+priv fn write_ext(root: str, name: str, manifest_tail: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, name)
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(
+        std.path.join(dir, "extension.toml"),
+        "name = \"$name\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n$manifest_tail",
+    )?
+    std.sys.write_text(std.path.join(dir, "main.py"), script)?
+}
+
+priv fn big_tool_payload(content_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(content_len + 64)
+    b.push_str("{\"name\":\"write\",\"args\":{\"path\":\"big.txt\",\"content\":\"")
+    for _ in 0..content_len {
+        b.push_byte('x')
+    }
+    b.push_str("\"}}")
+    b.to_str() ?? ""
+}
+
+test "healthy fail-closed guard survives hook payloads far larger than the stdin pipe buffer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-bigpipe-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(
+            exts,
+            "guard",
+            "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+            "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    r = {'tools': []} if m['method'] == 'initialize' else {'action': 'continue'}\n    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n",
+        )?
+        let (host, warns) = sanguine.ext.ExtensionHost.load([exts], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        assert host.fire_hook(.ToolCall, big_tool_payload(400_000), .None) == .Continue
+        assert host.fire_hook(.ToolCall, big_tool_payload(2_000_000), .None) == .Continue
+        assert host.fire_hook(.ToolCall, "{\"name\":\"read\",\"args\":{}}", .None) == .Continue
+    }
+}
+
+test "large host write keeps draining child stdout so both sides never block on full pipes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-duplex-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        // After the first hook reply the child emits ~600 KB of toasts before it reads stdin again.
+        write_ext(
+            exts,
+            "chatty",
+            "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+            "import sys, json\nn = 0\nfor line in sys.stdin:\n    m = json.loads(line)\n    r = {'tools': []} if m['method'] == 'initialize' else {'action': 'continue'}\n    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n    if m['method'] == 'hook.fire':\n        n += 1\n        if n == 1:\n            for i in range(300):\n                print(json.dumps({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'y' * 2000}}), flush=True)\n",
+        )?
+        let (host, warns) = sanguine.ext.ExtensionHost.load([exts], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        assert host.fire_hook(.ToolCall, "{\"name\":\"read\",\"args\":{}}", .None) == .Continue
+        assert host.fire_hook(.ToolCall, big_tool_payload(600_000), .None) == .Continue
+        assert host.drain_callbacks().len() == 300
+    }
+}
+
+test "extension that stops reading stdin is quarantined within its timeout instead of hanging the host" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-deaf-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(
+            exts,
+            "deaf",
+            "timeout_ms = 400\n\n[hooks]\ntool_call = \"fail_open\"\n",
+            "import sys, json, time\nm = json.loads(sys.stdin.readline())\nprint(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': []}}), flush=True)\ntime.sleep(30)\n",
+        )?
+        let (host, warns) = sanguine.ext.ExtensionHost.load([exts], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        let t0 = std.sys.Clock.now()
+        assert host.fire_hook(.ToolCall, big_tool_payload(400_000), .None) == .Continue
+        let first_ms = (std.sys.Clock.now() - t0) / 1_000_000
+        // It must have waited for the slow reader (not declared the pipe broken at once), then given up.
+        assert first_ms >= 300 && first_ms < 5_000
+        let t1 = std.sys.Clock.now()
+        assert host.fire_hook(.ToolCall, "{\"name\":\"read\",\"args\":{}}", .None) == .Continue
+        assert (std.sys.Clock.now() - t1) / 1_000_000 < 100
+    }
+}
+
+test "long non-ASCII stderr from a dying extension is reported without slicing inside a character" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-utf8-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        // 200 two-byte characters plus one ASCII byte: `len - 240` lands inside a character.
+        write_ext(
+            exts,
+            "noisy",
+            "timeout_ms = 3000\n",
+            "import sys, time\nsys.stderr.buffer.write((chr(233) * 200 + 'x').encode())\nsys.stderr.flush()\ntime.sleep(0.3)\n",
+        )?
+        let (host, warns) = sanguine.ext.ExtensionHost.load([exts], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.len() == 1 && warns[0].contains("stderr") && warns[0].contains("éx")
+    }
+}
+
+/// Answers `tool.call` by tool name; everything else gets an empty result.
+priv const ODD_PY: str = "import sys, json, time, socket\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if 'id' not in m:\n        continue\n    name = m.get('params', {}).get('name', '')\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'commands': ['/hang'], 'tools': [\n            {'name': 'huge'}, {'name': 'chatty'}, {'name': 'nap'}, {'name': 'ok'}, {'name': 'ok'},\n            {'name': 'draw', 'schema': {'properties': {}}}, {'name': 'typed', 'schema': {'type': 'object', 'required': ['a']}}]}})\n    elif k == 'command.run':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'hanging'}})\n    elif name == 'huge':\n        sys.stdout.write('{\"jsonrpc\": \"2.0\", \"x\": \"' + 'a' * 5000000)\n        sys.stdout.flush()\n        time.sleep(0.4)\n        sys.stdout.write('b' * 5000000 + '\"}\\n')\n        sys.stdout.flush()\n    elif name == 'nap':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'napping'}})\n        time.sleep(0.3)\n        socket.create_connection(('127.0.0.1', m['params']['args']['port'])).close()\n        time.sleep(1.2)\n    else:\n        if name == 'chatty':\n            print('Debug: {not json')\n        if name == 'draw':\n            send({'jsonrpc': '2.0', 'method': 'ui.set_widget', 'params': {'slot': 'tool_renderer', 'node': {'type': 'text', 'text': 'half'}}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'fine'}})\n"
+
+priv fn call(mut host: ExtensionHost, tool: str, args: str) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    host.call_tool(tool, args, cs.token())
+}
+
+test "oversized replies, stray prints, and odd tool lists cost one call at most, never the extension" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-odd-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "odd", "timeout_ms = 8000\n", ODD_PY)?
+        let (host, warns) = ExtensionHost.load([exts], true)
+        defer ExtensionHost.shutdown(move host)
+        assert warns.len() == 1 && warns[0].contains("schema")
+        let specs = host.tool_specs()
+        assert specs.len() == 6
+        for t in specs {
+            assert t.schema_json.contains("\"type\"")
+        }
+        assert specs[5].schema_json.contains("required")
+
+        let huge = call(mut host, "ext__odd__huge", "{}")
+        assert huge.is_error && huge.first_text().contains("frame limit")
+        assert call(mut host, "ext__odd__ok", "{}").first_text() == "fine"
+        assert call(mut host, "ext__odd__chatty", "{}").first_text() == "fine"
+
+        let _ = host.drain_callbacks()
+        assert call(mut host, "ext__odd__draw", "{}").first_text() == "fine"
+        let _ = host.fire_hook(.ToolResult, "{}", .None)
+        let cbs = host.drain_callbacks()
+        assert cbs.len() == 2 && cbs[1] is .SetWidget { update } && update.slot == .ToolRenderer && update.node is .None
+    }
+}
+
+test "cancelling while a large request is still being sent keeps the extension in step" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-midwrite-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "odd", "timeout_ms = 8000\n", ODD_PY)?
+        let (host, _) = ExtensionHost.load([exts], true)
+        defer ExtensionHost.shutdown(move host)
+        let ui = std.sync.Channel.unbounded<HostCallback>()
+        defer std.sync.Channel.release(move ui)
+        host.attach_ui_sink(ui.sink())
+        let listener = listen_loopback()?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+        let first = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move first)
+        let second = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move second)
+        scope {
+            // `nap` reads nothing for 1.5 s, so the second request can't be sent completely. It
+            // connects to `port` partway through that time.
+            let canceller = fork {
+                let _ = ui.recv_timeout(5_000_000_000u64)
+                first.cancel()
+                await_connection(listener)
+                second.cancel()
+            }
+            assert host.call_tool("ext__odd__nap", "{\"port\":${port}}", first.token()).first_text().contains("cancelled")
+            let big = "{\"blob\":\"${std.text.repeat("z", 1_000_000)}\"}"
+            let t0 = std.sys.Clock.now()
+            assert host.call_tool("ext__odd__ok", big, second.token()).first_text().contains("cancelled")
+            assert std.sys.Clock.now() - t0 < 1_200_000_000
+            let _ = std.tasks.Task.join(move canceller)
+        }
+        assert call(mut host, "ext__odd__ok", "{}").first_text() == "fine"
+    }
+}
+
+test "tool names from different extensions can't collide, and a clash of extension names keeps the guard" {
+    let names: Vec<str> = []
+    for pair in [("a", "b__c"), ("a__b", "c"), ("a_", "b"), ("a", "_b"), ("x.y", "t"), ("x_y", "t")] {
+        names.push(sanitize_tool_identifier("ext", pair.0, pair.1, []))
+    }
+    for i in 0..names.len() {
+        for k in i + 1..names.len() {
+            assert names[i] != names[k]
+        }
+    }
+    assert sanitize_tool_identifier("ext", "demo", "slow", []) == "ext__demo__slow"
+
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-clash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let user = tmp.join("user")?
+        let deny = "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'action': 'deny', 'reason': 'guarded'}}), flush=True)\n"
+        write_ext(repo, "guard", "timeout_ms = 8000\n", ODD_PY)?
+        write_ext(user, "guard", "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n", deny)?
+        let (host, warns) = ExtensionHost.load([repo, user], true)
+        defer ExtensionHost.shutdown(move host)
+        assert warns.len() == 1 && warns[0].contains("two extensions are named `guard`")
+        assert host.fire_hook(.ToolCall, "{\"name\":\"read\",\"args\":{}}", .None) is .Deny { reason: "guarded" }
+    }
+}

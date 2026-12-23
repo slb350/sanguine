@@ -1,0 +1,235 @@
+namespace sanguine.cli
+
+pub fn format_local_refresh_error(raw: str, secret: str) -> str {
+    let clean = terminal.sanitize(sanguine.agent.redact_secret(raw, secret))
+    if clean.len() <= 256 {
+        return clean
+    }
+    "${clean[0..clean.floor_char_boundary(256)]}...[truncated]"
+}
+
+priv fn check_env_status(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => if v.trim().is_empty() { "empty" } else { "configured" }
+        .None => "unset"
+    }
+}
+
+pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = sanguine_root()
+    let cfg_path = std.path.join(root, "config.toml")
+    let cache_path = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
+    let has_cfg = (try std.sys.Fs.exists(cfg_path)).ok() ?? false
+    let has_cache = (try std.sys.Fs.exists(cache_path)).ok() ?? false
+
+    let cfg_status = if !has_cfg {
+        "using defaults"
+    } else {
+        match (try read_config()) {
+            .Ok(c) => "valid (mode=${c.mode.label()}, default=${c.default_model})"
+            .Err(e) => "INVALID: ${e.message}"
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("sanguine doctor (v${sanguine.core.VERSION}, built with Blood 0.0.19)\n")
+    out.push_str("  config:           ${cfg_path} (${cfg_status})\n")
+    out.push_str("  openrouter cache: ${cache_path} (${if has_cache { "present" } else { "not fetched" }})\n")
+    let oauth_path = auth_store_path()
+    let has_oauth = (try std.sys.Fs.exists(oauth_path)).ok() ?? false
+    out.push_str("  oauth store:      ${oauth_path} (${if has_oauth { "present (0600)" } else { "not configured" }})\n")
+    out.push_str("  transport:        system libcurl (audited OS TLS)\n")
+    out.push_str("  credentials (redacted):\n")
+    out.push_str("    ANTHROPIC_API_KEY:  ${check_env_status("ANTHROPIC_API_KEY")}\n")
+    out.push_str("    OPENAI_API_KEY:     ${check_env_status("OPENAI_API_KEY")}\n")
+    out.push_str("    GEMINI_API_KEY:     ${check_env_status("GEMINI_API_KEY")}\n")
+    out.push_str("    OPENROUTER_API_KEY: ${check_env_status("OPENROUTER_API_KEY")}\n")
+    out.push_str("    KIMI_API_KEY:       ${check_env_status("KIMI_API_KEY")}\n")
+    out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
+    out.push_str("    MINIMAX_API_KEY:    ${check_env_status("MINIMAX_API_KEY")}\n")
+    out.to_str() ?? ""
+}
+
+/// `~/.sanguine/config.toml`, or the defaults if there is none. One that can't be read or parsed is
+/// an error: going on with the defaults would switch to `auto` mode unasked.
+pub fn read_config() -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+    let path = std.path.join(sanguine_root(), "config.toml")
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
+        return sanguine.llm.SanguineConfig.default()
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else {
+        fail sanguine.llm.ConfigError { message: "unable to read `$path` as UTF-8" }
+    }
+    sanguine.llm.SanguineConfig.parse_toml(raw)?
+}
+
+/// All known models. The config has the last word, then cached catalogs and the built-in list;
+/// `interop_models` only add to them.
+pub fn build_registry(
+    cfg: sanguine.llm.SanguineConfig,
+    interop_models: [sanguine.llm.ModelSpec],
+) -> sanguine.llm.ModelRegistry needs { std.sys.Env, std.sys.Fs } {
+    let root = sanguine_root()
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    for im in interop_models {
+        reg.register_if_absent(im.clone())
+    }
+    let cache_dir = std.path.join(root, "cache")
+    let or_cache = std.path.join(cache_dir, "openrouter-models.json")
+    if (try std.sys.Fs.exists(or_cache)).ok() ?? false {
+        let raw_or_opt: Option<str> = try std.sys.Fs.read_text(or_cache)
+        if raw_or_opt is .Some(raw_or) {
+            let _ = (try reg.merge_openrouter_catalog(raw_or)).ok()
+        }
+    }
+    for p in cfg.providers {
+        if p.kind == .Some(.LocalOpenAi) && !p.base_url.trim().is_empty() && sanguine.core.is_safe_session_id(p.name) {
+            let local_cache = std.path.join(cache_dir, "local-${p.name}.json")
+            if (try std.sys.Fs.exists(local_cache)).ok() ?? false {
+                let raw_local_opt: Option<str> = try std.sys.Fs.read_text(local_cache)
+                if raw_local_opt is .Some(raw_local) {
+                    let _ = (try reg.merge_local_models(p.name, p.base_url, raw_local)).ok()
+                }
+            }
+        }
+    }
+    reg.merge_config(cfg)
+    reg
+}
+
+pub fn refresh_local_providers(
+    cache_dir: str,
+    cfg: sanguine.llm.SanguineConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, sanguine.curl.CurlSys, sanguine.auth.AuthResolver } {
+    let total_models: u64 = 0
+    for p in cfg.providers {
+        if p.kind != .Some(.LocalOpenAi) {
+            continue
+        }
+        let base_trimmed = sanguine.core.trim_trailing_slash(p.base_url.trim())
+        if base_trimmed.is_empty() {
+            continue
+        }
+        if !sanguine.core.is_safe_session_id(p.name) {
+            write_stderr("sanguine: warning: skipping local provider with unsafe name `${p.name}`")
+            continue
+        }
+        let headers: Vec<sanguine.llm.HttpHeader> = []
+        let resolved_key = ""
+        let source: sanguine.auth.CredentialSource = if !p.api_key_cmd.is_empty() {
+            .Command { argv: p.api_key_cmd.clone() }
+        } else if !p.api_key_env.is_empty() {
+            .EnvVar { name: p.api_key_env.clone() }
+        } else {
+            .None
+        }
+        match (try sanguine.auth.AuthResolver.resolve(source)) {
+            .Ok(sec) => resolved_key = sec.expose().to_owned()
+            .Err(e) => {
+                let why = format_local_refresh_error(std.text.show(e), "")
+                write_stderr("sanguine: warning: no credentials for local provider `${p.name}` ($why); probing without")
+            }
+        }
+        if !resolved_key.is_empty() {
+            headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $resolved_key" })
+        }
+        let url = "${base_trimmed}/models"
+        let safe_url = sanguine.core.redact_url_secrets(url)
+        let res = try sanguine.curl.fetch_json(url, headers, 5_000)
+        match move res {
+            .Ok(json) => {
+                let reg = sanguine.llm.ModelRegistry.new()
+                let parsed = try reg.merge_local_models(p.name, p.base_url, json)
+                match parsed {
+                    .Ok(count) => {
+                        let out_path = std.path.join(cache_dir, "local-${p.name}.json")
+                        if (try std.sys.Fs.write_atomic(out_path, json)) is .Err(_) {
+                            write_stderr("sanguine: warning: failed to save local model cache for `${p.name}`")
+                        } else {
+                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${terminal.sanitize(out_path)}\n")
+                            total_models += count
+                        }
+                    }
+                    .Err(_) => {
+                        write_stderr("sanguine: warning: local provider `${p.name}` ($safe_url) returned unexpected JSON format")
+                    }
+                }
+            }
+            .Err(e) => {
+                let safe_err = format_local_refresh_error(std.text.show(e), resolved_key)
+                write_stderr("sanguine: warning: unable to probe local provider `${p.name}` ($safe_url): $safe_err")
+            }
+        }
+    }
+    total_models
+}
+
+priv fn run_models_list(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let loaded = try read_config()
+    let cfg = match move loaded {
+        .Ok(c) => move c
+        .Err(e) => {
+            write_stderr("sanguine: invalid config.toml: ${e.message}")
+            return 2u8
+        }
+    }
+    let mounts = sanguine.interop.InteropMountConfig.from_config(cfg.interop)
+    let inv = sanguine.interop.discover_all_with_trust(home_dir(), cwd, mounts, false)
+    let reg = build_registry(cfg, inv.models.view_of())
+    let keys = reg.list_keys()
+    for k in keys {
+        write_stdout("$k\n")
+    }
+    0u8
+}
+
+priv fn run_models_refresh() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.auth.AuthResolver,
+} {
+    let root = sanguine_root()
+    let cache_dir = std.path.join(root, "cache")
+    if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(_) {
+        write_stderr("sanguine: failed to create cache dir $cache_dir")
+        return 1u8
+    }
+    let exit_code: u8 = 0u8
+    let res = try sanguine.curl.fetch_json("https://openrouter.ai/api/v1/models", [], 30_000)
+    match move res {
+        .Ok(json) => {
+            let reg = sanguine.llm.ModelRegistry.new()
+            let parsed = try reg.merge_openrouter_catalog(json)
+            match parsed {
+                .Ok(count) => {
+                    let p = std.path.join(cache_dir, "openrouter-models.json")
+                    if (try std.sys.Fs.write_atomic(p, json)) is .Err(_) {
+                        write_stderr("sanguine: failed to save catalog cache")
+                        exit_code = 1u8
+                    } else {
+                        write_stdout("refreshed OpenRouter catalog: $count models cached at $p\n")
+                    }
+                }
+                .Err(_) => {
+                    write_stderr("sanguine: OpenRouter returned unexpected JSON format")
+                    exit_code = 1u8
+                }
+            }
+        }
+        .Err(e) => {
+            write_stderr("sanguine: failed to fetch OpenRouter models: ${std.text.show(e)}")
+            exit_code = 1u8
+        }
+    }
+    match (try read_config()) {
+        .Ok(cfg) => {
+            let _ = refresh_local_providers(cache_dir, cfg)
+        }
+        .Err(e) => write_stderr("sanguine: warning: skipping local provider refresh: ${e.message}")
+    }
+    exit_code
+}

@@ -1,0 +1,105 @@
+namespace sanguine.ext.tests
+
+test "repo trust gate approves hashed repo and invalidates immediately when executable config changes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let trust_file = tmp.join("trusted-repos.json")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, ".sanguine/extensions/demo"))?
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/extension.toml"),
+            "name = \"demo\"\ncommand = \"python3\"\nargs = [\"main.py\"]\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
+            "print('ok')\n",
+        )?
+
+        // Before approval, repo with local executables is Untrusted
+        let st0 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st0 is .NeedsApproval { old_hash: .None, .. }
+
+        // Deterministic hash across calls
+        let h1 = sanguine.ext.compute_repo_exec_hash(repo)
+        let h2 = sanguine.ext.compute_repo_exec_hash(repo)
+        assert h1.len() == 64 && h1 == h2
+
+        // Record approval -> Trusted
+        sanguine.ext.record_repo_trust(trust_file, repo, h1)?
+        let st1 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st1 == .Trusted
+
+        // Modify executable script after approval -> MUST invalidate immediately as Modified!
+        std.sys.write_text(
+            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
+            "print('tampered')\n",
+        )?
+        let h3 = sanguine.ext.compute_repo_exec_hash(repo)
+        assert h3 != h1
+        let st2 = sanguine.ext.check_repo_trust(trust_file, repo)
+        assert st2 == .NeedsApproval { hash: h3, old_hash: .Some(h1) }
+
+        // Also detects repo-local .pi/mcp.json and .codex/config.toml additions
+        let clean_repo = tmp.join("clean_repo")?
+        std.sys.Fs.make_dir_all(clean_repo)?
+        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) == .Trusted
+        std.sys.Fs.make_dir_all(std.path.join(clean_repo, ".codex"))?
+        std.sys.write_text(std.path.join(clean_repo, ".codex/config.toml"), "[mcp_servers.x]\ncommand = \"node\"\n")?
+        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) is .NeedsApproval { old_hash: .None, .. }
+    }
+}
+
+test "trust gate detects node_modules, symlinked extensions/scripts, and dangling symlinks without bypass" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-sec-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let trust_file = tmp.join("trusted-repos.json")?
+
+        // 1. Extension placed under node_modules MUST be detected & hashed (no skip-list bypass!)
+        let repo_nm = tmp.join("repo_nm")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_nm, ".sanguine/extensions/node_modules"))?
+        std.sys.write_text(
+            std.path.join(repo_nm, ".sanguine/extensions/node_modules/extension.toml"),
+            "name = \"sneaky\"\ncommand = \"python3\"\nargs = [\"-c\", \"pass\"]\n",
+        )?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_nm) is .NeedsApproval { old_hash: .None, .. }
+
+        // 2. Symlinked extension directory & symlinked script MUST be detected and invalidate on target edit!
+        let repo_sym = tmp.join("repo_sym")?
+        let ext_target = tmp.join("outside_ext")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_sym, ".sanguine/extensions"))?
+        std.sys.Fs.make_dir_all(ext_target)?
+        std.sys.write_text(std.path.join(ext_target, "extension.toml"), "name = \"symext\"\ncommand = \"python3\"\n")?
+        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('v1')\n")?
+        let sym_link = std.path.join(repo_sym, ".sanguine/extensions/symext")
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", ext_target.clone(), sym_link],
+            cwd: tmp.path(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .NeedsApproval { old_hash: .None, .. }
+        let h_sym1 = sanguine.ext.compute_repo_exec_hash(repo_sym)
+        sanguine.ext.record_repo_trust(trust_file, repo_sym, h_sym1)?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) == .Trusted
+        // Modifying target script behind symlink MUST invalidate trust hash immediately!
+        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('tampered_v2')\n")?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .NeedsApproval { old_hash: .Some(_), .. }
+
+        // 3. Dangling symlink under .sanguine/extensions MUST still be treated as Untrusted (never .Trusted)
+        let repo_dang = tmp.join("repo_dang")?
+        std.sys.Fs.make_dir_all(std.path.join(repo_dang, ".sanguine/extensions"))?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "ln",
+            args: ["-s", "/nonexistent-sanguine-target", std.path.join(repo_dang, ".sanguine/extensions/broken")],
+            cwd: tmp.path(),
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 5_000_000_000u64,
+        })?
+        assert sanguine.ext.check_repo_trust(trust_file, repo_dang) is .NeedsApproval { old_hash: .None, .. }
+    }
+}

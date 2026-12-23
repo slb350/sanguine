@@ -3,21 +3,19 @@ namespace sanguine.interop
 priv fn parse_codex_toml_file(
     path: str,
     source: str,
-    mut models: Vec<sanguine.llm.ModelSpec>,
-    mut mcp_servers: Vec<sanguine.core.McpServerSpec>,
-    mut warnings: Vec<str>,
+    mut inv: InteropInventory,
 ) needs { std.sys.Fs } {
     if !((try std.sys.Fs.exists(path)).ok() ?? false) {
         return
     }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
     let .Some(raw) = move raw_opt else {
-        warnings.push("interop ($source): unable to read `$path`")
+        inv.warnings.push("interop ($source): unable to read `$path`")
         return
     }
     let doc_res = try toml.parse(raw)
     let .Ok(doc) = move doc_res else {
-        warnings.push("interop ($source): malformed TOML in `$path`")
+        inv.warnings.push("interop ($source): malformed TOML in `$path`")
         return
     }
     let top_model = doc.get_str("model") ?? "default"
@@ -29,9 +27,7 @@ priv fn parse_codex_toml_file(
     if doc.get("mcp_servers") is .Some(.Table(entries)) {
         for e in entries {
             let sname = e.key.clone()
-            if e.value.get_bool("enabled") == .Some(false) {
-                continue
-            }
+            let enabled = e.value.get_bool("enabled") != .Some(false)
             let timeout_ms: u64 = if e.value.get_int("tool_timeout_sec") is .Some(s) && s > 0 {
                 s.to_u64() * 1_000u64
             } else if e.value.get_int("startup_timeout_sec") is .Some(s) && s > 0 {
@@ -51,19 +47,17 @@ priv fn parse_codex_toml_file(
                         }
                     }
                 }
-                mcp_servers.push(sanguine.core.McpServerSpec {
+                add_mcp_server(mut inv, sanguine.core.McpServerSpec {
                     name: sname,
                     transport: .StreamableHttp { url, bearer_env, oauth_provider: .None, headers },
                     eager: false,
                     source: source.clone(),
                     timeout_ms,
-                })
+                }, enabled)
             } else if !cmd.is_empty() {
-                let args: Vec<str> = []
-                if e.value.get("args") is .Some(.Array(items)) {
-                    for it in items {
-                        if it is .Str(sv) { args.push(sv.clone()) }
-                    }
+                let args: Vec<str> = match e.value.get("args") {
+                    .Some(v) => sanguine.llm.string_items(v)
+                    .None => []
                 }
                 let env: Vec<(str, str)> = []
                 if e.value.get("env") is .Some(.Table(env_entries)) {
@@ -74,13 +68,13 @@ priv fn parse_codex_toml_file(
                     }
                 }
                 let cwd = e.value.get_str("cwd") ?? ""
-                mcp_servers.push(sanguine.core.McpServerSpec {
+                add_mcp_server(mut inv, sanguine.core.McpServerSpec {
                     name: sname,
                     transport: .Stdio { command: cmd, args, env, cwd },
                     eager: false,
                     source: source.clone(),
                     timeout_ms,
-                })
+                }, enabled)
             }
         }
     }
@@ -95,12 +89,12 @@ priv fn parse_codex_toml_file(
             let wire_api = e.value.get_str("wire_api") ?? ""
             let kind: sanguine.llm.ProviderKind = if wire_api == "responses" {
                 .OpenAiResponses
-            } else if is_local_or_lan_url(base_url) {
+            } else if sanguine.core.is_local_url(base_url) {
                 .LocalOpenAi
             } else {
                 .OpenAiChat
             }
-            models.push(sanguine.llm.ModelSpec {
+            inv.models.push(sanguine.llm.ModelSpec {
                 provider: pname,
                 id: top_model.clone(),
                 kind,
@@ -123,30 +117,12 @@ pub fn discover_codex(
     mut inv: InteropInventory,
 ) needs { std.sys.Fs } {
     if include_repo_exec && !repo_root.is_empty() {
-        parse_codex_toml_file(
-            std.path.join(repo_root, ".codex/config.toml"),
-            "codex-repo",
-            mut inv.models,
-            mut inv.mcp_servers,
-            mut inv.warnings,
-        )
-        let repo_skills = std.path.join(repo_root, ".codex/skills")
-        if (try std.sys.Fs.exists(repo_skills)).ok() ?? false {
-            inv.skill_dirs.push((repo_skills, "codex-repo"))
-        }
+        parse_codex_toml_file(std.path.join(repo_root, ".codex/config.toml"), "codex-repo", mut inv)
+        add_skill_dir(std.path.join(repo_root, ".codex/skills"), "codex-repo", .Some(repo_root.clone()), mut inv)
     }
     let codex_home = std.path.join(home, ".codex")
-    parse_codex_toml_file(
-        std.path.join(codex_home, "config.toml"),
-        "codex",
-        mut inv.models,
-        mut inv.mcp_servers,
-        mut inv.warnings,
-    )
-    let skills_dir = std.path.join(codex_home, "skills")
-    if (try std.sys.Fs.exists(skills_dir)).ok() ?? false {
-        inv.skill_dirs.push((skills_dir, "codex"))
-    }
+    parse_codex_toml_file(std.path.join(codex_home, "config.toml"), "codex", mut inv)
+    add_skill_dir(std.path.join(codex_home, "skills"), "codex", .None, mut inv)
     // Global Codex AGENTS.md is strictly inspect/import-only
     add_inspect_only_file("codex", std.path.join(codex_home, "AGENTS.md"), mut inv.inspect_only_rules)
 }

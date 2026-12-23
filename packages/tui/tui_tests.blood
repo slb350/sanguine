@@ -137,36 +137,72 @@ test "interactive /tree and /model overlays navigate with Up/Down and select on 
     assert st.overlay == .None && res_m is .SwitchModel { selector } && selector == expected_model
 }
 
+priv fn press(mut st: sanguine.tui.AppState, code: u32) -> sanguine.tui.EventOutcome {
+    sanguine.tui.handle_terminal_event(mut st, terminal.Event.Key { code, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+}
+
+test "keys typed as an approval question appears go to the prompt, not into an answer" {
+    let st = sample_state()
+    st.busy = true
+    st.now_ms = 10_000
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{}" })
+    st.now_ms = 10_100
+    assert press(mut st, 'y') == .Redraw
+    assert st.approval is .Some(_) && st.input.text() == "y"
+    // Long after, but there is still text in the prompt.
+    st.now_ms = 60_000
+    assert press(mut st, 'a') == .Redraw && press(mut st, 'n') == .Redraw
+    assert st.approval is .Some(_) && st.input.text() == "yan"
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(120u16, 20u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("clear the prompt to answer")
+    // Sending it as a steer empties the prompt, and then letters answer.
+    assert press(mut st, terminal.KEY_ENTER) == .QueueSteer { text: "yan" }
+    assert press(mut st, 'y') is .Approval { id: 7, decision: .AllowOnce }
+
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{}" })
+    assert press(mut st, terminal.KEY_ESCAPE) is .Approval { id: 7, decision: .Deny { .. } }
+
+    let _ = sanguine.tui.handle_msg(mut st, .OpenTrustModal { hash: "h", reason: "r" })
+    assert press(mut st, 'y') == .Redraw && st.overlay == .RepoTrust && st.input.text() == "y"
+    assert press(mut st, terminal.KEY_ENTER) == .None && st.overlay == .RepoTrust
+    assert press(mut st, terminal.KEY_ESCAPE) == .Redraw
+}
+
 test "manual mode approval banner handles y, a, n, and Esc decisions" {
     let st = sample_state()
-    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "bash", args_preview: "{\"command\":\"ls\"}" })
-    assert st.pending_approval_tool is .Some("bash")
+    st.now_ms = 10_000
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{\"command\":\"ls\"}" })
+    assert st.approval is .Some(q) && q.tool == "bash"
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 20u16)
     let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("Manual Mode Approval Required") && app.text().contains("bash")
 
+    st.now_ms = 20_000
     let r1 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert st.pending_approval_tool is .None && r1 is .Approval { decision: .AllowOnce }
+    assert st.approval is .None && r1 is .Approval { id: 7, decision: .AllowOnce }
 
-    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "write", args_preview: "{}" })
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "write", args_json: "{}" })
+    st.now_ms = 30_000
     let r2 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert r2 is .Approval { decision: .AllowSession }
+    assert r2 is .Approval { id: 7, decision: .AllowSession }
 
-    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { tool_name: "edit", args_preview: "{}" })
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "edit", args_json: "{}" })
+    st.now_ms = 40_000
     let r3 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert r3 is .Approval { decision: .Deny { .. } }
+    assert r3 is .Approval { id: 7, decision: .Deny { .. } }
 }
 
 test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache tokens, UTF-8 tree labels, and tool previews work" {
@@ -224,11 +260,11 @@ test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache
     st.apply_agent_event(.TurnDone { reason: .EndTurn })
     assert st.queued_steers.is_empty() && st.queued_followups.is_empty()
 
-    // Multi-byte UTF-8 label across byte 60 in sync_tree_from_session does not panic
-    let tree = sanguine.core.SessionTree.new()
-    let utf8_msg = std.text.repeat("✓", 30)
-    let _ = tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(utf8_msg) })
-    st.sync_tree_from_session(tree, .None)
+    // A label is cut at 60 bytes, which here falls inside a character.
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    let _ = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("a${std.text.repeat("✓", 30)}") })
+    st.apply_agent_event(.TreeUpdate { rows: sanguine.agent.build_tree_rows(sess) })
     assert st.tree_rows.len() == 1
 }
 
@@ -360,7 +396,7 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
 
     // Wall-clock helper uses real epoch ms under Clock.Live (matching engine timestamps)
     provide { std.sys.Clock.Live } {
-        assert sanguine.agent.wall_now_ms() > 1_700_000_000_000u64
+        assert sanguine.core.wall_ms() > 1_700_000_000_000u64
     }
 }
 
@@ -438,20 +474,22 @@ test "slash commands /reload, /skill:<name>, /interop, and RepoTrust modal y/n d
     st.trust_repo_root = "/work/untrusted"
     st.trust_repo_hash = "abcdef0123456789"
     st.trust_repo_reason = "contains .sanguine/extensions"
+    st.now_ms = 10_000
     let dec_y = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert dec_y == .TrustRepo { approved: true } && st.overlay == .None
+    assert dec_y == .TrustRepo && st.overlay == .None
 
+    st.now_ms = 20_000
     st.overlay = .RepoTrust
     let dec_n = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert dec_n == .TrustRepo { approved: false } && st.overlay == .None
+    assert dec_n == .Redraw && st.overlay == .None
 }
 
 test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput button exists, and Esc dismisses ext modal" {
@@ -471,6 +509,12 @@ test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput b
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
     sanguine.tui.focus_prompt_input(mut app.rt, mut st)
     assert app.text().contains("Run Action") && app.text().contains("TOOL_RENDERER_LINE")
+    // The widget goes away with its tool instead of reappearing under the next one.
+    st.apply_agent_event(.ToolCallEnd { id: "c1", name: "bash", is_error: false, diff_preview: .None })
+    st.active_tool = .Some("grep")
+    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    assert !app.text().contains("TOOL_RENDERER_LINE")
+    st.active_tool = .None
     // Space and Enter MUST NOT activate the AboveInput button when prompt_input is focused!
     assert app.press(32u32, 0u8) is .None
     assert app.press(terminal.KEY_ENTER, 0u8) is .None
@@ -495,5 +539,5 @@ test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput b
         terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS },
         b"",
     )
-    assert esc_out == .DismissExtModal
+    assert esc_out == .DismissExtModal { exts: ["demo"] }
 }

@@ -1,0 +1,266 @@
+namespace sanguine.tui
+
+/// A model that takes this long to say anything.
+priv fn slow_reply(ms: u64) -> sanguine.llm.StubResponse {
+    sanguine.llm.StubResponse { chunks: [std.bytes.of_str(ANSWER)], delay_ms: ms }
+}
+
+test "Esc stops the turn and drops the prompts waiting behind it, but not one typed afterwards" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-esc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let replies: Vec<sanguine.llm.StubResponse> = [slow_reply(20_000)]
+        replies.append_move(answers(3))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "first" } },
+            .UntilAsked { times: 1 },
+            .Do { cmd: .RunTurn { text: "waiting" } },
+            .Esc,
+            .Do { cmd: .RunTurn { text: "afterwards" } },
+            .UntilIdle, .Pause { ms: 300 },
+        ], plain_extras(tmp.path()))?
+        assert cancelled_turns(log) == 1
+        assert log.bodies.len() == 2 && log.bodies[1].contains("afterwards")
+        assert !log.bodies[1].contains("waiting")
+    }
+}
+
+test "quitting while the model is still thinking doesn't wait for it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-quitmid-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let t0 = std.sys.Clock.now()
+        let log = drive(tmp.path(), [slow_reply(20_000)], [
+            .Do { cmd: .RunTurn { text: "go" } }, .UntilAsked { times: 1 },
+        ], plain_extras(tmp.path()))?
+        assert std.sys.Clock.now() - t0 < 5_000_000_000
+        assert log.bodies.len() == 1 && log.session.contains("go")
+    }
+}
+
+test "Esc stops an extension command and leaves the extension loaded" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-escext-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let log = drive(tmp.path(), answers(2), [
+            .Do { cmd: .ExtCommand { cmd: "/hang", args: "" } },
+            .UntilToast { text: "reached" },
+            .Esc,
+            .UntilIdle,
+            .Do { cmd: .ExtCommand { cmd: "/multi", args: "" } },
+            .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert log.msgs.any({ m => m.1 is .SystemLine { text } && text.contains("cancelled") })
+        assert log.bodies.len() == 2 && log.bodies[0].contains("prompt one")
+    }
+}
+
+test "a new model applies to prompts that are still waiting" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-order-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:low")?
+        spec.api_key_env = "GIVEN_KEY"
+        let replies: Vec<sanguine.llm.StubResponse> = [slow_reply(300)]
+        replies.append_move(answers(2))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "one" } },
+            .UntilAsked { times: 1 },
+            .Do { cmd: .RunTurn { text: "two" } },
+            .Do { cmd: .RunTurn { text: "three" } },
+            .Do { cmd: .SwitchModel { spec: move spec, thinking: lvl } },
+            .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        let models: Vec<str> = []
+        for m in log.msgs {
+            if m.1 is .AgentEv { ev } && ev is .TurnStart { model, .. } { models.push(model.clone()) }
+        }
+        assert models == ["zai/glm-5.4:high", "zai/glm-5.4:low", "zai/glm-5.4:low"]
+    }
+}
+
+test "/reload tells the model about an edited skill that is already loaded" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-skill-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("home/.sanguine/skills/tips")?
+        std.sys.Fs.make_dir_all(dir)?
+        let file = std.path.join(dir, "SKILL.md")
+        std.sys.write_text(file, "---\nname: tips\ndescription: d\n---\nFIRST_VERSION\n")?
+        let extras = plain_extras(tmp.path())
+        extras.enable_skills = true
+        extras.trust_repo_root = ""
+        let first = drive(tmp.path(), answers(1), [
+            .Do { cmd: .Reload }, .Do { cmd: .LoadSkill { name: "tips" } }, .Do { cmd: .RunTurn { text: "a" } }, .UntilIdle,
+        ], extras)?
+        assert first.bodies[0].contains("FIRST_VERSION")
+        assert !first.msgs.any({ m => m.1 is .OpenTrustModal { .. } })
+        assert first.session.contains("skill:tips")
+        // A name that isn't there says why nothing happened.
+        let unknown = drive(tmp.path(), [], [.Do { cmd: .LoadSkill { name: "nope" } }, .Pause { ms: 300 }], extras)?
+        assert unknown.msgs.any({ m => m.1 is .StatusNotice { text } && text.contains("no skill `nope`") })
+    }
+}
+
+test "an answer to an earlier question doesn't decide the next one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+        let ui = std.sync.Channel.unbounded<UiMsg>()
+        defer std.sync.Channel.release(move ui)
+        let ui_sink = ui.sink()
+        defer std.sync.Sink.release(move ui_sink)
+        let replies = std.sync.Channel.unbounded<ApprovalAnswer>()
+        defer std.sync.Channel.release(move replies)
+        let jobs = new_job_state()
+        defer release_job_state(move jobs)
+        provide { InteractiveApproval(ui_sink, wch.waker(), replies, jobs) } {
+            // Left over from a question whose asker had given up.
+            let _ = replies.send(ApprovalAnswer { id: 0, decision: .AllowSession })
+            let _ = replies.send(ApprovalAnswer { id: 1, decision: .Deny { reason: "no" } })
+            assert sanguine.core.ApprovalGate.check("bash", "{}") == .Deny { reason: "no" }
+            press_esc(jobs)
+            assert sanguine.core.ApprovalGate.check("bash", "{}") is .Deny { reason } && reason.contains("cancelled")
+        }
+        assert ui.try_recv() is .Ok(first) && first is .RequestApproval { id: 1, .. }
+        assert ui.try_recv() is .Ok(second) && second is .RequestApproval { id: 2, .. }
+        assert ui.try_recv() is .Ok(third) && third == .WithdrawApproval { id: 2 }
+    }
+}
+
+/// An extension with a `/deploy` command and a `turn_end` hook that take a second each, and that
+/// starts slowly if `slow.txt` is there. Writes down what it runs.
+priv const SLOW_PY: str = "import sys, json, time, os\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' not in m: continue\n    what = m['params'].get('command') or m['params'].get('hook') or m['method']\n    open('ran.txt', 'a').write(what + ' ')\n    if what == 'initialize':\n        time.sleep(4 if os.path.exists('slow.txt') else 0)\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'commands': ['/deploy']}})\n        continue\n    time.sleep(1)\n    send({'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'carry on'}})\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'x'}})\n"
+
+priv fn write_slow(root: str, starts_slowly: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "home/.sanguine/extensions/slow")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"slow\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 8000\n\n[hooks]\nturn_end = \"fail_open\"\n")?
+    std.sys.write_text(std.path.join(dir, "main.py"), SLOW_PY)?
+    if starts_slowly {
+        std.sys.write_text(std.path.join(dir, "slow.txt"), "")?
+    }
+    std.path.join(dir, "ran.txt")
+}
+
+priv fn first_ms(l: RunLog, wanted: |UiMsg| -> bool) -> u64 {
+    for (at, m) in l.msgs {
+        if wanted(m) { break at }
+    } else {
+        std.u64.MAX
+    }
+}
+
+test "what Esc overtook is not sent: a typed prompt comes back and an extension command is dropped" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-overtaken-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ran = write_slow(tmp.path(), false)?
+        let log = drive(tmp.path(), [slow_reply(20_000)], [
+            .Do { cmd: .RunTurn { text: "first" } }, .UntilAsked { times: 1 },
+            .Do { cmd: .RunTurn { text: "second" } },
+            .Do { cmd: .ExtCommand { cmd: "/deploy", args: "" } },
+            .Esc, .UntilIdle, .Pause { ms: 1500 },
+        ], plain_extras(tmp.path()))?
+        assert !std.sys.Fs.read_text(ran)?.contains("/deploy")
+        assert log.msgs.any({ m => m.1 == .ReturnPrompt { text: "second" } })
+        // The hook hears that the turn is over, but what it asks for next doesn't undo the `Esc`.
+        assert std.sys.Fs.read_text(ran)?.contains("turn_end")
+        assert log.bodies.len() == 1
+        let st = AppState.new("m", .Auto, sanguine.agent.ContextBudget {}, [], false)
+        st.busy = true
+        for (_, m) in log.msgs {
+            let _ = handle_msg(mut st, m.clone())
+        }
+        assert !st.busy && st.input.text() == "second"
+    }
+}
+
+test "Esc ends the wait for a turn_end hook, before which the UI stays busy" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-hookwait-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = write_slow(tmp.path(), false)?
+        let log = drive(tmp.path(), answers(3), [
+            .Do { cmd: .RunTurn { text: "go" } }, .UntilTurnDone, .Pause { ms: 200 }, .Esc, .UntilIdle, .Pause { ms: 1500 },
+        ], plain_extras(tmp.path()))?
+        let done = first_ms(log, { m => m is .AgentEv { ev } && ev is .TurnDone { .. } })
+        let idle = first_ms(log, { m => m is .WorkerIdle })
+        assert idle >= done + 150 && idle < done + 700
+        assert log.bodies.len() == 1
+    }
+}
+
+test "Esc gives up on extensions that are slow to start in /reload" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-reload-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ran = write_slow(tmp.path(), true)?
+        let log = drive(tmp.path(), answers(1), [
+            .Do { cmd: .Reload }, .Pause { ms: 300 }, .Esc, .UntilIdle, .Do { cmd: .RunTurn { text: "next" } }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        let busy = first_ms(log, { m => m is .WorkerBusy })
+        let idle = first_ms(log, { m => m is .WorkerIdle })
+        assert idle - busy < 2_000
+        assert log.msgs.any({ m => m.1 is .StatusNotice { text } && text.contains("cancelled") })
+        assert log.bodies.len() == 1 && std.sys.Fs.read_text(ran)?.starts_with("initialize")
+    }
+}
+
+test "Esc on a slow MCP server during /reload costs only that server, and gives typed text back" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-reloadmcp-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ran = write_slow(tmp.path(), false)?
+        let stuck = tmp.join("home/stuck.py")?
+        std.sys.write_text(stuck, "import sys, time\nfor line in sys.stdin:\n    time.sleep(60)\n")?
+        std.sys.write_text(
+            tmp.join("home/.sanguine/mcp.json")?,
+            "{\"mcpServers\":{\"stuck\":{\"command\":\"python3\",\"args\":[\"-u\",${std.json.encode(stuck)}],\"eager\":true}}}",
+        )?
+        let extras = plain_extras(tmp.path())
+        extras.enable_mcp = true
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: .Reload }, .Pause { ms: 700 }, .Type { text: "my long question" }, .Esc, .UntilIdle,
+            // Its hook asks for another turn after every turn, so there is no end to wait for.
+            .Do { cmd: .ExtCommand { cmd: "/deploy", args: "" } }, .Pause { ms: 500 },
+        ], extras)?
+        assert log.msgs.any({ m => m.1 is .SystemLine { text } && text.contains("stuck") && text.contains("cancelled") })
+        assert std.sys.Fs.read_text(ran)?.contains("/deploy")
+        assert log.input == "my long question"
+    }
+}
+
+test "Esc gives back the prompts behind the one that is running" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-behind-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let replies: Vec<sanguine.llm.StubResponse> = [slow_reply(300), slow_reply(20_000)]
+        replies.append_move(answers(1))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "one" } }, .UntilAsked { times: 1 },
+            .TypeAhead { text: "two" }, .TypeAhead { text: "three" },
+            .UntilAsked { times: 2 }, .Esc, .UntilIdle, .Pause { ms: 300 },
+        ], plain_extras(tmp.path()))?
+        // The first follow-up had been sent, so only the second comes back.
+        assert log.bodies.len() == 2 && log.bodies[1].contains("two") && !log.bodies[1].contains("three")
+        assert log.input == "three"
+    }
+}
+
+test "Esc stops the running job at once, and a job asked for before it doesn't start" {
+    provide { std.tasks.PoolTasks } {
+        let jobs = new_job_state()
+        defer release_job_state(move jobs)
+        let seen: Vec<bool> = []
+        run_job(jobs, 0) { tok =>
+            seen.push(tok.is_cancelled())
+            press_esc(jobs)
+            seen.push(tok.is_cancelled())
+        }
+        run_job(jobs, 0) { tok => seen.push(tok.is_cancelled()) }
+        run_job(jobs, esc_presses(jobs)) { tok => seen.push(tok.is_cancelled()) }
+        assert seen == [false, true, true, false]
+    }
+}

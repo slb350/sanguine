@@ -1,0 +1,328 @@
+namespace sanguine.agent.context_tests
+
+priv const DONE_TEXT: str = "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {}\n\n"
+
+priv fn tool_step(id: str, name: str, partial_json: str, stop: str) -> str {
+    "event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}\n\nevent: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"SIG_${id}\"}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\nevent: content_block_start\ndata: {\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"${id}\",\"name\":\"${name}\"}}\n\nevent: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":${std.json.encode(partial_json)}}}\n\nevent: content_block_stop\ndata: {\"index\":1}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"${stop}\"},\"usage\":{\"output_tokens\":3}}\n\nevent: message_stop\ndata: {}\n\n"
+}
+
+priv fn replies(scripts: [str]) -> sanguine.llm.StubState {
+    let out: Vec<sanguine.llm.StubResponse> = []
+    for s in scripts {
+        out.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(s)] })
+    }
+    sanguine.llm.StubState.new(move out)
+}
+
+priv struct ToolLog {
+    pub ran: Vec<str> = []
+    pub hooked: Vec<str> = []
+    pub extra_enabled: bool = false
+}
+
+/// Built-ins plus one tool that only appears after `mcp_enable` runs, like a lazy MCP server.
+priv layer GrowingTools(log: std.sync.Shared<std.sync.Mutex<ToolLog>>): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        let out: Vec<sanguine.core.ToolSpec> = [
+            sanguine.core.ToolSpec { name: "write", description: "write a file", schema_json: "{\"type\":\"object\"}", mutating: true },
+            sanguine.core.ToolSpec { name: "mcp_enable", description: "enable", schema_json: "{\"type\":\"object\"}", mutating: false },
+        ]
+        let grown = std.sync.Shared.with_mutex(log) { l => l.extra_enabled }
+        if grown {
+            out.push(sanguine.core.ToolSpec {
+                name: "mcp__x__go",
+                description: "Go somewhere",
+                schema_json: "{\"type\":\"object\",\"properties\":{\"where\":{\"type\":\"string\"}}}",
+                mutating: true,
+            })
+        }
+        out
+    }
+    fn is_mutating(name: str) -> bool {
+        name != "mcp_enable"
+    }
+    fn execute(
+        name: str,
+        args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with_mutex(log) { mut l =>
+            l.ran.push("$name $args_json")
+            if name == "mcp_enable" { l.extra_enabled = true }
+        }
+        sanguine.core.ToolOutput.text("ran $name")
+    }
+}
+
+priv layer RecordingHooks(log: std.sync.Shared<std.sync.Mutex<ToolLog>>): sanguine.core.HookBus {
+    fn fire(point: sanguine.core.HookPoint, payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .ToolCall {
+            std.sync.Shared.with_mutex(log) { mut l => l.hooked.push(payload_json.clone()) }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
+}
+
+priv fn turn(mut sess: sanguine.agent.AgentSession, text: str) -> (sanguine.agent.TurnOutcome, Vec<sanguine.core.AgentEvent>) needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+    defer std.sync.Channel.release(move inbox)
+    let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move ev_ch)
+    let ev_sink = ev_ch.sink()
+    defer std.sync.Sink.release(move ev_sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let outcome = sanguine.agent.run_turn(mut sess, text, inbox, ev_sink, cs.token())
+    let events: Vec<sanguine.core.AgentEvent> = []
+    while ev_ch.try_recv() is .Ok(ev) {
+        events.push(move ev)
+    }
+    (move outcome, move events)
+}
+
+/// Request bodies with cache markers removed, since those aren't content the provider compares.
+priv fn bodies(stub: std.sync.Shared<std.sync.Mutex<sanguine.llm.StubState>>) -> Vec<str> {
+    let out: Vec<str> = []
+    std.sync.Shared.with_mutex(stub) { s =>
+        for r in s.seen_requests {
+            out.push(std.text.replace(r.body, ",\"cache_control\":{\"type\":\"ephemeral\"}", ""))
+        }
+    }
+    out
+}
+
+/// True when `later` only adds messages after everything `earlier` sent.
+priv fn extends(earlier: str, later: str) -> bool {
+    later.starts_with(earlier[0..earlier.len() - 2])
+}
+
+priv fn opus_session(id: str) -> sanguine.agent.AgentSession fails { sanguine.llm.ModelError } {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    sanguine.agent.AgentSession.new(id, "/w", "/sessions/${id}.jsonl", move spec, lvl, .Auto, "")
+}
+
+test "tools enabled mid-turn leave system and tools untouched, and every signed block is replayed" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([
+        tool_step("tu_1", "mcp_enable", "{\"server\":\"x\"}", "tool_use"),
+        tool_step("tu_2", "call_tool", "{\"name\":\"mcp__x__go\",\"arguments\":{\"where\":\"home\"}}", "tool_use"),
+        DONE_TEXT,
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_grow")?
+        let (outcome, events) = turn(mut sess, "go home")
+        assert outcome == .Completed
+        let b = bodies(stub)
+        assert b.len() == 3 && extends(b[0], b[1]) && extends(b[1], b[2])
+        // The new tool is described in an appended message, with its schema, not in `tools`.
+        assert !b[0].contains("mcp__x__go") && b[1].contains("mcp__x__go") && b[1].contains("Go somewhere")
+        // Thinking whose text is hidden still carries its signature back.
+        assert b[1].contains("{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"SIG_tu_1\"}")
+        assert b[2].contains("SIG_tu_1") && b[2].contains("SIG_tu_2")
+
+        // The dispatcher is invisible to everything that enforces policy: hooks, tools, and the UI see the real call.
+        let (ran, hooked) = std.sync.Shared.with_mutex(log) { l => (l.ran.clone(), l.hooked.clone()) }
+        assert ran == ["mcp_enable {\"server\":\"x\"}", "mcp__x__go {\"where\":\"home\"}"]
+        assert hooked[1] == "{\"name\":\"mcp__x__go\",\"args\":{\"where\":\"home\"}}"
+        let shown = events.any({ ev => ev is .ToolCallStart { id: "tu_2", name: "mcp__x__go", .. } })
+        assert shown
+    }
+}
+
+test "call_tool cannot bypass manual mode approval" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([
+        tool_step("tu_1", "call_tool", "{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a\\\"}\"}", "tool_use"),
+        tool_step("tu_2", "call_tool", "{\"name\":\"call_tool\",\"arguments\":{}}", "tool_use"),
+        DONE_TEXT,
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.DenyManual, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_manual")?
+        sess.set_mode(.Manual, 1u64)
+        let (outcome, _) = turn(mut sess, "write it")
+        assert outcome == .Completed
+        let (ran, hooked) = std.sync.Shared.with_mutex(log) { l => (l.ran.clone(), l.hooked.clone()) }
+        assert ran.is_empty()
+        // Arguments passed as a JSON string are accepted; the nested dispatcher call never reaches hooks.
+        assert hooked == ["{\"name\":\"write\",\"args\":{\"path\":\"a\"}}"]
+        assert bodies(stub)[1].contains("manual mode denied mutating tool: write")
+    }
+}
+
+test "tool calls with cut-off or malformed arguments are reported to the model, never run" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([
+        tool_step("tu_1", "write", "{\"path\":\"a\",\"content\":\"half of", "max_tokens"),
+        tool_step("tu_2", "write", "[1,2]", "tool_use"),
+        DONE_TEXT,
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_cut")?
+        let (outcome, _) = turn(mut sess, "write a big file")
+        assert outcome == .Completed
+        let nothing_ran = std.sync.Shared.with_mutex(log) { l => l.ran.is_empty() && l.hooked.is_empty() }
+        assert nothing_ran
+        let b = bodies(stub)
+        assert b[1].contains("cut off by the model's output limit") && b[2].contains("not a JSON object")
+    }
+}
+
+test "skills, SDD mode, and edited AGENTS.md are appended across turns and a resume" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([
+        tool_step("tu_1", "write", "{}", "tool_use"), DONE_TEXT, DONE_TEXT, DONE_TEXT,
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_resume")?
+        sess.agents_md = .Some("RULES_V1")
+        assert turn(mut sess, "first").0 == .Completed
+
+        assert sess.add_loaded_skill("sanguine", "SKILL_BODY_42", 5u64)
+        assert !sess.add_loaded_skill("sanguine", "SKILL_BODY_42", 6u64)
+        sess.set_mode(.Sdd, 7u64)
+        assert turn(mut sess, "second").0 == .Completed
+
+        // Resume in a new process: only the session file survives, and AGENTS.md has changed.
+        let resumed = opus_session("s_resume")?
+        resumed.agents_md = .Some("RULES_V2")
+        let loaded = sanguine.core.SessionTree.from_jsonl(std.sys.Fs.read_text("/sessions/s_resume.jsonl")?)?
+        resumed.tree = move loaded.tree
+        resumed.active_leaf = resumed.tree.last_id()
+        assert turn(mut resumed, "third").0 == .Completed
+
+        let b = bodies(stub)
+        assert b.len() == 4
+        for i in 1..b.len() {
+            assert extends(b[i - 1], b[i])
+        }
+        assert b[0].contains("RULES_V1") && !b[1].contains("SKILL_BODY_42")
+        assert b[2].contains("SKILL_BODY_42") && b[2].contains("Mode: SDD") && !b[2].contains("RULES_V2")
+        // The resumed session is in auto mode, so SDD is switched off again and the skill stays.
+        assert b[3].contains("RULES_V2") && b[3].contains("SDD mode is off") && b[3].split("SKILL_BODY_42").len() == 2
+    }
+}
+
+test "sessions saved before prompts were frozen drop thinking that can no longer be verified" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([DONE_TEXT]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_old")?
+        let u = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("old question") })
+        let a = sess.tree.append(.Some(u), 2u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Assistant,
+                blocks: [.Thinking { text: "", signature: .Some("OLD_SIG") }, .Text { text: "old answer" }],
+            },
+        })
+        sess.active_leaf = .Some(a)
+        assert turn(mut sess, "new question").0 == .Completed
+        let b = bodies(stub)
+        assert b[0].contains("old answer") && !b[0].contains("OLD_SIG")
+    }
+}
+
+test "a skill loaded on one branch does not follow the user to another" {
+    let sess = opus_session("s_branch")?
+    let root = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("root") })
+    sess.active_leaf = .Some(root.clone())
+    let _ = sess.sync_context([], 2u64)
+    let _ = sess.add_loaded_skill("a", "ONLY_ON_A", 3u64)
+    let (on_a, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 128_000)
+    assert std.text.show(on_a).contains("ONLY_ON_A")
+    assert sess.switch_branch(root)
+    let _ = sess.sync_context([], 4u64)
+    let (on_b, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 128_000)
+    assert !std.text.show(on_b).contains("ONLY_ON_A")
+}
+
+test "blocks around a tool call keep their order, and blank text is left out" {
+    let script = std.text.join([
+        "event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"one\"}}\n\nevent: content_block_stop\ndata: {\"index\":0}\n\n",
+        "event: content_block_delta\ndata: {\"index\":1,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"S1\"}}\n\nevent: content_block_stop\ndata: {\"index\":1}\n\n",
+        "event: content_block_delta\ndata: {\"index\":2,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"S2\"}}\n\nevent: content_block_stop\ndata: {\"index\":2}\n\n",
+        "event: content_block_start\ndata: {\"index\":3,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_1\",\"name\":\"read\"}}\n\nevent: content_block_delta\ndata: {\"index\":3,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\nevent: content_block_stop\ndata: {\"index\":3}\n\n",
+        "event: content_block_delta\ndata: {\"index\":4,\"delta\":{\"type\":\"text_delta\",\"text\":\"two\"}}\n\nevent: content_block_stop\ndata: {\"index\":4}\n\n",
+        "event: content_block_delta\ndata: {\"index\":5,\"delta\":{\"type\":\"text_delta\",\"text\":\"\\n\\n\"}}\n\nevent: message_delta\ndata: {\"delta\":{\"stop_reason\":\"tool_use\"}}\n\nevent: message_stop\ndata: {}\n\n",
+    ], "")
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let stub = std.sync.Shared.new_mutex(replies([script, DONE_TEXT]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = opus_session("s_order")?
+        assert turn(mut sess, "hi").0 == .Completed
+        let said: Vec<sanguine.core.Message> = []
+        for e in sess.active_branch() {
+            if e.kind is .Message { msg } && msg.role == .Assistant { said.push(msg.clone()) }
+        }
+        assert said.len() == 2 && said[0].blocks == [
+            .Text { text: "one" },
+            .Thinking { text: "", signature: .Some("S1") },
+            .Thinking { text: "", signature: .Some("S2") },
+            .ToolUse { id: "tu_1", name: "read", args_json: "{}" },
+            .Text { text: "two" },
+        ]
+    }
+}
+
+test "a cut-off call is recognised with a signature after it" {
+    let log = std.sync.Shared.new_mutex(ToolLog {})
+    defer std.sync.Shared.release_mutex(move log)
+    let half = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}},\"function\":{\"name\":\"write\",\"arguments\":\"\"}}]},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"
+    let done = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(replies([half, done]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        RecordingHooks(log), sanguine.core.ApprovalGate.AutoAllow, GrowingTools(log), sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_cut2", "/w", "", move spec, lvl, .Auto, "")
+        assert turn(mut sess, "write a big file").0 == .Completed
+        assert std.sync.Shared.with_mutex(log) { l => l.ran.is_empty() }
+        assert bodies(stub)[1].contains("cut off by the model's output limit")
+    }
+}

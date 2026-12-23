@@ -31,12 +31,17 @@ Run:
 3. Implement newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (copy `extensions/examples/hello-widget-python/main.py` as a starter).
    - Always flush `stdout` after every line (`flush=True`).
    - Write debug logs strictly to `stderr`, never `stdout`.
-   - Use `ui.set_widget` notifications to render `status_item`, `above_input`, `below_transcript`, or `modal` widgets.
+   - Give every tool a `schema` with `"type": "object"`. Other schemas are ignored.
+   - Answer every request that has an `id`, including `ui.event` with `kind: "dismiss"`, which reports that the user closed your modal.
+   - Use `ui.set_widget` notifications to render `status_item`, `above_input`, `below_transcript`, `modal`, or `tool_renderer` widgets. They appear while your tool is still running.
+   - Keep reading `stdin` while you work, and stop on `$/cancelRequest` (the user pressed `Esc`).
+   - Answer hooks with an `action`: `continue`, `deny`, or `rewrite_args`. Anything else counts as a failure, and a `fail_closed` hook then denies.
+   - Keep data that changes outside the repository. Files in a repo-local extension are part of what the user approved, so a changed one asks for approval again.
    - Persist branch-scoped state via `session.append_state` and handle `state.restore` on `/tree` and `/reload`.
 4. Run `/reload` inside Sanguine to hot-restart extensions and replay active-branch state without restarting your session.
 
 ## Authoring a Lazy Markdown Skill
-1. Create `~/.sanguine/skills/<name>/SKILL.md` (or `<repo>/.sanguine/skills/<name>/SKILL.md`).
+1. Create `~/.sanguine/skills/<name>/SKILL.md` (or `<repo>/.sanguine/skills/<name>/SKILL.md`, or `<repo>/skills/<name>/SKILL.md`).
 2. Start with YAML frontmatter:
    ```markdown
    ---
@@ -49,7 +54,9 @@ Run:
 3. Sanguine indexes ONLY `name`, `description`, and `path` on Turn 1; full bodies load on demand via `load_skill` or `/skill:<name>`.
 
 ## Adding Lazy MCP Servers (including CUA)
-- Add servers under `mcpServers` in `~/.sanguine/mcp.json` (stdio `command`/`args`/`env` or Streamable HTTP `url`/`bearerEnv`/`oauthProvider`).
+- Add servers under `mcpServers` in `~/.sanguine/mcp.json`: stdio with `command`, `args`, `env`, and `cwd`, or Streamable HTTP with `url`, `headers`, `bearerEnv`, and `oauthProvider`. Both take `timeoutMs`, and `"eager": true` connects at startup.
+- For `"oauthProvider": "<name>"`, list the server's host in `allowed_hosts` under `[oauth.<name>]` in `config.toml`. Tokens are not sent to any other host, except to a server on this computer.
+- After a call to a server has failed, `mcp_enable` connects to it again.
 - MCP servers remain lazy (zero schemas injected on Turn 1) until discovered via `mcp_search` and connected via `mcp_enable`.
 - Base64 PNG/JPEG/WebP image outputs (e.g., `cua-driver` desktop screenshots) are automatically validated, stored in `ArtifactStore`, and hydrated as multimodal `ContentBlock.Image`.
 

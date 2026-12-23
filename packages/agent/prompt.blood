@@ -18,30 +18,33 @@ pub fn ContextBudget.percent_used(b: ContextBudget) -> u64 {
     if pct > 100 { 100 } else { pct }
 }
 
-pub fn ContextBudget.remaining(b: ContextBudget) -> u64 {
-    if b.n_ctx > b.total_tokens {
-        b.n_ctx - b.total_tokens
-    } else {
-        1024
-    }
-}
-
 priv fn approx_tokens(text: str) -> u64 {
     (text.len() + 3) / 4
 }
 
 pub fn default_base_prompt() -> str {
-    "You are Sanguine, a fast, inspectable terminal coding agent written in Blood.\nBe direct, verify changes by running tests, and keep edits minimal and precise."
+    "You are Sanguine, a fast, inspectable terminal coding agent written in Blood.\nBe direct, verify changes by running tests, and keep edits minimal and precise.\nUser messages may contain <context-update> blocks. Sanguine adds them when your instructions, mode, skills, or tools change; a later block replaces earlier information about the same thing."
 }
 
 priv fn sdd_mode_addendum() -> str {
-    "\n\n## Mode: SDD (Spec-Driven Development + Software Factory)\nOperate spec-first: confirm requirements and acceptance criteria before writing code, break work into small independently testable tasks, enforce RED-GREEN TDD, and coordinate isolated worker and independent reviewer harnesses before committing."
+    "## Mode: SDD (Spec-Driven Development + Software Factory)\nOperate spec-first: confirm requirements and acceptance criteria before writing code, break work into small independently testable tasks, enforce RED-GREEN TDD, and coordinate isolated worker and independent reviewer harnesses before committing."
 }
 
 priv fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
     match b {
         .Text { text } => (approx_tokens(text), 0)
-        .Thinking { text, .. } => (approx_tokens(text), 0)
+        .Thinking { text, signature } => {
+            // The signature holds the full reasoning, encrypted, and is billed as input when replayed.
+            let sealed = match signature {
+                .Some(sig) => approx_tokens(sig)
+                .None => 0
+            }
+            (approx_tokens(text) + sealed, 0)
+        }
+        .ProviderItem { kind, item_json, .. } => {
+            // `message` items repeat the text block beside them.
+            (if kind == "reasoning" { approx_tokens(item_json) } else { 0 }, 0)
+        }
         .RedactedThinking { data } => (approx_tokens(data), 0)
         .ToolUse { name, args_json, .. } => (approx_tokens(name) + approx_tokens(args_json) + 12, 0)
         .ToolResult { content, .. } => {
@@ -64,79 +67,141 @@ priv fn estimate_block_tokens(b: sanguine.core.ContentBlock) -> (u64, u64) {
     }
 }
 
-@derive(Eq, Show)
-pub struct PromptExtras {
-    pub lazy_skill_index: str = ""
-    pub lazy_mcp_index: str = ""
-    pub loaded_skills: Vec<(str, str)> = []
+/// Renders the system prompt once per branch; `AgentSession.sync_context` freezes the result.
+priv fn render_system(s: AgentSession) -> str {
+    let sys = std.bytes.Bytes.new()
+    sys.push_str(default_base_prompt())
+    if s.agents_md is .Some(am) && !am.trim().is_empty() {
+        sys.push_str("\n\n## Project Instructions (AGENTS.md)\n${am}")
+    }
+    if !s.lazy_skill_index.trim().is_empty() {
+        sys.push_str("\n\n${s.lazy_skill_index}")
+    }
+    if !s.lazy_mcp_index.trim().is_empty() {
+        sys.push_str("\n\n${s.lazy_mcp_index}")
+    }
+    if s.mode == .Sdd {
+        sys.push_str("\n\n${sdd_mode_addendum()}")
+    }
+    sys.to_str() ?? ""
 }
 
-/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch,
-/// placing static lazy skill & MCP indexes in the Turn-1 prefix before dynamic history.
-pub fn build_prompt_with_extras(
-    base_prompt: str,
-    agents_md: Option<str>,
-    extras: PromptExtras,
-    tools: [sanguine.core.ToolSpec],
-    branch: [sanguine.core.SessionEntry],
-    mode: sanguine.core.ExecutionMode,
-    n_ctx: u64,
-) -> (sanguine.llm.ChatRequest, ContextBudget) {
-    let sys = std.bytes.Bytes.new()
-    sys.push_str(base_prompt)
-    if agents_md is .Some(am) {
-        if !am.trim().is_empty() {
-            sys.push_str("\n\n## Project Instructions (AGENTS.md)\n")
-            sys.push_str(am)
+/// `blocks` without empty text, which providers reject. Tool output is never left empty altogether.
+priv fn output_blocks(blocks: [sanguine.core.ContentBlock]) -> Vec<sanguine.core.ContentBlock> {
+    let out: Vec<sanguine.core.ContentBlock> = []
+    for b in blocks {
+        if b is .Text { text } && text.is_empty() { continue }
+        out.push(b.clone())
+    }
+    if out.is_empty() {
+        out.push(.Text { text: "(no output)" })
+    }
+    out
+}
+
+/// Copies `msg` as it goes into a request: without empty text, and without reasoning when that is
+/// bound to a prefix this branch no longer sends. Everything else stays exactly as recorded, since
+/// Anthropic refuses reasoning whose earlier messages changed in any way.
+priv fn sendable(msg: sanguine.core.Message, keep_reasoning: bool) -> sanguine.core.Message {
+    let kept: Vec<sanguine.core.ContentBlock> = []
+    for b in msg.blocks {
+        match b {
+            .Text { text } => if !text.is_empty() { kept.push(b.clone()) }
+            .ToolResult { tool_use_id, content, is_error } => kept.push(.ToolResult {
+                tool_use_id: tool_use_id.clone(),
+                content: output_blocks(content.view_of()),
+                is_error,
+            })
+            // OpenAI refuses an output item whose reasoning is missing. The text and tool calls it
+            // stands for are blocks of their own and are sent without it.
+            .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => if keep_reasoning {
+                kept.push(b.clone())
+            }
+            _ => kept.push(b.clone())
         }
     }
-    if !extras.lazy_skill_index.trim().is_empty() {
-        sys.push_str("\n\n")
-        sys.push_str(extras.lazy_skill_index)
-    }
-    if !extras.lazy_mcp_index.trim().is_empty() {
-        sys.push_str("\n\n")
-        sys.push_str(extras.lazy_mcp_index)
-    }
-    if mode == .Sdd {
-        sys.push_str(sdd_mode_addendum())
-    }
-    if !extras.loaded_skills.is_empty() {
-        sys.push_str("\n\n# Loaded Skills (Dynamic Tail)\n")
-        for pair in extras.loaded_skills {
-            sys.push_str("\n## Skill: ")
-            sys.push_str(pair.0)
-            sys.push_byte('\n')
-            sys.push_str(pair.1)
-            if !pair.1.ends_with("\n") {
-                sys.push_byte('\n')
+    sanguine.core.Message { role: msg.role, blocks: move kept }
+}
+
+/// Gives every tool call a result. A session that was killed while a tool ran, or a `/tree` jump to
+/// a tool call, leaves calls unanswered, and providers reject every later request on such a branch.
+priv fn answer_open_calls(move msgs: Vec<sanguine.core.Message>) -> Vec<sanguine.core.Message> {
+    let out: Vec<sanguine.core.Message> = []
+    let open: Vec<str> = []
+    for m in move msgs {
+        let answers = m.role == .Tool
+        if answers {
+            for b in m.blocks {
+                if b is .ToolResult { tool_use_id, .. } {
+                    open.retain({ id => id != tool_use_id })
+                }
             }
         }
+        if !open.is_empty() {
+            let missing: Vec<sanguine.core.ContentBlock> = []
+            for id in open {
+                missing.push(tool_result(id, "interrupted before it finished; it may have run partly or not at all", true))
+            }
+            open = []
+            if answers {
+                m.blocks.append_move(move missing)
+            } else {
+                out.push(sanguine.core.Message { role: .Tool, blocks: move missing })
+            }
+        }
+        for b in m.blocks {
+            if b is .ToolUse { id, .. } { open.push(id.clone()) }
+        }
+        out.push(move m)
     }
-    let system_str = sys.to_str() ?? ""
-    let sys_tok = approx_tokens(system_str)
+    out
+}
 
-    let tool_vec: Vec<sanguine.core.ToolSpec> = []
-    let tools_tok: u64 = 0
-    for t in tools {
-        tools_tok += approx_tokens(t.name) + approx_tokens(t.description) + approx_tokens(t.schema_json) + 16
-        tool_vec.push(t.clone())
+/// Builds the provider request and its token budget from what the branch recorded, so the same
+/// branch always produces the same bytes. Call `AgentSession.sync_context` first.
+pub fn build_request(
+    branch: [sanguine.core.SessionEntry],
+    n_ctx: u64,
+) -> (sanguine.llm.ChatRequest, ContextBudget) {
+    let system: str = ""
+    let tools: Vec<sanguine.core.ToolSpec> = []
+    let prefix_at: u64 = 0
+    for i in 0..branch.len() {
+        if branch[i].kind is .PromptPrefix { system: sys, tools: ts, .. } {
+            system = sys.clone()
+            tools = ts.clone()
+            prefix_at = i
+        }
     }
 
     let msgs: Vec<sanguine.core.Message> = []
-    let hist_tok: u64 = 0
-    let img_tok: u64 = 0
-    for e in branch {
-        if e.kind is .Message { msg } {
-            for b in msg.blocks {
-                let (bt, bi) = estimate_block_tokens(b)
-                hist_tok += bt
-                img_tok += bi
+    for i in 0..branch.len() {
+        match branch[i].kind {
+            .Message { msg } => {
+                let m = sendable(msg, i >= prefix_at)
+                if !m.blocks.is_empty() { msgs.push(move m) }
             }
-            msgs.push(msg.clone())
+            .ContextUpdate { text, .. } => msgs.push(sanguine.core.Message.user_text(text))
+            _ => {}
         }
     }
 
+    msgs = answer_open_calls(move msgs)
+
+    let sys_tok = approx_tokens(system)
+    let tools_tok: u64 = 0
+    for t in tools {
+        tools_tok += approx_tokens(t.name) + approx_tokens(t.description) + approx_tokens(t.schema_json) + 16
+    }
+    let hist_tok: u64 = 0
+    let img_tok: u64 = 0
+    for m in msgs {
+        for b in m.blocks {
+            let (bt, bi) = estimate_block_tokens(b)
+            hist_tok += bt
+            img_tok += bi
+        }
+    }
     let budget = ContextBudget {
         system_tokens: sys_tok,
         tools_tokens: tools_tok,
@@ -145,22 +210,5 @@ pub fn build_prompt_with_extras(
         total_tokens: sys_tok + tools_tok + hist_tok + img_tok,
         n_ctx,
     }
-    let req = sanguine.llm.ChatRequest {
-        system: system_str,
-        messages: move msgs,
-        tools: move tool_vec,
-    }
-    (move req, budget)
-}
-
-/// Builds a cache-stable `ChatRequest` and live `ContextBudget` from the active branch.
-pub fn build_prompt(
-    base_prompt: str,
-    agents_md: Option<str>,
-    tools: [sanguine.core.ToolSpec],
-    branch: [sanguine.core.SessionEntry],
-    mode: sanguine.core.ExecutionMode,
-    n_ctx: u64,
-) -> (sanguine.llm.ChatRequest, ContextBudget) {
-    build_prompt_with_extras(base_prompt, agents_md, PromptExtras {}, tools, branch, mode, n_ctx)
+    (sanguine.llm.ChatRequest { system, messages: move msgs, tools: move tools }, budget)
 }

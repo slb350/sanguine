@@ -1,8 +1,6 @@
 namespace sanguine.llm
 
 pub const MAX_SSE_EVENT_BYTES: u64 = 4_194_304
-priv const SSE_OVERFLOW_DATA: str = "{\"type\":\"error\",\"error\":{\"type\":\"sse_overflow\",\"message\":\"SSE event exceeded 4 MiB cap\"}}"
-
 @derive(Eq, Show)
 pub struct SseEvent {
     pub event_type: str
@@ -11,8 +9,9 @@ pub struct SseEvent {
 
 /// Incremental WHATWG-compliant SSE parser operating over arbitrary byte chunks.
 /// Handles leading UTF-8 BOM, split UTF-8 sequences, CR/LF/CRLF line endings,
-/// `: comment` lines, multi-line `data:`, lossy UTF-8 decoding, and a 4 MiB event cap.
+/// `: comment` lines, multi-line `data:`, lossy UTF-8 decoding, and a cap on the size of one event.
 pub struct SseParser {
+    priv max_event_bytes: u64
     priv line_buf: std.bytes.Bytes
     priv event_type: str
     priv data_buf: std.bytes.Bytes
@@ -24,7 +23,12 @@ pub struct SseParser {
 }
 
 pub fn SseParser.new() -> SseParser {
+    SseParser.with_limit(MAX_SSE_EVENT_BYTES)
+}
+
+pub fn SseParser.with_limit(max_event_bytes: u64) -> SseParser {
     SseParser {
+        max_event_bytes,
         line_buf: std.bytes.Bytes.new(),
         event_type: "message",
         data_buf: std.bytes.Bytes.new(),
@@ -50,7 +54,7 @@ priv fn SseParser.trigger_overflow(mut p: SseParser, mut out: Vec<SseEvent>, lin
     p.discard_line_empty = line_empty
     out.push(SseEvent {
         event_type: "error",
-        data: SSE_OVERFLOW_DATA,
+        data: "{\"type\":\"error\",\"error\":{\"type\":\"sse_overflow\",\"message\":\"SSE event exceeded ${p.max_event_bytes / 1_048_576} MiB cap\"}}",
     })
 }
 
@@ -100,14 +104,14 @@ priv fn SseParser.process_line(mut p: SseParser, mut out: Vec<SseEvent>) {
         } else {
             let ev = std.text.from_utf8_lossy(val_bytes)
             p.event_type = if ev.is_empty() { "message" } else { ev }
-            if p.buffered_bytes() > MAX_SSE_EVENT_BYTES {
+            if p.buffered_bytes() > p.max_event_bytes {
                 p.trigger_overflow(mut out, true)
                 return
             }
         }
     } else if field == "data" {
         let extra = if p.has_data { 1u64 } else { 0u64 }
-        if p.data_buf.len() + extra + val_bytes.len() > MAX_SSE_EVENT_BYTES {
+        if p.data_buf.len() + extra + val_bytes.len() > p.max_event_bytes {
             p.trigger_overflow(mut out, true)
             return
         }
@@ -149,7 +153,7 @@ priv fn SseParser.feed_content_byte(mut p: SseParser, b: u8, mut out: Vec<SseEve
         p.process_line(mut out)
         p.line_buf.clear()
     } else {
-        if p.buffered_bytes() >= MAX_SSE_EVENT_BYTES {
+        if p.buffered_bytes() >= p.max_event_bytes {
             p.trigger_overflow(mut out, false)
             return
         }

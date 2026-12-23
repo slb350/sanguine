@@ -1,0 +1,30 @@
+namespace sanguine.llm
+
+/// Pure helper extracting `chatgpt_account_id` from an OpenAI OAuth JWT payload.
+pub fn extract_jwt_chatgpt_account_id(jwt: str) -> Option<str> {
+    let parts = jwt.split(".")
+    if parts.len() < 2 {
+        return .None
+    }
+    let raw_seg = std.bytes.of_str(parts[1])
+    let decoded = match (try std.enc.base64_decode_vec(raw_seg.view_of(), .UrlNoPad)).ok() {
+        .Some(b) => b
+        .None => match (try std.enc.base64_decode_vec(raw_seg.view_of(), .Url)).ok() {
+            .Some(b) => b
+            .None => return .None
+        }
+    }
+    let json = std.text.from_utf8_lossy(decoded.view_of())
+    let cur = std.json.Cursor.new(json)
+    if (try { cur.field("https://api.openai.com/auth")?.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
+        if !aid.is_empty() {
+            return .Some(aid)
+        }
+    }
+    if (try { cur.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
+        if !aid.is_empty() {
+            return .Some(aid)
+        }
+    }
+    .None
+}

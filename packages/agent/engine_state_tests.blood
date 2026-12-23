@@ -1,0 +1,173 @@
+namespace sanguine.agent.tests
+
+test "session entry timestamps use real wall-clock epoch milliseconds under Clock.Live" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_ts", "/w", "/sessions/s_ts.jsonl", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn(mut sess, "check timestamp", inbox, ev_sink, cs.token())
+        assert outcome is .Completed
+        assert sess.tree.entries.len() >= 2
+        for entry in sess.tree.entries {
+            // Real Unix epoch ms (> 2023-11-14T22:13:20Z)
+            assert entry.timestamp_ms > 1_700_000_000_000u64
+        }
+    }
+}
+
+priv layer DenyPreRequestHook: sanguine.core.HookBus {
+    fn fire(point: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .PreRequest {
+            return .Deny { reason: "blocked by fail_closed pre_request policy" }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
+}
+
+test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tracks branch-scoped extension_state, and enforces PreRequest deny" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s_ext", "/w", "/sessions/s_ext.jsonl", spec, lvl, .Auto, "")
+    sess.lazy_skill_index = "# Available Skills\n- **sanguine**: self-awareness"
+    sess.lazy_mcp_index = "# Available MCP Servers\n- **cua**: lazy"
+
+    assert sess.sync_context([], 1u64)
+    let (req1, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 128_000)
+    assert req1.system.contains("Available Skills") && req1.system.contains("Available MCP Servers")
+
+    // Record branch A extension state, then branch from root to branch B and record different state
+    let root_id = sess.tree.append(.None, 100u64, .Message { msg: sanguine.core.Message.user_text("root") })
+    sess.active_leaf = .Some(root_id.clone())
+    sess.append_extension_state("demo", "{\"v\":1}", 200u64)
+    sess.append_extension_state("demo", "{\"v\":2}", 300u64)
+    sess.append_extension_state("other", "{\"on\":true}", 350u64)
+    let branch_a_leaf = sess.active_leaf.clone()
+
+    // Branch B off root_id should NOT see branch A's extension states!
+    assert sess.switch_branch(root_id)
+    sess.append_extension_state("demo", "{\"v\":99}", 400u64)
+    let st_b = sess.extension_states_on_branch()
+    assert st_b.len() == 1 && st_b[0].0 == "demo" && st_b[0].1 == "{\"v\":99}"
+
+    // Switching back to branch A restores latest v=2 + other
+    if branch_a_leaf is .Some(aid) {
+        assert sess.switch_branch(aid)
+    }
+    let st_a = sess.extension_states_on_branch()
+    assert st_a.len() == 2
+
+    // PreRequest deny blocks LLM request before transport is touched
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        DenyPreRequestHook,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.agent.run_turn(mut sess, "hello", inbox, ev_sink, cs.token())
+        assert out is .Failed { message } && message.contains("pre_request")
+        let n_reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert n_reqs == 0
+    }
+}
+
+priv layer AppendStateHooks(emitted: std.sync.Shared<std.sync.Atomic<bool>>): sanguine.core.HookBus {
+    fn fire(_point: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        let already = std.sync.Shared.with(emitted) { a => std.sync.Atomic.swap(a, true, .SeqCst) }
+        if !already {
+            [.AppendState { ext: "hello-widget", state_json: "{\"greets\":5}" }]
+        } else {
+            []
+        }
+    }
+}
+
+test "loaded skills reach LLM request, mid-turn AppendState signals persist on session, and OpenAiResponses dispatches with chatgpt-account-id" {
+    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_live_99\"}}"
+    let seg = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
+    let fake_jwt = "eyJhbGciOiJub25lIn0.${seg}.sig"
+
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
+    let sess = sanguine.agent.AgentSession.new("s_resp", "/w", "/sessions/s_resp.jsonl", move spec, lvl, .Auto, fake_jwt)
+    assert sess.add_loaded_skill("sanguine", "SKILL_BODY_MARKER_42", 1u64)
+
+    let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"codex ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(sse).view_of().to_vec()] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let emitted = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move emitted)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        AppendStateHooks(emitted),
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.agent.run_turn(mut sess, "say hi", inbox, ev_sink, cs.token())
+        assert out == .Completed
+    }
+    let req = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].clone() }
+    assert req.url.ends_with("/responses")
+    assert req.body.contains("SKILL_BODY_MARKER_42")
+    let has_acct = req.headers.any({ h => h.name == "chatgpt-account-id" && h.value == "acct_live_99" })
+    assert has_acct
+    let states = sess.extension_states_on_branch()
+    assert states.len() == 1 && states[0].0 == "hello-widget" && states[0].1 == "{\"greets\":5}"
+}

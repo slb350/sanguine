@@ -1,0 +1,234 @@
+namespace sanguine.llm.tests
+
+priv fn sse(event_type: str, data: str) -> sanguine.llm.SseEvent {
+    sanguine.llm.SseEvent { event_type: event_type.clone(), data: data.clone() }
+}
+
+test "codex builtins are current ChatGPT sign-in models and retired ones are gone" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    for id in ["gpt-5.3-codex", "gpt-5.4"] {
+        assert (try reg.resolve("openai-codex/${id}:high")) is .Err
+    }
+    let (sol, _) = reg.resolve("openai-codex/gpt-6.2-sol:max")?
+    assert sol.kind == .OpenAiResponses && sol.auth_mode == .OAuth && sol.n_ctx == 500_000
+    let (astra, _) = reg.resolve("openai-codex/gpt-6.3-astra:xhigh")?
+    assert astra.auth_mode == .OAuth && astra.n_ctx == 272_000 && astra.max_output_tokens == 128_000
+    let (terra, _) = reg.resolve("openai-codex/gpt-6.1-terra:low")?
+    assert terra.auth_mode == .OAuth && terra.n_ctx == 500_000
+}
+
+test "a new model under a known provider inherits that provider's transport and auth" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let cfg = sanguine.llm.SanguineConfig.parse_toml(
+        "[models.\"openai-codex/gpt-9-future\"]\nn_ctx = 900000\n\n[models.\"anthropic/claude-future-9\"]\nn_ctx = 2000000\n\n[models.\"homelab/qwen\"]\nn_ctx = 64000\n",
+    )?
+    reg.merge_config(cfg)
+    let (cx, _) = reg.resolve("openai-codex/gpt-9-future:high")?
+    assert cx.kind == .OpenAiResponses && cx.auth_mode == .OAuth && cx.n_ctx == 900_000
+    assert cx.base_url == "https://chatgpt.com/backend-api/codex" && !cx.supports_thinking(.Off)
+    let (an, _) = reg.resolve("anthropic/claude-future-9:high")?
+    assert an.kind == .Anthropic && an.api_key_env == "ANTHROPIC_API_KEY" && an.max_output_tokens == 128_000
+    // A provider nobody declared is still treated as a local OpenAI-compatible server.
+    let (hl, _) = reg.resolve("homelab/qwen:off")?
+    assert hl.kind == .LocalOpenAi && hl.base_url == "http://127.0.0.1:8080/v1" && hl.auth_mode == .ApiKey
+}
+
+test "anthropic encoder never sends a thinking type the model rejects" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (opus, _) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let (haiku, _) = reg.resolve("anthropic/claude-haiku-5-5:off")?
+    assert (try reg.resolve("anthropic/claude-opus-5-6:off")) is .Err
+    assert haiku.max_output_tokens == 128_000
+    let req = sanguine.llm.ChatRequest { system: "s", messages: [sanguine.core.Message.user_text("hi")], tools: [] }
+    let off = sanguine.llm.anthropic_encode_request(opus, .Off, req)
+    assert !off.contains("\"disabled\"") && off.contains("\"effort\":\"low\"")
+    let hoff = sanguine.llm.anthropic_encode_request(haiku, .Off, req)
+    assert hoff.contains("\"thinking\":{\"type\":\"disabled\"}")
+    for id in ["claude-fable-5-2", "claude-mythos-5-2", "claude-opus-4-8", "claude-opus-4-7"] {
+        let spec = opus.clone()
+        spec.id = id.clone()
+        let body = sanguine.llm.anthropic_encode_request(spec, .High, req)
+        assert body.contains("\"thinking\":{\"type\":\"adaptive\"}") && !body.contains("budget_tokens")
+    }
+}
+
+test "anthropic decoder marks where each content block ends" {
+    let dec = sanguine.llm.AnthropicStreamDecoder.new()
+    let evs = dec.feed(sse("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"))
+    assert evs.len() == 1 && evs[0] == .BlockEnd
+}
+
+test "responses encoder asks for encrypted reasoning and replays output items verbatim to the same provider" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-6.2-sol:max")?
+    let reasoning = "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"ENC==\"}"
+    let message = "{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"commentary\",\"content\":[{\"type\":\"output_text\",\"text\":\"Looking.\",\"annotations\":[]}]}"
+    let req = sanguine.llm.ChatRequest {
+        system: "s",
+        messages: [
+            sanguine.core.Message.user_text("go"),
+            sanguine.core.Message {
+                role: .Assistant,
+                blocks: [
+                    .Thinking { text: "summary" },
+                    .ProviderItem { provider: "openai-codex", kind: "reasoning", item_json: reasoning.clone() },
+                    .Text { text: "Looking." },
+                    .ProviderItem { provider: "openai-codex", kind: "message", item_json: message.clone() },
+                    .ToolUse { id: "call_1", name: "read", args_json: "{}" },
+                ],
+            },
+            sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "call_1", content: [.Text { text: "ok" }] }],
+            },
+        ],
+        tools: [],
+    }
+    let body = sanguine.llm.openai_responses_encode_request(spec, lvl, req)
+    assert body.contains("\"include\":[\"reasoning.encrypted_content\"]") && body.contains("\"effort\":\"max\"")
+    let at_reason = body.find(reasoning)?
+    let at_msg = body.find(message)?
+    let at_call = body.find("\"type\":\"function_call\"")?
+    assert at_reason < at_msg && at_msg < at_call
+    // The text is replayed once, through its original item.
+    assert body.split("Looking.").len() == 2
+
+    // Another provider cannot read these items: it gets the plain text form.
+    let other = spec.clone()
+    other.provider = "my_resp"
+    let body2 = sanguine.llm.openai_responses_encode_request(other, lvl, req)
+    assert !body2.contains("ENC==") && !body2.contains("commentary") && body2.split("Looking.").len() == 2
+
+    let (opus, _) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let ant = sanguine.llm.anthropic_encode_request(opus, .High, req)
+    assert !ant.contains("ENC==") && !ant.contains("ProviderItem")
+    let (luna, _) = reg.resolve("openai/gpt-5.6-luna:high")?
+    assert !sanguine.llm.openai_chat_encode_request(luna, .High, req).contains("ENC==")
+}
+
+test "responses encoder sends tool images and merges extra_body_json" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
+    spec.extra_body_json = "{\"service_tier\":\"priority\"}"
+    let req = sanguine.llm.ChatRequest {
+        system: "",
+        messages: [
+            sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult {
+                    tool_use_id: "call_1",
+                    content: [
+                        .Text { text: "shot" },
+                        .Image { media_type: .Png, artifact_id: "a.png", width: 1u32, height: 1u32 },
+                    ],
+                }],
+            },
+        ],
+        tools: [],
+    }
+    let imgs: Map<str, Vec<u8>> = Map.new()
+    imgs.insert("a.png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])
+    let body = sanguine.llm.openai_responses_encode_request_with_images(spec, lvl, req, imgs)
+    assert body.contains("\"service_tier\":\"priority\"")
+    assert body.contains("\"output\":[{\"type\":\"input_text\",\"text\":\"shot\"},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,iVBORw==\"}]")
+    assert (try std.json.Value.parse(body)) is .Ok
+}
+
+test "responses decoder keeps output items, maps response.incomplete, and splits cached input" {
+    let dec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
+    let items = dec.feed(sse(
+        "response.output_item.done",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":\"ENC==\"}}",
+    ))
+    assert items.len() == 1
+    assert items[0] is .OutputItem { kind: "reasoning", item_json } && item_json.contains("ENC==")
+    // Without its encrypted content the server cannot use a reasoning item, so it is not kept.
+    let bare = dec.feed(sse(
+        "response.output_item.done",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"id\":\"rs_2\",\"type\":\"reasoning\",\"summary\":[]}}",
+    ))
+    assert bare.len() == 1 && bare[0] == .BlockEnd
+
+    let cut = dec.feed(sse(
+        "response.incomplete",
+        "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"usage\":{\"input_tokens\":1000,\"output_tokens\":50,\"input_tokens_details\":{\"cached_tokens\":900,\"cache_write_tokens\":60}}}}",
+    ))
+    assert cut.len() == 2
+    assert cut[0] is .Usage { usage } && usage.input_tokens == 40 && usage.cache_read_tokens == 900 && usage.cache_write_tokens == 60 && usage.output_tokens == 50
+    assert cut[1] is .Done { reason: .MaxTokens }
+
+    let dec2 = sanguine.llm.OpenAiResponsesStreamDecoder.new()
+    let filtered = dec2.feed(sse(
+        "response.incomplete",
+        "{\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}",
+    ))
+    assert filtered.len() == 1 && filtered[0] is .Done { reason: .Refusal }
+}
+
+test "chat decoder reports cached prompt tokens separately from fresh input" {
+    let dec = sanguine.llm.OpenAiStreamDecoder.new()
+    let evs = dec.feed(sse(
+        "message",
+        "{\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":7,\"prompt_tokens_details\":{\"cached_tokens\":640}}}",
+    ))
+    assert evs.len() == 1
+    assert evs[0] is .Usage { usage } && usage.input_tokens == 360 && usage.cache_read_tokens == 640 && usage.output_tokens == 7
+}
+
+test "chatgpt account id is read from the OAuth access token's claims" {
+    let payload = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_42\"}}"
+    let seg = std.enc.base64_str(std.bytes.of_str(payload).view_of(), .UrlNoPad)
+    assert sanguine.llm.extract_jwt_chatgpt_account_id("eyJhbGciOiJub25lIn0.${seg}.sig") == .Some("acct_test_42")
+    assert sanguine.llm.extract_jwt_chatgpt_account_id("sk-not-a-jwt") == .None
+}
+
+priv fn said(role: sanguine.core.Role, move blocks: Vec<sanguine.core.ContentBlock>) -> sanguine.core.Message {
+    sanguine.core.Message { role, blocks: move blocks }
+}
+
+test "chat encoder alternates roles, keeps blocks apart, and never sends an empty turn" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let images: Map<str, Vec<u8>> = Map.new()
+    images.insert("shot", std.bytes.of_str("PNG"))
+    let req = sanguine.llm.ChatRequest {
+        system: "SYS",
+        messages: [
+            said(.User, [.Text { text: "first" }]),
+            said(.User, [.Text { text: "second" }]),
+            said(.Assistant, [.Thinking { text: "only thoughts", signature: .None }]),
+            said(.User, [.Text { text: "third" }]),
+            said(.Assistant, [.Text { text: "before" }, .Text { text: "after" }, .ToolUse { id: "c1", name: "look", args_json: "{}" }]),
+            said(.Tool, [.ToolResult { tool_use_id: "c1", content: [.Image { media_type: .Png, artifact_id: "shot", width: 1u32, height: 1u32 }], is_error: false }]),
+            said(.User, [.Text { text: "what is it?" }]),
+        ],
+        tools: [],
+    }
+    let doc = std.json.Value.parse(sanguine.llm.openai_chat_encode_request_with_images(spec, lvl, req, images))?
+    let body = std.json.encode(doc)
+    let roles: Vec<str> = []
+    for part in body.split("\"role\":\"") {
+        roles.push(part[0..(try part.find("\"")).ok() ?? 0].clone())
+    }
+    // The assistant turn that held only thoughts is gone, so all three prompts share a message.
+    assert roles == ["{", "system", "user", "assistant", "tool", "user"]
+    assert body.contains("first\\n\\nsecond\\n\\nthird") && body.contains("before\\n\\nafter")
+    assert body.contains("image_url") && body.contains("what is it?")
+}
+
+test "a reply cut off by the context window is reported as cut off, and reasoning that led nowhere is not replayed" {
+    let d = sanguine.llm.AnthropicStreamDecoder.new()
+    let _ = d.feed(sse("message_delta", "{\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":1}}"))
+    let last = d.feed(sse("message_stop", "{}"))
+    assert last[0] is .Done { reason: .MaxTokens }
+
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
+    let rs = sanguine.core.ContentBlock.ProviderItem { provider: spec.provider.clone(), kind: "reasoning", item_json: "{\"type\":\"reasoning\",\"id\":\"rs_1\"}" }
+    let req = sanguine.llm.ChatRequest {
+        system: "",
+        messages: [said(.Assistant, [rs.clone()]), said(.User, [.Text { text: "go on" }]), said(.Assistant, [move rs, .Text { text: "done" }])],
+        tools: [],
+    }
+    assert sanguine.llm.openai_responses_encode_request(spec, lvl, req).count("rs_1") == 1
+}

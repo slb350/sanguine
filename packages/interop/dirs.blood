@@ -1,0 +1,33 @@
+namespace sanguine.interop
+
+/// Directories searched for extensions: the repository's own first, and only once it is trusted.
+pub fn extension_dirs(home: str, repo_root: str, repo_trusted: bool) -> Vec<str> {
+    let dirs: Vec<str> = []
+    if repo_trusted && !repo_root.is_empty() {
+        dirs.push(std.path.join(repo_root, ".sanguine/extensions"))
+    }
+    if !home.is_empty() {
+        dirs.push(std.path.join(home, ".sanguine/extensions"))
+    }
+    dirs
+}
+
+/// The directories searched for skills, in order of precedence.
+pub fn skill_dirs(
+    home: str,
+    repo_root: str,
+    inv: InteropInventory,
+    repo_trusted: bool,
+) -> Vec<sanguine.core.SkillDir> {
+    let dirs: Vec<sanguine.core.SkillDir> = []
+    if repo_trusted && !repo_root.is_empty() {
+        for sub in [".sanguine/skills", "skills"] {
+            dirs.push(sanguine.core.SkillDir { path: std.path.join(repo_root, sub), source: "repo", repo_root: .Some(repo_root.clone()) })
+        }
+    }
+    if !home.is_empty() {
+        dirs.push(sanguine.core.SkillDir { path: std.path.join(home, ".sanguine/skills"), source: "user" })
+    }
+    dirs.append_move(inv.skill_dirs.clone())
+    dirs
+}

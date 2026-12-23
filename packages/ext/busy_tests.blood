@@ -1,0 +1,226 @@
+namespace sanguine.ext
+
+/// Handles one message at a time and appends what it runs to `ran.txt`. Tool `nap` announces itself
+/// with a toast and takes a second, and so does every hook named in `slow.json`. A hook named in
+/// `chatty.json` asks for a follow-up prompt before it answers.
+priv const BUSY_PY: str = "import sys, json, time, os\ndef names(f):\n    return json.load(open(f)) if os.path.exists(f) else []\ndef send(o):\n    print(json.dumps(o), flush=True)\ndef toast(t):\n    send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': t}})\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' not in m or 'method' not in m:\n        continue\n    what = m['params'].get('name') or m['params'].get('hook') or m['params'].get('command') or m['method']\n    open('ran.txt', 'a').write(what + ' ')\n    result = {'text': 'done', 'action': 'continue'}\n    if m['method'] == 'initialize':\n        time.sleep(3 if names('slow_start.json') else 0)\n        result = {'tools': [{'name': n} for n in ['nap', 'mark', 'huge']], 'commands': ['/go']}\n    if what == 'nap' or what in names('slow.json'):\n        toast('started')\n        time.sleep(1)\n    if what in names('chatty.json'):\n        send({'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'carry on'}})\n    if what in names('asks.json'):\n        send({'jsonrpc': '2.0', 'id': 'q', 'method': 'ui.set_widget', 'params': {'slot': 'above_editor', 'node': None}})\n        sys.stdin.readline()\n    if what == 'huge':\n        toast('started')\n        time.sleep(0.5)\n        print('{\"jsonrpc\":\"2.0\",\"result\":{\"text\":\"' + 'z' * 5000000 + '\"},\"id\":%d}' % m['id'], flush=True)\n        continue\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': result})\n"
+
+priv fn ran(exts: str, name: str) -> str needs { std.sys.Fs } {
+    (try std.sys.Fs.read_text(std.path.join(exts, "$name/ran.txt"))).ok() ?? ""
+}
+
+test "what is queued behind a cancelled call doesn't count against the extension" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-behind-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 1500\n\n[hooks]\nturn_end = \"fail_open\"\n", BUSY_PY)?
+        std.sys.write_text(std.path.join(exts, "demo/slow.json"), "[\"turn_end\"]")?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
+        // Two seconds of work are ahead of the next call, which has one and a half.
+        let _ = host.fire_hook(.TurnEnd, "{}", .None)
+        let _ = call(mut host, "ext__demo__mark", "{}")
+        poll_for(mut host, 1_000)
+        assert call(mut host, "ext__demo__mark", "{}").first_text() == "done"
+    }
+}
+
+test "a call that was cancelled before it began is never sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-stale-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 8000\n", BUSY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        cs.cancel()
+        assert host.call_tool("ext__demo__mark", "{}", cs.token()).first_text().contains("never started")
+        assert host.handle_command("/go", "", cs.token()) is .Some(shown) && shown.contains("never started")
+        poll_for(mut host, 300)
+        assert ran(exts, "demo") == "initialize "
+    }
+}
+
+test "a call that timed out behind a cancelled one is withdrawn, and only the first gets off lightly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-grace-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 200\n\n[hooks]\ntool_result = \"fail_open\"\n", BUSY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
+        // More than the pipe holds, so that the next call stays here.
+        let _ = host.fire_hook(.ToolResult, "{\"name\":\"bash\",\"blob\":\"${std.text.repeat("z", 300_000)}\"}", .None)
+        assert call(mut host, "ext__demo__mark", "{}").first_text().contains("never started")
+        poll_for(mut host, 1_500)
+        assert ran(exts, "demo") == "initialize nap tool_result "
+
+        // Two timeouts in a row without an answer in between are one too many.
+        let _ = host.drain_callbacks()
+        assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
+        let _ = call(mut host, "ext__demo__mark", "{}")
+        assert host.exts[0].proc.alive
+        let _ = call(mut host, "ext__demo__mark", "{}")
+        assert !host.exts[0].proc.alive
+    }
+}
+
+test "prompts that come out of cancelled work are dropped, and others are kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-late-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 8000\n\n[hooks]\nturn_end = \"fail_open\"\nturn_start = \"fail_open\"\n", BUSY_PY)?
+        std.sys.write_text(std.path.join(exts, "demo/slow.json"), "[\"turn_end\"]")?
+        std.sys.write_text(std.path.join(exts, "demo/chatty.json"), "[\"turn_end\", \"mark\"]")?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        cs.cancel()
+        // The extension still hears that the turn has ended, but what it wants next is too late.
+        let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"cancelled\"}", .Some(cs.token()))
+        poll_for(mut host, 1_500)
+        assert ran(exts, "demo").contains("turn_end")
+        assert host.drain_signals() == []
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+
+        // The same while the next call is already waiting for its reply, whose own prompt counts.
+        let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"cancelled\"}", .Some(cs.token()))
+        assert call(mut host, "ext__demo__mark", "{}").first_text() == "done"
+        assert host.drain_signals() == [.FollowUp { text: "carry on" }]
+    }
+}
+
+/// Never answers tool `wait`, and one second after it was cancelled asks for a follow-up. Refuses
+/// `state.restore`, and answers everything else at once.
+priv const MUTE_PY: str = "import sys, json, threading\ndef send(o):\n    print(json.dumps(o), flush=True)\ndef remind():\n    send({'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'the build is done'}})\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == '$$/cancelRequest':\n        threading.Timer(1, remind).start()\n    if 'id' not in m or m['params'].get('name') == 'wait':\n        continue\n    if m['method'] == 'state.restore':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': -32601, 'message': 'method not found'}})\n        remind()\n        continue\n    if m['method'] == 'hook.fire':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': m['params']['hook']}})\n        send({'jsonrpc': '2.0', 'method': 'host.steer', 'params': {'text': 'from ' + m['params']['hook']}})\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'wait'}], 'action': 'continue'}})\n"
+
+priv fn call_and_cancel_after(mut host: ExtensionHost, tool: str, ms: u64) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let out = sanguine.core.ToolOutput.text("")
+    scope {
+        let canceller = fork {
+            let _ = cs.token().wait_timeout(ms * 1_000_000)
+            cs.cancel()
+        }
+        out = host.call_tool(tool, "{}", cs.token())
+        let _ = std.tasks.Task.join(move canceller)
+    }
+    out
+}
+
+test "prompts of an extension that never answers a cancelled call wait until it moves on or its time is up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-mute-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 2500\n\n[hooks]\nturn_start = \"fail_open\"\ncontext_build = \"fail_open\"\n", MUTE_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        // Nothing more is heard of the cancelled call before its time is up.
+        assert call_and_cancel_after(mut host, "ext__demo__wait", 200).first_text().contains("cancelled")
+        poll_for(mut host, 1_400)
+        assert host.drain_signals() == []
+        assert !host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        poll_for(mut host, 1_300)
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        assert host.drain_signals() == []
+
+        // In the next turn the extension is on to something else, and is heard at once.
+        assert call_and_cancel_after(mut host, "ext__demo__wait", 200).first_text().contains("cancelled")
+        let _ = host.fire_hook(.TurnStart, "{}", .None)
+        assert host.drain_signals() == []
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let _ = never.token().wait_timeout(300_000_000)
+        // Nobody polls while a turn is running, so the next hook has to notice.
+        let _ = host.fire_hook(.ContextBuild, "{}", .None)
+        assert host.drain_signals() == [.Steer { text: "from turn_start" }, .Steer { text: "from context_build" }]
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text: "context_build", .. } })
+    }
+}
+
+test "a refusal is an answer, and a report behind a cancelled call is not cancelled itself" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-refusal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "mute", "timeout_ms = 8000\n", MUTE_PY)?
+        write_ext(exts, "slow", "timeout_ms = 8000\n\n[hooks]\nturn_end = \"fail_open\"\n", BUSY_PY)?
+        std.sys.write_text(std.path.join(exts, "slow/chatty.json"), "[\"turn_end\"]")?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        host.replay_state([("mute", "{}")], .None)
+        poll_for(mut host, 300)
+        assert host.drain_signals() == [.FollowUp { text: "the build is done" }]
+
+        assert call_and_cancel_after(mut host, "ext__slow__nap", 200).first_text().contains("cancelled")
+        let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"end_turn\"}", .None)
+        poll_for(mut host, 1_300)
+        assert host.drain_signals() == [.FollowUp { text: "carry on" }]
+    }
+}
+
+test "a slow extension doesn't use up the time of the others" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-group-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "a-slow", "timeout_ms = 8000\n\n[hooks]\nturn_start = \"fail_open\"\n", BUSY_PY)?
+        std.sys.write_text(std.path.join(exts, "a-slow/slow.json"), "[\"turn_start\"]")?
+        // Wants an answer from the host before it gives its own.
+        write_ext(exts, "b-asks", "timeout_ms = 500\n\n[hooks]\nturn_start = \"fail_open\"\n", BUSY_PY)?
+        std.sys.write_text(std.path.join(exts, "b-asks/asks.json"), "[\"turn_start\"]")?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        let _ = host.fire_hook(.TurnStart, "{}", .None)
+        assert host.exts.len() == 2 && host.exts[0].proc.alive && host.exts[1].proc.alive
+        assert !host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("failed") })
+    }
+}
+
+test "an oversized reply that ends with its id fails the call it belongs to" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-idlast-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n", BUSY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert call_and_cancel(mut host, "ext__demo__huge").first_text().contains("cancelled")
+        assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) == .Continue
+    }
+    assert reply_id_in("{\"id\": 4, \"result\": \"", "\"}", 9) == .Some(4)
+    assert reply_id_in("{\"result\":\"", "\"id\":3}\", \"id\": 5 }", 9) == .Some(5)
+    assert reply_id_in("{\"result\":\"", "x\",\"id\":5,\"jsonrpc\":\"2.0\"}", 9) == .Some(5)
+    assert reply_id_in("{\"result\":{", "\"id\":3}}", 9) == .Some(9)
+    assert reply_id_in("{\"method\":\"ui.toast\",", "\"id\":3}", 9) is .None
+}
+
+test "Esc while extensions start gives up on the slow ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n", BUSY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        std.sys.write_text(std.path.join(exts, "demo/slow_start.json"), "[1]")?
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        cs.cancel()
+        let t0 = std.sys.Clock.now()
+        let warnings = host.reload([], .Some(cs.token()))
+        assert std.sys.Clock.now() - t0 < 1_500_000_000
+        assert warnings.len() == 1 && warnings[0].contains("cancelled")
+        // A guard that isn't running still guards.
+        assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) is .Deny { .. }
+    }
+}

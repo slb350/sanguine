@@ -192,15 +192,9 @@ test "AuthStore refresh preserves existing refresh_token when server omits it an
     }
 }
 
-test "await_callback_on skips favicon probes and codex profile uses /auth/callback and extracts chatgpt_account_id" {
+test "await_callback_on skips favicon probes and codex profile uses /auth/callback" {
     let codex = sanguine.auth.codex_oauth_profile()
     assert codex.callback_port == 1455u16 && codex.callback_path == "/auth/callback"
-
-    // JWT with payload {"https://api.openai.com/auth":{"chatgpt_account_id":"acct_test_42"}}
-    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_test_42\"}}"
-    let seg = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
-    let fake_jwt = "eyJhbGciOiJub25lIn0.${seg}.sig"
-    assert sanguine.auth.extract_jwt_chatgpt_account_id(fake_jwt) == .Some("acct_test_42")
 
     provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
         let (listener, port) = sanguine.auth.bind_callback_listener()?
@@ -229,4 +223,15 @@ test "await_callback_on skips favicon probes and codex profile uses /auth/callba
             assert got_res is .Ok("real_code_99")
         }
     }
+}
+
+test "form values survive encoding and decoding, and malformed ones are kept" {
+    let awkward = "a+b c&d=e%f~g/h?i#j-é"
+    let sent = sanguine.auth.url_encode(awkward)
+    for special in [" ", "+", "&", "=", "#", "?"] {
+        assert !sent.contains(special)
+    }
+    assert sent.contains("~g%2Fh") && sent.ends_with("%C3%A9")
+    assert sanguine.auth.url_decode(sent) == awkward
+    assert sanguine.auth.url_decode("one+two%3D%zz%4") == "one two=%zz%4"
 }

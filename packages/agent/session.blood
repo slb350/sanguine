@@ -1,0 +1,287 @@
+namespace sanguine.agent
+
+priv const DEFAULT_MAX_STEPS_PER_TURN: u64 = 64
+priv const BRANCH_MARK: str = "branch"
+
+pub struct AgentSession {
+    pub id: str
+    pub cwd: str
+    pub session_path: str
+    pub model_spec: sanguine.llm.ModelSpec
+    pub thinking: sanguine.llm.ThinkingLevel
+    pub mode: sanguine.core.ExecutionMode
+    pub api_key: str
+    pub agents_md: Option<str>
+    pub tree: sanguine.core.SessionTree
+    pub active_leaf: Option<str>
+    pub last_budget: ContextBudget
+    pub session_approved_tools: Set<str>
+    pub max_steps_per_turn: u64 = DEFAULT_MAX_STEPS_PER_TURN
+    pub lazy_skill_index: str = ""
+    pub lazy_mcp_index: str = ""
+    /// How many entries the session file holds, and how long that makes it.
+    priv saved_entries: u64 = 0
+    priv saved_bytes: u64 = 0
+}
+
+pub fn AgentSession.new(
+    id: str,
+    cwd: str,
+    session_path: str,
+    move model_spec: sanguine.llm.ModelSpec,
+    thinking: sanguine.llm.ThinkingLevel,
+    mode: sanguine.core.ExecutionMode,
+    api_key: str,
+) -> AgentSession {
+    let n_ctx = model_spec.n_ctx
+    AgentSession {
+        id: id.clone(),
+        cwd: cwd.clone(),
+        session_path: session_path.clone(),
+        model_spec: move model_spec,
+        thinking,
+        mode,
+        api_key: api_key.clone(),
+        agents_md: .None,
+        tree: sanguine.core.SessionTree.new(),
+        active_leaf: .None,
+        last_budget: ContextBudget { n_ctx },
+        session_approved_tools: Set.new(),
+        max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
+        lazy_skill_index: "",
+        lazy_mcp_index: "",
+    }
+}
+
+pub fn AgentSession.pinned_selector(s: AgentSession) -> str {
+    "${s.model_spec.qualified()}:${s.thinking.label()}"
+}
+
+pub fn AgentSession.set_model(
+    mut s: AgentSession,
+    move spec: sanguine.llm.ModelSpec,
+    thinking: sanguine.llm.ThinkingLevel,
+    new_api_key: str,
+    ts_ms: u64,
+) {
+    s.last_budget.n_ctx = spec.n_ctx
+    s.model_spec = move spec
+    s.thinking = thinking
+    s.api_key = new_api_key.clone()
+    let sel = s.pinned_selector()
+    append_entry(mut s, ts_ms, .ModelSwitch { selector: sel })
+}
+
+/// Changes the mode and records it, unless it is the current one already.
+pub fn AgentSession.set_mode(mut s: AgentSession, mode: sanguine.core.ExecutionMode, ts_ms: u64) {
+    if s.mode == mode {
+        return
+    }
+    s.mode = mode
+    append_entry(mut s, ts_ms, .ModeSwitch { mode })
+}
+
+/// Entries from the root to the active leaf, oldest first.
+pub fn AgentSession.active_branch(s: AgentSession) -> Vec<sanguine.core.SessionEntry> {
+    match s.active_leaf {
+        .Some(lid) => (try s.tree.branch_path(lid)).ok() ?? []
+        .None => []
+    }
+}
+
+/// Appends `kind` below the active leaf and moves the leaf to it.
+priv fn append_entry(mut s: AgentSession, ts_ms: u64, move kind: sanguine.core.EntryKind) {
+    let id = s.tree.append(s.active_leaf.clone(), ts_ms, move kind)
+    s.active_leaf = .Some(id)
+}
+
+pub fn AgentSession.switch_branch(mut s: AgentSession, leaf_id: str) -> bool {
+    if s.tree.get_entry(leaf_id) is .Some(_) {
+        s.active_leaf = .Some(leaf_id.clone())
+        true
+    } else {
+        false
+    }
+}
+
+/// Moves to `leaf_id` for good: the choice is recorded below it, so resuming opens this branch
+/// and not whichever one was written last.
+pub fn AgentSession.select_branch(mut s: AgentSession, leaf_id: str, ts_ms: u64) -> bool {
+    if !s.switch_branch(leaf_id) {
+        return false
+    }
+    if s.tree.last_id() != .Some(leaf_id.clone()) {
+        append_entry(mut s, ts_ms, .Meta { key: BRANCH_MARK, value: "" })
+    }
+    true
+}
+
+/// Reads the project's AGENTS.md again. The next `sync_context` tells the model if it changed.
+/// Returns a warning when the file is there but must not be used.
+pub fn AgentSession.load_agents_md(mut s: AgentSession) -> Option<str> needs { std.sys.Fs } {
+    s.agents_md = .None
+    match sanguine.core.read_project_text(s.cwd, std.path.join(s.cwd, "AGENTS.md")) {
+        .Found { text } => {
+            s.agents_md = .Some(text)
+            .None
+        }
+        .Missing => .None
+        .Refused { reason } => .Some("ignored AGENTS.md: $reason")
+    }
+}
+
+/// Appends a branch-scoped `ExtensionState` entry onto the session tree.
+pub fn AgentSession.append_extension_state(
+    mut s: AgentSession,
+    ext: str,
+    state_json: str,
+    ts_ms: u64,
+) {
+    append_entry(mut s, ts_ms, .ExtensionState { ext: ext.clone(), state_json: state_json.clone() })
+}
+
+/// What extensions asked for since they were last asked.
+pub struct ExtRequests {
+    /// Prompts to queue, in the order they were sent.
+    pub prompts: Vec<sanguine.core.InboxEvent>
+    /// Whether state was added to the session, which then has to be persisted.
+    pub saved: bool
+}
+
+/// Puts the state that extensions saved on the active branch and returns the prompts they queued.
+pub fn AgentSession.apply_signals(mut s: AgentSession, move sigs: Vec<sanguine.core.ExtensionSignal>, ts_ms: u64) -> ExtRequests {
+    let out = ExtRequests { prompts: [], saved: false }
+    for sig in move sigs {
+        match move sig {
+            .AppendState { ext, state_json } => {
+                s.append_extension_state(ext, state_json, ts_ms)
+                out.saved = true
+            }
+            .Steer { text } => out.prompts.push(.UserSteer { text, typed: false })
+            .FollowUp { text } => out.prompts.push(.UserFollowUp { text, typed: false })
+        }
+    }
+    out
+}
+
+/// Returns the latest `(ext, state_json)` per extension along the active branch
+/// for `/tree` branch switches and `/reload` `state.restore` replay.
+pub fn AgentSession.extension_states_on_branch(s: AgentSession) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for entry in s.active_branch() {
+        if entry.kind is .ExtensionState { ext, state_json } {
+            let replaced = for i in 0..out.len() {
+                if out[i].0 == ext {
+                    out[i] = (ext.clone(), state_json.clone())
+                    break true
+                }
+            } else {
+                false
+            }
+            if !replaced {
+                out.push((ext.clone(), state_json.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Continues the session in a file that has just been read as `file_bytes` and parsed into `loaded`.
+pub fn AgentSession.resume(mut s: AgentSession, move loaded: sanguine.core.SessionLoadReport, file_bytes: [u8]) {
+    let sanguine.core.SessionLoadReport { tree, dropped_trailing_bytes } = move loaded
+    s.tree = move tree
+    s.active_leaf = s.tree.last_id()
+    // A damaged end has to go, so the next `persist` writes the whole file again.
+    let intact = dropped_trailing_bytes == 0 && file_bytes.ends_with(b"\n")
+    s.saved_entries = if intact { s.tree.len() } else { 0u64 }
+    s.saved_bytes = if intact { file_bytes.len() } else { 0u64 }
+}
+
+/// Appends `lines` to the file at `path` if it is `expected_len` bytes long, as it is unless
+/// something else has written to it.
+priv fn append_lines(path: str, expected_len: u64, lines: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Append)
+    let .Ok(fd) = move opened else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let res = try {
+        if std.sys.Fs.size(fd)? != expected_len { return false }
+        std.sys.Fs.write_all(fd, std.bytes.of_str(lines).view_of())?
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    res is .Ok(_)
+}
+
+/// Writes the entries added since the last time to the session file. Returns a warning on failure.
+pub fn AgentSession.persist(mut s: AgentSession) -> Option<str> needs { std.sys.Fs } {
+    let count = s.tree.len()
+    if s.session_path.is_empty() || s.saved_entries == count {
+        return .None
+    }
+    if s.saved_entries > 0 {
+        let lines = s.tree.to_jsonl_from(s.saved_entries)
+        if append_lines(s.session_path, s.saved_bytes, lines) {
+            s.saved_entries = count
+            s.saved_bytes += lines.len()
+            return .None
+        }
+    }
+    let dir = (try std.path.parent(s.session_path)).ok() ?? ""
+    if !dir.is_empty() && (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
+        return .Some("warning: failed to create session directory `$dir`")
+    }
+    let all = s.tree.to_jsonl()
+    // `Fs.write` atomically writes with `0600` permissions on POSIX.
+    if (try std.sys.Fs.write(s.session_path, std.bytes.of_str(all))) is .Err(_) {
+        return .Some("warning: failed to persist session file `${s.session_path}`")
+    }
+    s.saved_entries = count
+    s.saved_bytes = all.len()
+    .None
+}
+
+priv fn part_names(parts: [sanguine.core.ContextPart]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        if i == 4 {
+            out.push_str(" +${parts.len() - i} more")
+            break
+        }
+        if i > 0 { out.push_str(", ") }
+        out.push_str(parts[i].key)
+    }
+    out.to_str() ?? ""
+}
+
+pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot> {
+    let rows: Vec<sanguine.core.TreeRowSnapshot> = []
+    for e in sess.tree.entries {
+        let lbl = match e.kind {
+            .Message { msg } => {
+                let first = msg.first_text()
+                let preview = if first.len() > 60 {
+                    let cut = first.floor_char_boundary(60)
+                    "${first[0..cut]}..."
+                } else {
+                    first
+                }
+                "${std.text.show(msg.role)}: ${preview}"
+            }
+            .ModelSwitch { selector } => "model -> ${selector}"
+            .ModeSwitch { mode } => "mode -> ${mode.label()}"
+            .Checkpoint { oid, note } => "checkpoint ${oid}: ${note}"
+            .CompactionCheckpoint { summary, .. } => "compact: ${summary}"
+            .ToolEvent { name, status, .. } => "tool ${name}: ${status}"
+            .ExtensionState { ext, .. } => "ext ${ext}"
+            .Meta { key, value } => if key == BRANCH_MARK { "switched to this branch" } else { "meta ${key}=${value}" }
+            .PromptPrefix { tools, .. } => "context: system prompt + ${tools.len()} tools"
+            .ContextUpdate { parts, .. } => "context update: ${part_names(parts.view_of())}"
+        }
+        let active = sess.active_leaf == .Some(e.id.clone())
+        rows.push(sanguine.core.TreeRowSnapshot {
+            id: e.id.clone(),
+            label: lbl,
+            active,
+        })
+    }
+    rows
+}

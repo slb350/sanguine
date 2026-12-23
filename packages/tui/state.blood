@@ -1,16 +1,5 @@
 namespace sanguine.tui
 
-priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
-    if max_bytes >= s.len() {
-        return s.len()
-    }
-    let idx = max_bytes
-    while idx > 0 && (s.byte(idx) & 0xc0u8) == 0x80u8 {
-        idx -= 1
-    }
-    idx
-}
-
 @derive(Copy, Eq, Show)
 pub enum OverlayKind {
     None
@@ -25,15 +14,14 @@ pub enum OverlayKind {
 pub struct TranscriptItem {
     pub role: str
     pub body: str
-    pub collapsed: bool = false
 }
 
+/// A tool call that waits for the user's yes or no.
 @derive(Eq, Show)
-pub struct TreeRow {
-    pub id: str
-    pub parent_id: Option<str>
-    pub label: str
-    pub active: bool = false
+pub struct ApprovalQuestion {
+    pub id: u64
+    pub tool: str
+    pub args: str
 }
 
 @derive(Eq, Show)
@@ -50,8 +38,14 @@ pub enum InputSubmitAction {
 @derive(Eq, Show)
 pub enum UiMsg {
     AgentEv { ev: sanguine.core.AgentEvent }
-    RequestApproval { tool_name: str, args_preview: str }
+    RequestApproval { id: u64, tool_name: str, args_json: str }
+    /// Whoever asked question `id` no longer waits for the answer.
+    WithdrawApproval { id: u64 }
+    /// The worker has started something that `Esc` can stop, other than a turn.
+    WorkerBusy
     WorkerIdle
+    /// `text` could not be sent; give it back to the user.
+    ReturnPrompt { text: str }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
     ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
     ExtToast { ext: str, text: str }
@@ -62,12 +56,6 @@ pub enum UiMsg {
     ModelUpdated { selector: str, n_ctx: u64 }
     OpenTrustModal { hash: str, reason: str }
     ToggleFullscreen
-    CloseOverlay
-    SelectTreeNode { id: str }
-    SelectModel { selector: str }
-    ApproveToolOnce
-    ApproveToolSession
-    DenyTool
     Quit
 }
 
@@ -83,7 +71,7 @@ pub struct AppState {
     pub budget: sanguine.agent.ContextBudget
     pub all_models: Vec<str>
     pub filtered_models: Vec<str>
-    pub tree_rows: Vec<TreeRow>
+    pub tree_rows: Vec<sanguine.core.TreeRowSnapshot>
     pub fullscreen: bool
     pub overlay: OverlayKind
     pub transcript: Vec<TranscriptItem>
@@ -100,11 +88,8 @@ pub struct AppState {
     pub status_notice: str
     pub busy: bool
     pub input: tui.TextInputState
-    pub pending_model_switch: Option<str>
-    pub pending_branch_switch: Option<str>
     pub pending_mode_switch: Option<sanguine.core.ExecutionMode>
-    pub pending_approval_tool: Option<str>
-    pub pending_approval_args: str
+    pub approval: Option<ApprovalQuestion>
     pub model_picker_idx: u64
     pub tree_picker_idx: u64
     pub flushed_transcript_count: u64 = 0
@@ -119,6 +104,10 @@ pub struct AppState {
     pub ext_commands: Vec<str> = []
     pub ext_widgets: Vec<sanguine.ext.WidgetUpdate> = []
     pub interop_report: str = ""
+    /// Monotonic time, refreshed before each event is handled.
+    pub now_ms: u64 = 0
+    /// When the open approval question appeared.
+    pub question_since_ms: u64 = 0
     pub trust_repo_root: str = ""
     pub trust_repo_hash: str = ""
     pub trust_repo_reason: str = ""
@@ -157,11 +146,8 @@ pub fn AppState.new(
         status_notice: "",
         busy: false,
         input: tui.TextInputState.single_line(),
-        pending_model_switch: .None,
-        pending_branch_switch: .None,
         pending_mode_switch: .None,
-        pending_approval_tool: .None,
-        pending_approval_args: "",
+        approval: .None,
         model_picker_idx: 0,
         tree_picker_idx: 0,
         flushed_transcript_count: 0,
@@ -176,6 +162,8 @@ pub fn AppState.new(
         ext_commands: [],
         ext_widgets: [],
         interop_report: "",
+        now_ms: 0,
+        question_since_ms: 0,
         trust_repo_root: "",
         trust_repo_hash: "",
         trust_repo_reason: "",
@@ -183,22 +171,20 @@ pub fn AppState.new(
 }
 
 pub fn AppState.apply_widget_update(mut s: AppState, move upd: sanguine.ext.WidgetUpdate) {
-    let out: Vec<sanguine.ext.WidgetUpdate> = []
-    for existing in s.ext_widgets {
-        if existing.ext == upd.ext && existing.slot == upd.slot {
-            continue
-        }
-        out.push(existing.clone())
-    }
+    s.ext_widgets.retain({ w => w.ext != upd.ext || w.slot != upd.slot })
     if upd.node is .Some(_) {
-        out.push(move upd)
+        s.ext_widgets.push(move upd)
     }
-    s.ext_widgets = move out
+}
+
+/// Drops every widget in `slot`. A `tool_renderer` widget belongs to the tool that was running.
+priv fn AppState.clear_ext_slot(mut s: AppState, slot: sanguine.ext.WidgetSlot) {
+    s.ext_widgets.retain({ w => w.slot != slot })
 }
 
 pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
     let clean = sanitize_display_text(body)
-    s.transcript.push(TranscriptItem { role: role.clone(), body: clean.clone(), collapsed: false })
+    s.transcript.push(TranscriptItem { role: role.clone(), body: clean.clone() })
     let lines = if role == "assistant" {
         render_markdown_lines(clean, 96)
     } else {
@@ -213,41 +199,6 @@ pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
             s.display_lines.push(formatted)
             let _ = s.vlist.push(1i64)
         }
-    }
-}
-
-pub fn AppState.sync_tree_from_session(mut s: AppState, tree: sanguine.core.SessionTree, active_leaf: Option<str>) {
-    s.tree_rows.clear()
-    for e in tree.entries {
-        let lbl = match e.kind {
-            .Message { msg } => {
-                let first = sanitize_display_text(msg.first_text())
-                let clipped = if first.len() > 60 {
-                    let cut = utf8_floor_boundary(first, 60)
-                    first[0..cut].clone()
-                } else {
-                    first
-                }
-                "${std.text.show(msg.role)}: ${clipped}"
-            }
-            .ModelSwitch { selector } => "model -> $selector"
-            .ModeSwitch { mode } => "mode -> ${mode.label()}"
-            .Checkpoint { note, .. } => "checkpoint: $note"
-            .CompactionCheckpoint { .. } => "compaction checkpoint"
-            .ToolEvent { name, status, .. } => "tool $name ($status)"
-            .ExtensionState { ext, .. } => "ext:$ext"
-            .Meta { key, value } => "$key=$value"
-        }
-        let is_active = match active_leaf {
-            .Some(al) => al == e.id
-            .None => false
-        }
-        s.tree_rows.push(TreeRow {
-            id: e.id.clone(),
-            parent_id: e.parent_id.clone(),
-            label: lbl,
-            active: is_active,
-        })
     }
 }
 
@@ -281,7 +232,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             }
             let cname = sanitize_display_text(name)
             let cargs = sanitize_display_text(args_json)
-            let cut = utf8_floor_boundary(cargs, 120)
+            let cut = cargs.floor_char_boundary(120)
             s.active_tool = .Some(cname)
             s.last_tool_args = cargs[0..cut].clone()
             s.last_tool_output = ""
@@ -297,6 +248,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
         }
         .ToolCallEnd { name, is_error, diff_preview, .. } => {
             s.active_tool = .None
+            s.clear_ext_slot(.ToolRenderer)
             let tag = if is_error { "error" } else { "ok" }
             let header = if s.last_tool_args.is_empty() {
                 "[tool:$name $tag]"
@@ -333,21 +285,21 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             }
         }
         .TreeUpdate { rows } => {
-            s.tree_rows.clear()
-            for r in move rows {
-                s.tree_rows.push(TreeRow {
-                    id: r.id,
-                    parent_id: .None,
-                    label: sanitize_display_text(r.label),
-                    active: r.active,
-                })
+            s.tree_rows = move rows
+            for r in mut s.tree_rows {
+                r.label = sanitize_display_text(r.label)
             }
         }
+        // The worker isn't done until `WorkerIdle`: hooks run after a turn, and prompts may wait.
         .TurnDone { reason } => {
-            s.busy = false
             s.active_tool = .None
             s.queued_steers.clear()
-            s.queued_followups.clear()
+            // The first of them is up next.
+            if reason == .Cancelled {
+                s.queued_followups.clear()
+            } else {
+                if (try s.queued_followups.remove(0)) is .Err(_) {}
+            }
             if s.live_text.len() > 0 {
                 let final_txt = s.live_text.to_str() ?? ""
                 s.push_transcript_line("assistant", final_txt)
@@ -358,13 +310,15 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
                 s.status_notice = "turn cancelled"
             } else if reason == .Refusal {
                 s.status_notice = "model refused request"
+            } else if reason == .MaxTokens {
+                s.status_notice = "stopped at the model's output limit"
             }
         }
+        .PromptUnsent { text } => s.take_back(text)
         .StatusNotice { text } => {
             s.status_notice = sanitize_display_text(text)
         }
         .Error { message } => {
-            s.busy = false
             s.queued_steers.clear()
             s.queued_followups.clear()
             s.status_notice = "error: ${sanitize_display_text(message)}"
@@ -540,26 +494,61 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
 }
 
 pub fn AppState.has_ext_modal(s: AppState) -> bool {
-    for w in s.ext_widgets {
-        if w.slot == .Modal && w.node is .Some(_) {
-            return true
-        }
-    }
-    false
+    s.ext_widgets.any({ w => w.slot == .Modal })
 }
 
 pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
     let dismissed: Vec<str> = []
-    let kept: Vec<sanguine.ext.WidgetUpdate> = []
     for w in s.ext_widgets {
-        if w.slot == .Modal && w.node is .Some(_) {
-            dismissed.push(w.ext.clone())
-        } else {
-            kept.push(w.clone())
+        if w.slot == .Modal { dismissed.push(w.ext.clone()) }
+    }
+    s.clear_ext_slot(.Modal)
+    dismissed
+}
+
+/// How long a question must have been on screen before a letter key answers it.
+priv const QUESTION_SETTLE_MS: u64 = 500
+
+/// Puts `q` before the user, once any question about the repository is out of the way.
+pub fn AppState.ask_approval(mut s: AppState, move q: ApprovalQuestion) {
+    s.approval = .Some(move q)
+    s.question_since_ms = s.now_ms
+}
+
+/// Whether letter keys answer the open question. They don't while something is being typed, or
+/// right after the question appeared: those keys were meant for the prompt.
+pub fn AppState.question_takes_letters(s: AppState) -> bool {
+    s.input.text().is_empty() && s.now_ms >= s.question_since_ms + QUESTION_SETTLE_MS
+}
+
+/// Puts a prompt that wasn't sent back where it can be sent again.
+pub fn AppState.take_back(mut s: AppState, text: str) {
+    if s.input.text().is_empty() {
+        let _ = s.input.paste(text)
+    } else {
+        s.push_transcript_line("system", "not sent: $text")
+    }
+}
+
+/// Stops everything asked for so far and gives the user back what they had queued, except for what
+/// the engine already holds: that comes back as `PromptUnsent`. Prompts from extensions are dropped.
+pub fn AppState.stop_everything(
+    mut s: AppState,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
+) {
+    let unsent: Vec<str> = []
+    while inbox.try_recv() is .Ok(ev) {
+        match move ev {
+            .UserSteer { text, typed: true } | .UserFollowUp { text, typed: true } => unsent.push(text)
+            _ => {}
         }
     }
-    s.ext_widgets = move kept
-    dismissed
+    // After the inbox, so that nothing in it passes for something newer.
+    press_esc(jobs)
+    s.queued_steers.clear()
+    s.queued_followups.clear()
+    for text in unsent { s.take_back(text) }
 }
 
 pub fn handle_escape(mut s: AppState) -> InputSubmitAction {

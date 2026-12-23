@@ -45,7 +45,7 @@ pub struct ToolError {
     pub message: str
 }
 
-pub service ToolRunner {
+pub shareable service ToolRunner {
     fn specs() -> Vec<ToolSpec>;
     fn is_mutating(name: str) -> bool;
     fn execute(
@@ -55,48 +55,6 @@ pub service ToolRunner {
         session_id: str,
         cancel: std.tasks.CancelToken,
     ) -> ToolOutput fails { ToolError };
-}
-
-/// Redacts URL userinfo (`user:pass@`) and query parameters (`?key=val`) so secrets
-/// embedded in MCP or provider URLs never leak into diagnostics, logs, or `Show`.
-pub fn redact_url_secrets(url: str) -> str {
-    let base = match (try url.find("://")) {
-        .Ok(scheme_end) => {
-            let auth_start = scheme_end + 3
-            let rest = url[auth_start..url.len()]
-            let path_off: u64 = for i in 0..rest.len() {
-                let b = rest.byte(i)
-                if b == '/' || b == '?' || b == '#' { break i }
-            } else {
-                rest.len()
-            }
-            let auth = rest[0..path_off]
-            let at_pos: Option<u64> = for i in 0..auth.len() {
-                if auth.byte(i) == '@' { break .Some(i) }
-            } else {
-                .None
-            }
-            match at_pos {
-                .Some(at) => {
-                    let b = std.bytes.Bytes.new()
-                    b.push_str(url[0..auth_start])
-                    b.push_str(rest[at + 1..rest.len()])
-                    b.to_str() ?? url.clone()
-                }
-                .None => url.clone()
-            }
-        }
-        .Err(_) => url.clone()
-    }
-    let q_pos: Option<u64> = for i in 0..base.len() {
-        if base.byte(i) == '?' { break .Some(i) }
-    } else {
-        .None
-    }
-    match q_pos {
-        .Some(pos) => "${base[0..pos]}?<redacted>"
-        .None => base
-    }
 }
 
 @derive(Eq)
@@ -154,4 +112,48 @@ pub struct McpServerSpec {
     pub eager: bool = false
     pub source: str = "sanguine"
     pub timeout_ms: u64 = 30_000u64
+}
+
+/// A directory searched for skills.
+@derive(Eq, Show)
+pub struct SkillDir {
+    pub path: str
+    /// Where it came from, for the user and the model: `repo`, `user`, `pi`, ...
+    pub source: str
+    /// The repository it is part of, which its skill files must not lead out of. `.None` for the
+    /// user's own skills, which are often links to somewhere else.
+    pub repo_root: Option<str> = .None
+}
+
+/// String field `key` of a JSON object.
+pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
+    match v.get_view(key) {
+        .Some(f) => if f is .Str { value } { .Some(value.clone()) } else { .None }
+        .None => .None
+    }
+}
+
+/// Whole-number field `key` of a JSON object.
+pub fn json_u64(v: std.json.Value, key: str) -> Option<u64> {
+    match v.get_view(key) {
+        .Some(f) => if f is .Number { value: num } { (try std.text.parse_u64(num.text)).ok() } else { .None }
+        .None => .None
+    }
+}
+
+/// Milliseconds since 1970 by the wall clock, for timestamps and token expiry.
+pub fn wall_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    if ns <= 0 { 0u64 } else { ns.to_u64() / 1_000_000 }
+}
+
+/// `raw` with everything replaced that model APIs don't accept in tool names and call ids.
+pub fn identifier_chars(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+    }
+    out.to_str() ?? ""
 }

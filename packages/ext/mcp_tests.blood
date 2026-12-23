@@ -1,0 +1,330 @@
+namespace sanguine.ext.tests
+
+priv fn call_mcp(
+    mut m: sanguine.ext.McpManager,
+    session_id: str,
+    tool: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.core.ArtifactStore,
+} {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    m.call_tool(session_id, tool, args_json, cs.token())
+}
+
+priv fn enable_mcp(
+    mut m: sanguine.ext.McpManager,
+    server: str,
+) -> Vec<sanguine.core.ToolSpec> needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+} fails { sanguine.ext.McpError } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    m.enable(server, cs.token())?
+}
+
+test "mcp stdio client connects lazily and decodes CUA base64 PNG image tool output into ArtifactStore" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-stdio-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let srv_py = tmp.join("mock_cua_mcp.py")?
+        // Real 16x16 PNG header (24 bytes with valid signature + IHDR 16x16) encoded in base64
+        let script = "import sys, json, base64\npng = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x10\\x00\\x00\\x00\\x10\\x08\\x02\\x00\\x00\\x00'\npng_b64 = base64.b64encode(png).decode('ascii')\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}},'serverInfo':{'name':'mock-cua','version':'1.0'}}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'notifications/initialized':\n        continue\n    elif m == 'tools/list':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'screenshot','description':'Capture desktop screenshot','inputSchema':{'type':'object'}},{'name':'bad_b64','description':'Bad base64','inputSchema':{'type':'object'}},{'name':'huge_img','description':'Oversized image','inputSchema':{'type':'object'}}]}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'tools/call':\n        tname = (msg.get('params') or {}).get('name', '')\n        if tname == 'screenshot':\n            res = {'content':[{'type':'text','text':'Captured 16x16 desktop frame'},{'type':'image','data':png_b64,'mimeType':'image/png'}],'isError':False}\n        elif tname == 'bad_b64':\n            res = {'content':[{'type':'image','data':'!!!not-valid-base64!!!','mimeType':'image/png'}],'isError':False}\n        elif tname == 'huge_img':\n            res = {'content':[{'type':'image','data':'A' * 14500000,'mimeType':'image/png'}],'isError':False}\n        else:\n            res = {'content':[{'type':'text','text':'unknown'}],'isError':True}\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n        sys.stdout.flush()\n"
+        std.sys.write_text(srv_py, script)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir), sanguine.curl.CurlSys } {
+            let mgr = sanguine.ext.McpManager.new([
+                sanguine.core.McpServerSpec {
+                    name: "cua",
+                    transport: .Stdio {
+                        command: "python3",
+                        args: ["-u", srv_py],
+                        env: [],
+                        cwd: tmp.path(),
+                    },
+                    eager: false,
+                    source: "sanguine",
+                },
+            ])
+            defer sanguine.ext.McpManager.shutdown(move mgr)
+            // Before enable: lazy index lists server as available (not yet connected) and 0 tools injected
+            let lazy_idx = mgr.format_lazy_index()
+            assert lazy_idx.contains("cua") && mgr.enabled_tool_specs().is_empty()
+            assert mgr.search("cua").contains("cua")
+
+            // Enable connects lazily, runs initialize -> notifications/initialized -> tools/list
+            let specs = enable_mcp(mut mgr, "cua")?
+            assert specs.len() == 3 && specs[0].name == "mcp__cua__screenshot"
+            assert mgr.enabled_tool_specs().len() == 3
+
+            // CUA screenshot tool call returns text + Image hydrated into ArtifactStore
+            let out = call_mcp(mut mgr, "s_cua", "mcp__cua__screenshot", "{}")
+            assert !out.is_error && out.blocks.len() == 2
+            assert out.blocks[0] is .Text { text } && text.contains("16x16")
+            match out.blocks[1] {
+                .Image { media_type, artifact_id, width, height } => {
+                    assert media_type == .Png && width == 16u32 && height == 16u32
+                    let stored = sanguine.core.ArtifactStore.get_bytes("s_cua", artifact_id)?
+                    assert stored.len() >= 24 && stored[0] == 0x89u8 && stored[1] == 0x50u8
+                }
+                _ => assert false
+            }
+
+            // Malformed base64 and >10 MiB payloads fail cleanly without crashing the server
+            let bad = call_mcp(mut mgr, "s_cua", "mcp__cua__bad_b64", "{}")
+            assert bad.is_error
+            let huge = call_mcp(mut mgr, "s_cua", "mcp__cua__huge_img", "{}")
+            assert huge.is_error
+        }
+    }
+}
+
+test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, and decodes SSE responses" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-http-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let listener = std.sys.Net.listen(
+            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+            std.sys.ListenOptions {},
+        )?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir), std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("MCP_HTTP_TEST_TOKEN", "mcp-secret-tok")
+            let saw_session_on_list = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
+            defer std.sync.Shared.release(move saw_session_on_list)
+            scope {
+                let srv = fork {
+                    for req_idx in 0..5u64 {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer { if (try std.sys.Net.close(move conn)) is .Err(_) {} }
+                        let buf = std.bytes.Bytes.new()
+                        for _ in 0..16u64 {
+                            let n = (try std.sys.Net.recv_upto(conn, mut buf, 8192)).ok() ?? 0
+                            if n == 0 { break }
+                            let s = std.text.from_utf8_lossy(buf.view_of())
+                            if s.contains("\r\n\r\n") { break }
+                        }
+                        let req_s = std.text.from_utf8_lossy(buf.view_of())
+                        assert req_s.contains("Authorization: Bearer mcp-secret-tok")
+                        assert req_s.contains("X-Custom-Mcp: yes")
+                        if req_idx == 0 {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}"
+                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: mcp-sess-42\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
+                        } else if req_idx == 1 {
+                            // notifications/initialized returns 202 Accepted with empty body per MCP 2025-03-26
+                            std.sys.Net.send(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
+                        } else if req_idx == 2 {
+                            if req_s.contains("Mcp-Session-Id: mcp-sess-42") {
+                                std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.store(a, true, .SeqCst) }
+                            }
+                            let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping HTTP\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"page2\"}}\n\n"
+                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n${sse}")?
+                        } else if req_idx == 3 {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"pong\",\"description\":\"Page 2 tool\",\"inputSchema\":{\"type\":\"object\"}}]}}"
+                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
+                        } else {
+                            let b = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http_pong\"}],\"isError\":false}}"
+                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
+                        }
+                    }
+                }
+                let mgr = sanguine.ext.McpManager.new([
+                    sanguine.core.McpServerSpec {
+                        name: "remote",
+                        transport: .StreamableHttp {
+                            url: "http://127.0.0.1:${port}/mcp",
+                            bearer_env: "MCP_HTTP_TEST_TOKEN",
+                            oauth_provider: .None,
+                            headers: [("X-Custom-Mcp", "yes")],
+                        },
+                        eager: false,
+                        source: "sanguine",
+                    },
+                ])
+                mgr.resolve_env_tokens()
+                let en_res = try enable_mcp(mut mgr, "remote")
+                let call_out = if en_res is .Ok(_) {
+                    call_mcp(mut mgr, "s_http", "mcp__remote__ping", "{}")
+                } else {
+                    sanguine.core.ToolOutput.error("enable failed")
+                }
+                sanguine.ext.McpManager.shutdown(move mgr)
+                let _ = std.tasks.Task.join(move srv)
+                assert en_res is .Ok(specs) && specs.len() == 2 && specs[0].name == "mcp__remote__ping" && specs[1].name == "mcp__remote__pong"
+                assert !call_out.is_error && call_out.first_text() == "http_pong"
+            }
+            let got_sess = std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.load(a, .SeqCst) }
+            assert got_sess
+        }
+    }
+}
+
+test "mcp handles >4 MiB base64 CUA screenshot, rejects corrupt/0x0 images, spills >32KiB text, paginates HTTP, and enforces HTTPS for creds" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-adv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let art_dir = tmp.join("artifacts")?
+        let srv_py = tmp.join("adv_mcp.py")?
+        // Valid 3.4 MiB PNG (~4.5 MiB base64) + 0x0 corrupt PNG + 40 KiB text
+        let script = "import sys, json, base64\nbig_png = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x04\\x00\\x00\\x00\\x03\\x00\\x08\\x02\\x00\\x00\\x00' + (b'\\x00' * 3500000)\nbig_b64 = base64.b64encode(big_png).decode('ascii')\nzero_png = base64.b64encode(b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\x02\\x00\\x00\\x00').decode('ascii')\nbig_txt = 'X' * 40000\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}) + '\\n')\n    elif m == 'notifications/initialized':\n        continue\n    elif m == 'tools/list':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'big_shot','description':'3.5MB PNG','inputSchema':{'type':'object'}},{'name':'zero_img','description':'0x0 PNG','inputSchema':{'type':'object'}},{'name':'big_txt','description':'40KB text','inputSchema':{'type':'object'}},{'name':'crash_now','description':'exit','inputSchema':{'type':'object'}}]}}) + '\\n')\n    elif m == 'tools/call':\n        t = (msg.get('params') or {}).get('name', '')\n        if t == 'big_shot':\n            res = {'content':[{'type':'image','data':big_b64,'mimeType':'image/png'}],'isError':False}\n        elif t == 'zero_img':\n            res = {'content':[{'type':'image','data':zero_png,'mimeType':'image/png'}],'isError':False}\n        elif t == 'big_txt':\n            res = {'content':[{'type':'text','text':big_txt}],'isError':False}\n        elif t == 'crash_now':\n            sys.exit(1)\n        else:\n            res = {'content':[{'type':'text','text':'ok'}],'isError':False}\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        std.sys.write_text(srv_py, script)?
+
+        provide { sanguine.core.ArtifactStore.Fs(art_dir) } {
+            let mgr = sanguine.ext.McpManager.new([
+                sanguine.core.McpServerSpec {
+                    name: "cua_big",
+                    transport: .Stdio { command: "python3", args: ["-u", srv_py], env: [], cwd: tmp.path() },
+                    eager: true,
+                    source: "sanguine",
+                },
+                sanguine.core.McpServerSpec {
+                    name: "insecure_remote",
+                    transport: .StreamableHttp {
+                        url: "http://evil.example.com/mcp",
+                        bearer_env: "SOME_TOKEN",
+                        oauth_provider: .None,
+                        headers: [],
+                    },
+                    eager: false,
+                    source: "sanguine",
+                },
+            ])
+            defer sanguine.ext.McpManager.shutdown(move mgr)
+
+            // enable_eager() connects eager=true server automatically!
+            let ewarns = scope { mgr.enable_eager(std.tasks.scope_token()) }
+            assert ewarns.is_empty() && mgr.enabled_tool_specs().len() == 4
+
+            // 3.5 MiB PNG (~4.5 MiB base64) MUST succeed without hitting 4 MiB frame cap!
+            let shot = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_shot", "{}")
+            assert !shot.is_error && shot.blocks.len() == 1
+            assert shot.blocks[0] is .Image { width: 1024u32, height: 768u32, .. }
+
+            // 0x0 / corrupt image MUST be rejected cleanly (never persisted to history!)
+            let z = call_mcp(mut mgr, "s_adv", "mcp__cua_big__zero_img", "{}")
+            assert z.is_error
+
+            // >32 KiB text output spills to ArtifactStore as ArtifactRef!
+            let bt = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_txt", "{}")
+            assert !bt.is_error && bt.blocks.len() == 1 && bt.blocks[0] is .ArtifactRef { .. }
+
+            // Crashed stdio server MUST respawn cleanly on subsequent enable()!
+            let crashed = call_mcp(mut mgr, "s_adv", "mcp__cua_big__crash_now", "{}")
+            assert crashed.is_error
+            let respawned = enable_mcp(mut mgr, "cua_big")?
+            assert respawned.len() == 4
+            let after_respawn = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_txt", "{}")
+            assert !after_respawn.is_error
+
+            // Plain http:// non-loopback server with credentials MUST be rejected fail-closed!
+            let insec = try enable_mcp(mut mgr, "insecure_remote")
+            assert insec is .Err
+        }
+    }
+}
+
+/// Answers one connection per entry of `replies`, in order, and returns the requests it got.
+priv fn answer_in_order(listener: std.os.Fd, replies: [str]) -> Vec<str> needs { std.sys.Net } {
+    let seen: Vec<str> = []
+    for reply in replies {
+        let .Ok(conn) = (try std.sys.Net.accept(listener)) else { break }
+        let buf = std.bytes.Bytes.new()
+        for _ in 0..16u64 {
+            let n = (try std.sys.Net.recv_upto(conn, mut buf, 8192)).ok() ?? 0
+            if n == 0 || std.text.from_utf8_lossy(buf.view_of()).contains("\r\n\r\n{") { break }
+        }
+        seen.push(std.text.from_utf8_lossy(buf.view_of()))
+        if (try std.sys.Net.send(conn, reply)) is .Err(_) {}
+        if (try std.sys.Net.close(move conn)) is .Err(_) {}
+    }
+    seen
+}
+
+priv fn http(status: str, extra: str, body: str) -> str {
+    "HTTP/1.1 ${status}\r\nContent-Type: application/json\r\n${extra}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+test "an HTTP reply to another request is refused, and a lost session is started over" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        // Some servers answer 400 where the spec says 404.
+        for gone in ["404 Not Found", "400 Bad Request"] {
+            let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-404-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let listener = std.sys.Net.listen(
+                .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+                std.sys.ListenOptions {},
+            )?
+            defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+            let port = std.sys.Net.local_port(listener)?
+            let init = "\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{}}}"
+            let list = "\"result\":{\"tools\":[{\"name\":\"ping\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"bare\",\"inputSchema\":{}}]}}"
+            let pong = "\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"pong\"}]}}"
+            let replies: Vec<str> = [
+                http("200 OK", "Mcp-Session-Id: s1\r\n", "{\"jsonrpc\":\"2.0\",\"id\":1,${init}"),
+                http("202 Accepted", "", ""),
+                http("200 OK", "", "{\"jsonrpc\":\"2.0\",\"id\":2,${list}"),
+                http("200 OK", "", "{\"jsonrpc\":\"2.0\",\"id\":99,${pong}"),
+                // An error for this very request leaves the session alone.
+                http("400 Bad Request", "", "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"no such file\"}}"),
+                http("503 Service Unavailable", "", ""),
+                http("200 OK", "", "{\"jsonrpc\":\"2.0\",\"id\":6,${pong}"),
+                http(gone, "", ""),
+                http("200 OK", "Mcp-Session-Id: s2\r\n", "{\"jsonrpc\":\"2.0\",\"id\":8,${init}"),
+                http("202 Accepted", "", ""),
+                http("200 OK", "", "{\"jsonrpc\":\"2.0\",\"id\":9,${list}"),
+                http("200 OK", "", "{\"jsonrpc\":\"2.0\",\"id\":10,${pong}"),
+            ]
+            provide { sanguine.core.ArtifactStore.Fs(tmp.join("artifacts")?) } {
+                let mgr = sanguine.ext.McpManager.new([
+                    sanguine.core.McpServerSpec {
+                        name: "remote",
+                        transport: .StreamableHttp { url: "http://127.0.0.1:${port}/mcp", bearer_env: "", oauth_provider: .None, headers: [] },
+                    },
+                ])
+                let early: Vec<str> = []
+                let texts: Vec<str> = []
+                let schemas: Vec<str> = []
+                let seen: Vec<str> = []
+                scope {
+                    let srv = fork { answer_in_order(listener, replies.view_of()) }
+                    if (try enable_mcp(mut mgr, "remote")) is .Ok(specs) {
+                        for t in specs { schemas.push(t.schema_json.clone()) }
+                    }
+                    for _ in 0..4u64 {
+                        early.push(call_mcp(mut mgr, "s", "mcp__remote__ping", "{}").first_text())
+                    }
+                    // One failure isn't held against a server that has answered since.
+                    let _ = try enable_mcp(mut mgr, "remote")
+                    texts.push(call_mcp(mut mgr, "s", "mcp__remote__ping", "{}").first_text())
+                    texts.push(call_mcp(mut mgr, "s", "mcp__remote__ping", "{}").first_text())
+                    let _ = try enable_mcp(mut mgr, "remote")
+                    texts.push(call_mcp(mut mgr, "s", "mcp__remote__ping", "{}").first_text())
+                    if std.tasks.Task.join(move srv) is .Ok(got) { seen = got.clone() }
+                }
+                sanguine.ext.McpManager.shutdown(move mgr)
+                assert schemas == ["{\"type\":\"object\"}", "{\"type\":\"object\"}"]
+                assert early[0].contains("no reply to the request")
+                assert early[1].contains("no such file") && early[2].contains("503") && early[3] == "pong"
+                assert texts[0].contains("mcp_enable") && texts[1].contains("mcp_enable")
+                assert texts[2] == "pong"
+                assert seen.len() == 12
+                assert seen[7].contains("Mcp-Session-Id: s1")
+                assert !seen[8].contains("Mcp-Session-Id") && seen[11].contains("Mcp-Session-Id: s2")
+            }
+        }
+    }
+}

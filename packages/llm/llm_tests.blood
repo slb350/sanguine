@@ -48,11 +48,11 @@ test "openai chat and local requests never emit artificial max_tokens cap and me
     assert body.contains("\"chat_template_kwargs\":{\"enable_thinking\":true}")
 }
 
-test "anthropic request fits required max_tokens to remaining context room" {
+test "anthropic requests always allow the model its full output" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let (spec, lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
-    let body = sanguine.llm.anthropic_encode_request(spec, lvl, sample_chat_req(), 4000)
-    assert body.contains("\"max_tokens\":4000")
+    let body = sanguine.llm.anthropic_encode_request(spec, lvl, sample_chat_req())
+    assert body.contains("\"max_tokens\":${spec.max_output_tokens}")
     assert body.contains("\"stream\":true")
 }
 
@@ -116,22 +116,17 @@ test "toml config parser loads default model, decision model, and custom provide
     assert cfg.providers.len() == 1 && cfg.models.len() == 1
 }
 
-test "anthropic opus 5.6 uses adaptive thinking with output_config effort and disabled on off" {
+test "anthropic opus 5.6 uses adaptive thinking with output_config effort at every level" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let (spec, high_lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
-    let body_high = sanguine.llm.anthropic_encode_request(spec, high_lvl, sample_chat_req(), 4000)
+    let body_high = sanguine.llm.anthropic_encode_request(spec, high_lvl, sample_chat_req())
     assert body_high.contains("\"thinking\":{\"type\":\"adaptive\"}")
     assert body_high.contains("\"output_config\":{\"effort\":\"high\"}")
     assert !body_high.contains("budget_tokens")
 
     let (_, xhigh_lvl) = reg.resolve("anthropic/claude-opus-5-6:xhigh")?
-    let body_xhigh = sanguine.llm.anthropic_encode_request(spec, xhigh_lvl, sample_chat_req(), 4000)
+    let body_xhigh = sanguine.llm.anthropic_encode_request(spec, xhigh_lvl, sample_chat_req())
     assert body_xhigh.contains("\"output_config\":{\"effort\":\"xhigh\"}")
-
-    let (_, off_lvl) = reg.resolve("anthropic/claude-opus-5-6:off")?
-    let body_off = sanguine.llm.anthropic_encode_request(spec, off_lvl, sample_chat_req(), 4000)
-    assert body_off.contains("\"thinking\":{\"type\":\"disabled\"}")
-    assert !body_off.contains("\"output_config\"")
 }
 
 test "anthropic decoder captures signature_delta, redacted_thinking, refusal stop_reason, and default-event errors" {
@@ -198,7 +193,7 @@ test "anthropic request coalesces user messages, validates tool json, skips unsi
     }
     let imgs: Map<str, Vec<u8>> = Map.new()
     imgs.insert("img1.png", [0x89u8, 0x50u8, 0x4eu8, 0x47u8])
-    let body = sanguine.llm.anthropic_encode_request_with_images(spec, lvl, req, 4000, imgs)
+    let body = sanguine.llm.anthropic_encode_request_with_images(spec, lvl, req, imgs)
     // Valid JSON document overall
     let parsed = std.json.Value.parse(body)?
     assert parsed.is_object()
@@ -466,28 +461,28 @@ test "builtin registry includes minimax and openai-codex subscription profiles" 
     assert mm.n_ctx == 196_608
     assert mm.api_key_env == "MINIMAX_API_KEY" && mm.auth_mode == .ApiKey
 
-    let (cx, cx_lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
-    assert cx.provider == "openai-codex" && cx.id == "gpt-5.3-codex"
+    let (cx, cx_lvl) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
+    assert cx.provider == "openai-codex" && cx.id == "gpt-6.2-sol"
     assert cx.kind == .OpenAiResponses && cx.auth_mode == .OAuth && cx_lvl == .High
-    let (cx54, _) = reg.resolve("openai-codex/gpt-5.4:high")?
+    let (cx54, _) = reg.resolve("openai-codex/gpt-6.3-astra:high")?
     assert cx54.kind == .OpenAiResponses && cx54.auth_mode == .OAuth
 }
 
 test "merge_config preserves OAuth auth_mode and thinking_levels and parses [oauth] configs" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let cfg = sanguine.llm.SanguineConfig.parse_toml(
-        "[models.\"openai-codex/gpt-5.3-codex\"]\nn_ctx = 272000\n\n[oauth.remote_mcp]\nauth_url = \"https://auth.example.com/authorize\"\ntoken_url = \"https://auth.example.com/token\"\nclient_id = \"cid_123\"\nscopes = \"mcp:read\"\nallowed_hosts = [\"mcp.example.com\"]\n",
+        "[models.\"openai-codex/gpt-6.2-sol\"]\nn_ctx = 272000\n\n[oauth.remote_mcp]\nauth_url = \"https://auth.example.com/authorize\"\ntoken_url = \"https://auth.example.com/token\"\nclient_id = \"cid_123\"\nscopes = \"mcp:read\"\nallowed_hosts = [\"mcp.example.com\"]\n",
     )?
     assert cfg.oauth_providers.len() == 1
     assert cfg.oauth_providers[0].name == "remote_mcp" && cfg.oauth_providers[0].allowed_hosts.len() == 1
     reg.merge_config(cfg)
-    let (cx, _) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    let (cx, _) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
     assert cx.n_ctx == 272_000 && cx.auth_mode == .OAuth && !cx.supports_thinking(.Off)
 }
 
 test "openai responses encoder and SSE stream decoder handle reasoning, text, tool calls, and usage" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
+    let (spec, lvl) = reg.resolve("openai-codex/gpt-6.2-sol:high")?
     let req = sanguine.llm.ChatRequest {
         system: "Be concise.",
         messages: [

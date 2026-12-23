@@ -1,0 +1,48 @@
+namespace sanguine.cli
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "."
+}
+
+priv fn sanguine_root() -> str needs { std.sys.Env } {
+    std.path.join(home_dir(), ".sanguine")
+}
+
+priv fn current_cwd() -> str needs { std.sys.FsSys, std.sys.Env } {
+    (try std.sys.cwd()).ok() ?? (std.sys.Env.var("PWD") ?? ".")
+}
+
+pub fn project_slug(cwd: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let norm = std.path.normalize(cwd)
+    for i in 0..norm.len() {
+        if out.len() >= 48 { break }
+        let c = norm.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok {
+            out.push_byte(c)
+        } else if out.len() > 0 && out.byte(out.len() - 1) != '-' {
+            out.push_byte('-')
+        }
+    }
+    let base = out.to_str() ?? "project"
+    let clean = if base.is_empty() { "project" } else { base }
+    let h = std.hash.fnv1a(std.bytes.of_str(norm).view_of()) & 0xffff_ffffu64
+    "${clean}-${h}"
+}
+
+pub fn auth_store_path() -> str needs { std.sys.Env } {
+    std.path.join(sanguine_root(), "auth.json")
+}
+
+pub fn trust_store_path() -> str needs { std.sys.Env } {
+    std.path.join(sanguine_root(), "trusted-repos.json")
+}
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(s)) is .Err(_) {}
+}
+
+priv fn write_stderr(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(terminal.sanitize(s))
+}

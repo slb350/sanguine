@@ -1,231 +1,5 @@
 namespace sanguine.tui
 
-@derive(Eq, Show)
-pub enum EventOutcome {
-    None
-    Redraw
-    Quit
-    ToggleFullscreen
-    CancelTurn
-    Reload
-    LoadSkill { name: str }
-    ExtCommand { cmd: str, args: str }
-    TrustRepo { approved: bool }
-    DismissExtModal
-    StartTurn { text: str }
-    QueueSteer { text: str }
-    QueueFollowUp { text: str }
-    SwitchMode { mode: sanguine.core.ExecutionMode }
-    SwitchModel { selector: str }
-    SwitchBranch { leaf_id: str }
-    Approval { decision: sanguine.core.ApprovalDecision }
-}
-
-/// ANSI sequence that moves back up over the `rows`-line inline viewport left by
-/// `terminal.host_inline_off(rows)` and clears it before writing permanent scrollback.
-pub fn erase_inline_region_seq(rows: u16) -> str {
-    if rows == 0u16 {
-        return ""
-    }
-    "\r\u{1b}[${rows}A\u{1b}[J"
-}
-
-/// Formats newly completed transcript items for native inline terminal scrollback,
-/// sanitizing all control/escape sequences and advancing `st.flushed_transcript_count`
-/// and `st.flushed_display_line_count` while retaining full history in `st.transcript`
-/// and `st.display_lines` for `Ctrl+F` fullscreen.
-pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
-    if st.flushed_transcript_count >= st.transcript.len() {
-        st.flushed_transcript_count = st.transcript.len()
-        st.flushed_display_line_count = st.display_lines.len()
-        return ""
-    }
-    let out = std.bytes.Bytes.new()
-    for i in st.flushed_transcript_count..st.transcript.len() {
-        let item = st.transcript[i]
-        let role = sanitize_display_text(item.role)
-        let body = sanitize_display_text(item.body)
-        let lines = if role == "assistant" {
-            render_markdown_lines(body, 96)
-        } else {
-            body.split("\n")
-        }
-        if lines.is_empty() {
-            out.push_str("[${role}]\n")
-        } else {
-            for j in 0..lines.len() {
-                let clean_line = sanitize_display_text(lines[j])
-                if j == 0 {
-                    out.push_str("[${role}] ${clean_line}\n")
-                } else {
-                    out.push_str("  ${clean_line}\n")
-                }
-            }
-        }
-    }
-    st.flushed_transcript_count = st.transcript.len()
-    st.flushed_display_line_count = st.display_lines.len()
-    out.to_str() ?? ""
-}
-
-@derive(Copy, Eq, Show)
-pub enum InlineTransition {
-    InlineTurnFlush { erase_rows: u16 }
-    InlineToFullscreen { erase_rows: u16 }
-    FullscreenToInline
-    ExitFromInline { erase_rows: u16 }
-    ExitFromFullscreen
-}
-
-/// Builds the exact stdout payload emitted when exiting a `tui.run` pass:
-/// - Inline exits erase the stale `erase_rows`-line inline viewport before optionally flushing turns.
-/// - Fullscreen exits omit the erase sequence (alt-screen already restored the primary screen)
-///   and flush any turns completed while in fullscreen.
-pub fn format_inline_transition_output(
-    mut st: AppState,
-    transition: InlineTransition,
-) -> str {
-    let (erase_rows, flush_turns): (u16, bool) = match transition {
-        .InlineTurnFlush { erase_rows } => (erase_rows, true)
-        .InlineToFullscreen { erase_rows } => (erase_rows, false)
-        .FullscreenToInline => (0u16, true)
-        .ExitFromInline { erase_rows } => (erase_rows, true)
-        .ExitFromFullscreen => (0u16, true)
-    }
-    let out = std.bytes.Bytes.new()
-    if erase_rows > 0u16 {
-        out.push_str(erase_inline_region_seq(erase_rows))
-    }
-    if flush_turns {
-        let chunk = take_unflushed_inline_turns(mut st)
-        if !chunk.is_empty() {
-            out.push_str(chunk)
-        }
-    }
-    out.to_str() ?? ""
-}
-
-pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        // Status HUD bar (with any extension StatusItem badges appended)
-        let pct = s.budget.percent_used()
-        let mode_lbl = s.mode.label()
-        let view_lbl = if s.fullscreen { "full" } else { "inline" }
-        let busy_lbl = if s.busy { " [streaming]" } else { "" }
-        let ext_status = std.bytes.Bytes.new()
-        for w in s.ext_widgets {
-            if w.slot == .StatusItem {
-                if w.node is .Some(n) {
-                    let s_txt = status_widget_summary(n)
-                    if !s_txt.is_empty() {
-                        ext_status.push_byte(' ')
-                        ext_status.push_str(s_txt)
-                    }
-                }
-            }
-        }
-        let ext_s = ext_status.to_str() ?? ""
-        let left = "sanguine | ${s.pinned_model} | mode:${mode_lbl}${busy_lbl}${ext_s}"
-        let right = "ctx ${pct}% (${s.budget.total_tokens}/${s.budget.n_ctx}) | ${view_lbl}"
-        tui.kit.status_bar(mut v, "hdr", left, right)
-
-        // Overlay, extension Modal widget, or manual approval banner when active
-        if s.overlay != .None || (s.pending_approval_tool is .Some(_)) {
-            draw_overlay(s, mut v)
-        }
-        for w in s.ext_widgets {
-            if w.slot == .Modal {
-                if w.node is .Some(n) {
-                    draw_widget_node(n, w.ext, mut v)
-                }
-            }
-        }
-
-        // Transcript area: fullscreen shows full scrollable VList history; inline shows ONLY
-        // unflushed active-turn lines so already-flushed scrollback turns are never duplicated.
-        let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_))
-            if s.fullscreen {
-                let hist_rows = if has_live {
-                    if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
-                } else {
-                    vis_h
-                }
-                let vr = s.vlist.visible_range(hist_rows, 0u64)
-                let end = std.num.min<u64>(vr.end, s.display_lines.len())
-                for i in vr.first..end {
-                    v.text_untrusted(s.display_lines[i])
-                }
-            } else {
-                let base = std.num.min<u64>(s.flushed_display_line_count, s.display_lines.len())
-                let active_len = s.display_lines.len() - base
-                let max_rows = if has_live {
-                    if vis_h > 6i64 { (vis_h - 6i64).to_u64() } else { 2u64 }
-                } else {
-                    vis_h.to_u64()
-                }
-                let start = if active_len > max_rows { s.display_lines.len() - max_rows } else { base }
-                for i in start..s.display_lines.len() {
-                    v.text_untrusted(s.display_lines[i])
-                }
-            }
-            if has_live {
-                if s.live_thinking.len() > 0 {
-                    v.text("... thinking ...")
-                }
-                if s.active_tool is .Some(tname) {
-                    if s.last_tool_args.is_empty() {
-                        v.text_untrusted("[running tool: ${tname}]")
-                    } else {
-                        v.text_untrusted("[running tool: ${tname} ${s.last_tool_args}]")
-                    }
-                    for w in s.ext_widgets {
-                        if w.slot == .ToolRenderer {
-                            if w.node is .Some(n) {
-                                draw_widget_node(n, w.ext, mut v)
-                            }
-                        }
-                    }
-                }
-                if s.live_text.len() > 0 {
-                    let live = s.live_text.to_str() ?? ""
-                    let lines = render_markdown_lines(live, 96)
-                    let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
-                    for i in start..lines.len() {
-                        v.text_untrusted(lines[i])
-                    }
-                }
-            }
-        }
-
-        // Declarative extension widgets (BelowTranscript + AboveInput)
-        for w in s.ext_widgets {
-            if w.slot == .BelowTranscript || w.slot == .AboveInput {
-                if w.node is .Some(n) {
-                    draw_widget_node(n, w.ext, mut v)
-                }
-            }
-        }
-
-        // Queued steer / follow-up badges & status notices
-        if !s.queued_steers.is_empty() || !s.queued_followups.is_empty() {
-            v.text("queued: ${s.queued_steers.len()} steer, ${s.queued_followups.len()} follow-up")
-        }
-        if !s.status_notice.is_empty() {
-            v.text_untrusted(s.status_notice)
-        }
-
-        // Prompt input box
-        let placeholder = if s.busy {
-            "Type to steer (Enter) or follow-up (Alt+Enter), Esc to cancel..."
-        } else {
-            "Ask Sanguine... (/context /tree /model /mode PgUp/PgDn=scroll Ctrl+F=fullscreen)"
-        }
-        tui.text_input(mut v, "prompt_input", mut s.input, placeholder)
-    }
-}
-
 /// Renders one frame and explicitly sets keyboard focus onto `"prompt_input"` so extension
 /// `Button` widgets declared above the prompt never intercept `Space` or `Enter` by default.
 pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>, mut st: AppState) {
@@ -240,356 +14,10 @@ pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>, mut st: AppState) {
     }
 }
 
-pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
-    match move msg {
-        .AgentEv { ev } => {
-            s.apply_agent_event(move ev)
-            .Redraw
-        }
-        .RequestApproval { tool_name, args_preview } => {
-            s.pending_approval_tool = .Some(sanitize_display_text(tool_name))
-            let clean_args = sanitize_display_text(args_preview)
-            let cut = utf8_floor_boundary(clean_args, 160)
-            s.pending_approval_args = clean_args[0..cut].clone()
-            .Redraw
-        }
-        .WorkerIdle => {
-            s.busy = false
-            .Redraw
-        }
-        .ExtWidgetUpdate { update } => {
-            s.apply_widget_update(move update)
-            .Redraw
-        }
-        .ExtToast { ext, text } => {
-            s.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
-            .Redraw
-        }
-        .ExtCommands { cmds } => {
-            s.ext_commands = move cmds
-            .Redraw
-        }
-        .InteropReport { report } => {
-            s.interop_report = report
-            .Redraw
-        }
-        .SystemLine { text } => {
-            s.push_transcript_line("system", text)
-            .Redraw
-        }
-        .StatusNotice { text } => {
-            s.status_notice = sanitize_display_text(text)
-            .Redraw
-        }
-        .ModelUpdated { selector, n_ctx } => {
-            s.pinned_model = selector
-            s.budget.n_ctx = n_ctx
-            .Redraw
-        }
-        .OpenTrustModal { hash, reason } => {
-            s.trust_repo_hash = hash
-            s.trust_repo_reason = reason
-            s.overlay = .RepoTrust
-            .Redraw
-        }
-        .ExtWidgetEvent { .. } => {
-            .Redraw
-        }
-        .ToggleFullscreen => {
-            s.fullscreen = !s.fullscreen
-            .Redraw
-        }
-        .CloseOverlay => {
-            s.overlay = .None
-            .Redraw
-        }
-        .SelectTreeNode { id } => {
-            s.pending_branch_switch = .Some(id)
-            s.overlay = .None
-            .Redraw
-        }
-        .SelectModel { selector } => {
-            s.pending_model_switch = .Some(selector)
-            s.overlay = .None
-            .Redraw
-        }
-        .ApproveToolOnce => {
-            s.pending_approval_tool = .None
-            s.pending_approval_args = ""
-            .Redraw
-        }
-        .ApproveToolSession => {
-            s.pending_approval_tool = .None
-            s.pending_approval_args = ""
-            .Redraw
-        }
-        .DenyTool => {
-            s.pending_approval_tool = .None
-            s.pending_approval_args = ""
-            .Redraw
-        }
-        .Quit => .Quit
-    }
-}
-
-/// Pure, unit-testable terminal event router: filters Kitty KEY_RELEASE, handles bracketed paste,
-/// manual approval `[y]/[a]/[n]/Esc`, `/tree` & `/model` keyboard navigation, `VList` scrolling,
-/// `Ctrl+F` screen toggle, `Esc` cancel, and prompt submission.
-pub fn handle_terminal_event(
-    mut st: AppState,
-    ev: terminal.Event,
-    raw_rx: [u8],
-) -> EventOutcome {
-    match ev {
-        .Resize { rows, .. } => {
-            let r = rows.to_i64()
-            st.viewport_rows = if r > 5i64 { r - 4i64 } else { 4i64 }
-            if rows > 0u32 {
-                let r16 = if rows > 65535u32 { 65535u16 } else { rows.to_u16() }
-                st.last_inline_rows = std.num.max<u16>(1u16, std.num.min<u16>(st.configured_inline_rows, r16))
-            }
-            .Redraw
-        }
-        .Paste { span } => {
-            let off = span.off.to_u64()
-            let end = off + span.len.to_u64()
-            if end <= raw_rx.len {
-                let raw_txt = std.text.from_utf8_lossy(raw_rx[off..end])
-                let clean = sanitize_display_text(raw_txt)
-                let _ = st.input.paste(clean)
-            }
-            .Redraw
-        }
-        .Key { code, mods, kind, .. } => {
-            // Filter Kitty keyboard protocol key-release events so letters/shortcuts never fire twice.
-            if kind == terminal.KEY_RELEASE {
-                return .None
-            }
-            if code == 'c' && (mods & 4u8) != 0 {
-                return .Quit
-            }
-            // Manual Mode interactive approval takes priority over normal editing.
-            if st.pending_approval_tool is .Some(_) {
-                if code == 'y' || code == 'Y' {
-                    st.pending_approval_tool = .None
-                    st.pending_approval_args = ""
-                    st.status_notice = "approved once"
-                    return .Approval { decision: .AllowOnce }
-                }
-                if code == 'a' || code == 'A' {
-                    st.pending_approval_tool = .None
-                    st.pending_approval_args = ""
-                    st.status_notice = "approved for session"
-                    return .Approval { decision: .AllowSession }
-                }
-                if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
-                    st.pending_approval_tool = .None
-                    st.pending_approval_args = ""
-                    st.status_notice = "tool denied by user"
-                    return .Approval { decision: .Deny { reason: "denied by user in manual mode" } }
-                }
-                return .None
-            }
-            // Interactive overlay navigation (/tree, /model, /context, /interop, RepoTrust)
-            match st.overlay {
-                .RepoTrust => {
-                    if code == 'y' || code == 'Y' {
-                        st.overlay = .None
-                        st.status_notice = "repository trusted and saved"
-                        return .TrustRepo { approved: true }
-                    }
-                    if code == 'n' || code == 'N' || code == terminal.KEY_ESCAPE {
-                        st.overlay = .None
-                        st.status_notice = "repo-local executables skipped (untrusted)"
-                        return .TrustRepo { approved: false }
-                    }
-                    return .None
-                }
-                .Interop => {
-                    if code == terminal.KEY_ESCAPE || code == 'q' {
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    return .None
-                }
-                .Tree => {
-                    if code == terminal.KEY_ESCAPE {
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_UP {
-                        if st.tree_picker_idx > 0 { st.tree_picker_idx -= 1 }
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_DOWN {
-                        if st.tree_picker_idx + 1 < st.tree_rows.len() { st.tree_picker_idx += 1 }
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_ENTER {
-                        if st.tree_picker_idx < st.tree_rows.len() {
-                            let id = st.tree_rows[st.tree_picker_idx].id.clone()
-                            st.overlay = .None
-                            return .SwitchBranch { leaf_id: id }
-                        }
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    return .None
-                }
-                .ModelPicker => {
-                    if code == terminal.KEY_ESCAPE {
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_UP {
-                        if st.model_picker_idx > 0 { st.model_picker_idx -= 1 }
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_DOWN {
-                        if st.model_picker_idx + 1 < st.filtered_models.len() { st.model_picker_idx += 1 }
-                        return .Redraw
-                    }
-                    if code == terminal.KEY_ENTER {
-                        if st.model_picker_idx < st.filtered_models.len() {
-                            let sel = st.filtered_models[st.model_picker_idx].clone()
-                            st.overlay = .None
-                            return .SwitchModel { selector: sel }
-                        }
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    return .None
-                }
-                .ContextHud => {
-                    if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
-                        st.overlay = .None
-                        return .Redraw
-                    }
-                    return .None
-                }
-                .None => {}
-            }
-
-            if code == 'f' && (mods & 4u8) != 0 {
-                st.fullscreen = !st.fullscreen
-                return .ToggleFullscreen
-            }
-            if code == terminal.KEY_PAGE_UP {
-                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
-                st.vlist.scroll_by(0i64 - step, st.viewport_rows)
-                return .Redraw
-            }
-            if code == terminal.KEY_PAGE_DOWN {
-                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
-                st.vlist.scroll_by(step, st.viewport_rows)
-                return .Redraw
-            }
-            if code == terminal.KEY_ESCAPE {
-                if st.overlay == .None && st.has_ext_modal() {
-                    let _ = st.clear_ext_modals()
-                    st.status_notice = "dismissed extension modal"
-                    return .DismissExtModal
-                }
-                let act = handle_escape(mut st)
-                if act is .CancelTurn {
-                    return .CancelTurn
-                }
-                return .Redraw
-            }
-            if code == terminal.KEY_ENTER {
-                let txt = st.input.text()
-                st.input.clear()
-                let was_fs = st.fullscreen
-                let as_followup = (mods & 2u8) != 0
-                let act = submit_input(mut st, txt, as_followup)
-                if st.pending_unknown_slash {
-                    st.pending_unknown_slash = false
-                    let _ = st.input.paste(txt)
-                    return .Redraw
-                }
-                if st.pending_reload {
-                    st.pending_reload = false
-                    return .Reload
-                }
-                if st.pending_skill_load is .Some(sname) {
-                    let skill_name = sname.clone()
-                    st.pending_skill_load = .None
-                    return .LoadSkill { name: skill_name }
-                }
-                if st.pending_ext_command is .Some(pair) {
-                    let c = pair.0.clone()
-                    let a = pair.1.clone()
-                    st.pending_ext_command = .None
-                    return .ExtCommand { cmd: c, args: a }
-                }
-                if st.fullscreen != was_fs {
-                    return .ToggleFullscreen
-                }
-                if st.pending_mode_switch is .Some(nm) {
-                    st.pending_mode_switch = .None
-                    return .SwitchMode { mode: nm }
-                }
-                return match move act {
-                    .Quit => .Quit
-                    .StartTurn { text } => .StartTurn { text }
-                    .QueueSteer { text } => .QueueSteer { text }
-                    .QueueFollowUp { text } => .QueueFollowUp { text }
-                    _ => .Redraw
-                }
-            }
-            let _ = st.input.handle_key(tui.KeyEvent { code, mods })
-            .Redraw
-        }
-        _ => .None
-    }
-}
-
-/// Interactive `ApprovalGate` layer bridging the background agent worker to the TUI prompt.
-pub layer InteractiveApproval(
-    rx_sink: std.sync.Sink<UiMsg>,
-    waker: terminal.Waker,
-    resp_ch: std.sync.Channel<sanguine.core.ApprovalDecision>,
-    cancel_req: std.sync.Shared<std.sync.Atomic<bool>>,
-): sanguine.core.ApprovalGate needs { terminal.TermWakeSys, std.tasks.Tasks } {
-    fn check(
-        mode: sanguine.core.ExecutionMode,
-        tool_name: str,
-        args_json: str,
-        mutating: bool,
-    ) -> sanguine.core.ApprovalDecision {
-        if mode != .Manual || !mutating {
-            return .AllowOnce
-        }
-        // Drain any stale responses before sending a new prompt
-        while resp_ch.try_recv() is .Ok(_) {}
-        if rx_sink.send(.RequestApproval {
-            tool_name: tool_name.clone(),
-            args_preview: args_json.clone(),
-        }) is .Err(_) {
-            return .Deny { reason: "UI closed before manual approval" }
-        }
-        let _ = waker.wake()
-        loop {
-            if resp_ch.try_recv() is .Ok(dec) {
-                return dec
-            }
-            let cancelled = std.sync.Shared.with(cancel_req) { a =>
-                std.sync.Atomic.load(a, .SeqCst)
-            }
-            if cancelled {
-                return .Deny { reason: "cancelled by user" }
-            }
-            if (try std.tasks.sleep(std.time.millis(20))) is .Err(_) {
-                return .Deny { reason: "approval interrupted" }
-            }
-        }
-    }
-}
-
 /// Runs the interactive terminal UI wired with live extensions, skills, MCP, interop report, and trust modal.
 /// The UI thread NEVER acquires `shared_sess`, `ext_host`, `shared_skills`, or `shared_mcp` mutexes while
-/// `tui.run` is active — all mutations route asynchronously through `cmd_ch` to `worker_loop`, eliminating deadlocks.
-pub fn run_interactive_with_extras(
+/// `tui.run` is active — all mutations route asynchronously through `cmd_ch` to `run_worker`, eliminating deadlocks.
+pub fn run_interactive(
     move sess: sanguine.agent.AgentSession,
     reg: sanguine.llm.ModelRegistry,
     s_cfg: sanguine.llm.SanguineConfig,
@@ -610,7 +38,6 @@ pub fn run_interactive_with_extras(
     std.sys.Env,
     std.sys.Stdio,
     std.tasks.Tasks,
-    sanguine.auth.AuthResolver,
     sanguine.curl.CurlSys,
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -627,15 +54,17 @@ pub fn run_interactive_with_extras(
     let rx_sink = rx_ch.sink()
     defer std.sync.Sink.release(move rx_sink)
 
-    let cmd_ch = std.sync.Channel.new<WorkerCmd>(0)
+    let cmd_ch = std.sync.Channel.new<Ask>(0)
     defer std.sync.Channel.release(move cmd_ch)
     let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(0)
     defer std.sync.Channel.release(move inbox)
-    let approval_resp = std.sync.Channel.new<sanguine.core.ApprovalDecision>(8)
-    defer std.sync.Channel.release(move approval_resp)
+    let answers = std.sync.Channel.unbounded<ApprovalAnswer>()
+    defer std.sync.Channel.release(move answers)
 
-    let cancel_req = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move cancel_req)
+    let jobs = new_job_state()
+    defer release_job_state(move jobs)
+    let quit = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move quit)
     let live_mode = std.sync.Shared.new_atomic<u8>(sess.mode.to_u8())
     defer std.sync.Shared.release_atomic(move live_mode)
 
@@ -647,6 +76,7 @@ pub fn run_interactive_with_extras(
         cfg.fullscreen,
     )
     state.interop_report = extras.interop_report.clone()
+    state.trust_repo_root = extras.trust_repo_root.clone()
     state.ext_commands = std.sync.Shared.with_mutex(ext_host) { h => h.registered_commands() }
     for sw in extras.startup_warnings {
         state.push_transcript_line("system", "warning: ${sanitize_display_text(sw)}")
@@ -656,33 +86,30 @@ pub fn run_interactive_with_extras(
     }
     if extras.needs_trust_prompt {
         state.overlay = .RepoTrust
-        state.trust_repo_root = extras.trust_repo_root.clone()
+        state.now_ms = std.sys.Clock.now() / 1_000_000
+        state.question_since_ms = state.now_ms
         state.trust_repo_hash = extras.trust_repo_hash.clone()
         state.trust_repo_reason = extras.trust_repo_reason.clone()
     }
-    state.sync_tree_from_session(sess.tree, sess.active_leaf)
+    state.apply_agent_event(.TreeUpdate { rows: sanguine.agent.build_tree_rows(sess) })
     // Pre-populate transcript when resuming an existing session and replay persisted extension states
     let init_states = sess.extension_states_on_branch()
     if !init_states.is_empty() {
         std.sync.Shared.with_mutex(ext_host) { mut h =>
-            h.replay_state(init_states.view_of())
+            h.replay_state(init_states.view_of(), .None)
         }
     }
-    if sess.active_leaf is .Some(lid) {
-        if (try sess.tree.branch_path(lid)) is .Ok(branch) {
-            for e in branch {
-                if e.kind is .Message { msg } {
-                    let role_s = match msg.role {
-                        .User => "user"
-                        .Assistant => "assistant"
-                        .Tool => "tool"
-                        .System => "system"
-                    }
-                    let txt = msg.first_text()
-                    if !txt.is_empty() {
-                        state.push_transcript_line(role_s, txt)
-                    }
-                }
+    for e in sess.active_branch() {
+        if e.kind is .Message { msg } {
+            let role_s = match msg.role {
+                .User => "user"
+                .Assistant => "assistant"
+                .Tool => "tool"
+                .System => "system"
+            }
+            let txt = msg.first_text()
+            if !txt.is_empty() {
+                state.push_transcript_line(role_s, txt)
             }
         }
     }
@@ -691,39 +118,30 @@ pub fn run_interactive_with_extras(
     state.configured_inline_rows = cfg.inline_rows
     state.last_inline_rows = cfg.inline_rows
 
-    let init_cbs = std.sync.Shared.with_mutex(ext_host) { mut h => h.drain_callbacks() }
-    for cb in move init_cbs {
-        match move cb {
-            .SetWidget { update } => state.apply_widget_update(move update)
-            .Toast { ext, text } => {
-                state.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
-            }
-            _ => {}
-        }
-    }
-
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
 
+    let ctx = WorkerCtx {
+        sess: shared_sess.share(),
+        ext: ext_host.share(),
+        skills: shared_skills.share(),
+        mcp: shared_mcp.share(),
+        jobs: jobs.share(),
+        live_mode: live_mode.share(),
+        ui: rx_sink.share(),
+        waker,
+        cfg: s_cfg.clone(),
+        extras: extras.clone(),
+    }
+    defer WorkerCtx.release(move ctx)
+
     let rc: i32 = 0
-    provide { InteractiveApproval(rx_sink, waker, approval_resp, cancel_req) } {
+    provide {
+        InteractiveApproval(rx_sink, waker, answers, jobs),
+        sanguine.auth.AuthResolver.Captured(std.sys.Env.vars()),
+    } {
         scope {
-            let worker = fork {
-                worker_loop(
-                    shared_sess,
-                    ext_host,
-                    shared_skills,
-                    shared_mcp,
-                    s_cfg,
-                    extras,
-                    cmd_ch,
-                    inbox,
-                    rx_sink,
-                    waker,
-                    cancel_req,
-                    live_mode,
-                )
-            }
+            let worker = fork { run_worker(ctx, cmd_ch, inbox, quit.token()) }
 
             loop {
                 let was_fullscreen = state.fullscreen
@@ -744,9 +162,10 @@ pub fn run_interactive_with_extras(
                     rx_ch,
                     { mut st, mut v => draw_frame(mut st, mut v) },
                     { mut st, move m =>
+                        st.now_ms = std.sys.Clock.now() / 1_000_000
                         let is_worker_idle = m is .WorkerIdle
                         if m is .ExtWidgetEvent { ext, id, kind, value } {
-                            let _ = cmd_ch.send(.ExtWidgetEvent {
+                            ask(cmd_ch, jobs, .ExtWidgetEvent {
                                 ev: sanguine.ext.UiEventPayload {
                                     ext_name: ext.clone(),
                                     id: id.clone(),
@@ -765,29 +184,30 @@ pub fn run_interactive_with_extras(
                         }
                     },
                     { mut st, ev, raw_rx =>
+                        st.now_ms = std.sys.Clock.now() / 1_000_000
                         let outcome = handle_terminal_event(mut st, ev, raw_rx)
                         match move outcome {
                             .None => .None
                             .Redraw => .Redraw
                             .Quit => .Quit
                             .Reload => {
-                                let _ = cmd_ch.send(.Reload)
+                                ask(cmd_ch, jobs, .Reload)
                                 .Redraw
                             }
                             .LoadSkill { name } => {
-                                let _ = cmd_ch.send(.LoadSkill { name })
+                                ask(cmd_ch, jobs, .LoadSkill { name })
                                 .Redraw
                             }
                             .ExtCommand { cmd, args } => {
-                                let _ = cmd_ch.send(.ExtCommand { cmd, args })
+                                ask(cmd_ch, jobs, .ExtCommand { cmd, args })
                                 .Redraw
                             }
-                            .TrustRepo { approved } => {
-                                let _ = cmd_ch.send(.TrustRepo { approved })
+                            .TrustRepo => {
+                                ask(cmd_ch, jobs, .TrustRepo { shown_hash: st.trust_repo_hash.clone() })
                                 .Redraw
                             }
-                            .DismissExtModal => {
-                                let _ = cmd_ch.send(.DismissExtModal)
+                            .DismissExtModal { exts } => {
+                                ask(cmd_ch, jobs, .DismissExtModal { exts })
                                 .Redraw
                             }
                             .ToggleFullscreen => {
@@ -795,36 +215,26 @@ pub fn run_interactive_with_extras(
                                 .Quit
                             }
                             .CancelTurn => {
-                                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, true, .SeqCst) }
-                                while inbox.try_recv() is .Ok(_) {}
-                                st.queued_steers.clear()
-                                st.queued_followups.clear()
+                                st.stop_everything(inbox, jobs)
                                 .Redraw
                             }
-                            .Approval { decision } => {
-                                let _ = approval_resp.send(move decision)
+                            .Approval { id, decision } => {
+                                let _ = answers.send(ApprovalAnswer { id, decision })
                                 .Redraw
                             }
                             .SwitchMode { mode } => {
                                 std.sync.Shared.with(live_mode) { a =>
                                     std.sync.Atomic.store(a, mode.to_u8(), .SeqCst)
                                 }
-                                let _ = cmd_ch.send(.SwitchMode { mode })
+                                ask(cmd_ch, jobs, .SwitchMode { mode })
                                 .Redraw
                             }
                             .SwitchModel { selector } => {
                                 let res_model = try reg.resolve(selector)
                                 match move res_model {
                                     .Ok((spec, lvl)) => {
-                                        let key_res = try resolve_provider_key(spec, s_cfg)
-                                        match move key_res {
-                                            .Ok(new_key) => {
-                                                let _ = cmd_ch.send(.SwitchModel { spec: move spec, thinking: lvl, api_key: new_key })
-                                            }
-                                            .Err(_) => {
-                                                st.status_notice = "missing credentials for `${spec.provider}` (kept ${st.pinned_model})"
-                                            }
-                                        }
+                                        st.status_notice = "switching to $selector..."
+                                        ask(cmd_ch, jobs, .SwitchModel { spec: move spec, thinking: lvl })
                                     }
                                     .Err(_) => {
                                         st.status_notice = "unknown model: $selector"
@@ -833,21 +243,20 @@ pub fn run_interactive_with_extras(
                                 .Redraw
                             }
                             .SwitchBranch { leaf_id } => {
-                                let _ = cmd_ch.send(.SwitchBranch { leaf_id })
+                                ask(cmd_ch, jobs, .SwitchBranch { leaf_id })
                                 .Redraw
                             }
                             .StartTurn { text } => {
-                                std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, false, .SeqCst) }
                                 st.busy = true
-                                let _ = cmd_ch.send(.RunTurn { text })
+                                ask(cmd_ch, jobs, .RunTurn { text })
                                 .Redraw
                             }
                             .QueueSteer { text } => {
-                                let _ = inbox.send(.UserSteer { text })
+                                let _ = inbox.send(.UserSteer { text, typed: true })
                                 .Redraw
                             }
                             .QueueFollowUp { text } => {
-                                let _ = inbox.send(.UserFollowUp { text })
+                                let _ = inbox.send(.UserFollowUp { text, typed: true })
                                 .Redraw
                             }
                         }
@@ -888,53 +297,11 @@ pub fn run_interactive_with_extras(
                 }
             }
 
-            std.sync.Shared.with(cancel_req) { a => std.sync.Atomic.store(a, true, .SeqCst) }
-            let _ = cmd_ch.send(.Shutdown)
+            quit.cancel()
+            ask(cmd_ch, jobs, .Shutdown)
             std.sync.Channel.close(cmd_ch)
             let _ = std.tasks.Task.join(move worker)
         }
     }
     if rc == 0 { 0u8 } else { 1u8 }
-}
-
-/// Runs the interactive terminal UI without external extensions/skills attached.
-pub fn run_interactive(
-    move sess: sanguine.agent.AgentSession,
-    reg: sanguine.llm.ModelRegistry,
-    s_cfg: sanguine.llm.SanguineConfig,
-    cfg: TuiConfig,
-) -> u8 needs {
-    terminal.HostSys,
-    terminal.TermWakeCtlSys,
-    terminal.TermWakeSys,
-    std.os.Libc,
-    std.os.ExitCleanup,
-    std.sys.Fs,
-    std.sys.Process,
-    std.sys.Clock,
-    std.sys.Env,
-    std.sys.Stdio,
-    std.tasks.Tasks,
-    sanguine.auth.AuthResolver,
-    sanguine.curl.CurlSys,
-    sanguine.llm.LlmTransport,
-    sanguine.core.ArtifactStore,
-    sanguine.core.ToolRunner,
-    sanguine.core.HookBus,
-} {
-    let empty_ext = std.sync.Shared.new_mutex(sanguine.ext.ExtensionHost.empty())
-    defer std.sync.Shared.release_mutex_with(move empty_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
-    let empty_skills = std.sync.Shared.new_mutex(sanguine.ext.SkillIndex.empty())
-    defer std.sync.Shared.release_mutex(move empty_skills)
-    let empty_mcp = std.sync.Shared.new_mutex(sanguine.ext.McpManager.empty())
-    defer std.sync.Shared.release_mutex_with(move empty_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
-    let extras = InteractiveExtras {
-        interop_report: "",
-        trust_file: "",
-        trust_repo_root: "",
-        trust_repo_hash: "",
-        trust_repo_reason: "",
-        needs_trust_prompt: false,
-    }
-    run_interactive_with_extras(move sess, reg, s_cfg, cfg, empty_ext, empty_skills, empty_mcp, extras)
 }

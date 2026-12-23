@@ -1,0 +1,89 @@
+namespace sanguine.llm
+
+// Pieces that the three request encoders share.
+
+priv fn begin_item(mut out: std.bytes.Bytes, mut first: bool) {
+    if !first { out.push_byte(',') }
+    first = false
+}
+
+pub fn sanitize_json_object(raw: str) -> str {
+    let trimmed = raw.trim()
+    match (try std.json.Value.parse(trimmed)) {
+        .Ok(v) => if v.is_object() { trimmed } else { "{}" }
+        .Err(_) => "{}"
+    }
+}
+
+/// The members of `spec.extra_body_json` without the outer braces, or `""` when there are none.
+priv fn extra_body_members(spec: ModelSpec) -> str {
+    let extra = sanitize_json_object(spec.extra_body_json)
+    if extra.len() > 2 { extra[1..extra.len() - 1].trim() } else { "" }
+}
+
+/// Emits a `tools` member, or nothing without tools. Each tool is written as `open`, its name and
+/// description, its schema under `schema_key`, and `close`.
+priv fn push_tools(
+    mut out: std.bytes.Bytes,
+    tools: [sanguine.core.ToolSpec],
+    open: str,
+    schema_key: str,
+    close: str,
+) {
+    if tools.is_empty() {
+        return
+    }
+    out.push_str(",\"tools\":[")
+    let first = true
+    for t in tools {
+        begin_item(mut out, mut first)
+        out.push_str(open)
+        out.push_str("\"name\":")
+        out.push_str(std.json.encode(t.name))
+        out.push_str(",\"description\":")
+        out.push_str(std.json.encode(t.description))
+        out.push_str(",\"${schema_key}\":")
+        out.push_str(if t.schema_json.trim().is_empty() { "{\"type\":\"object\"}" } else { sanitize_json_object(t.schema_json) })
+        out.push_str(close)
+    }
+    out.push_byte(']')
+}
+
+priv fn image_data_url(media: sanguine.core.ImageMediaType, raw: [u8]) -> str {
+    "data:${media.mime()};base64,${std.enc.base64_str(raw, .Standard)}"
+}
+
+/// What `b` says in a plain string field, or `.None` for blocks that aren't content.
+priv fn block_text(b: sanguine.core.ContentBlock) -> Option<str> {
+    match b {
+        .Text { text } => .Some(text.clone())
+        .ArtifactRef { artifact_id, preview, byte_len } => .Some("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}")
+        .Image { media_type, artifact_id, width, height } => .Some("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]")
+        _ => .None
+    }
+}
+
+/// Joins the text of `blocks`, which are separate pieces, with `sep`.
+priv fn flat_text(blocks: [sanguine.core.ContentBlock], sep: str) -> str {
+    let acc = std.bytes.Bytes.new()
+    for b in blocks {
+        if block_text(b) is .Some(text) && !text.is_empty() {
+            if !acc.is_empty() { acc.push_str(sep) }
+            acc.push_str(text)
+        }
+    }
+    acc.to_str() ?? ""
+}
+
+/// OpenAI counts cache reads and writes inside the input total. `TokenUsage` keeps them apart, as
+/// Anthropic reports them, so adding its fields never counts a token twice.
+priv fn split_cached_usage(input_total: u64, output: u64, cached: u64, written: u64) -> sanguine.core.TokenUsage {
+    let hit = std.num.min<u64>(cached, input_total)
+    let wrote = std.num.min<u64>(written, input_total - hit)
+    sanguine.core.TokenUsage {
+        input_tokens: input_total - hit - wrote,
+        output_tokens: output,
+        cache_read_tokens: hit,
+        cache_write_tokens: wrote,
+    }
+}

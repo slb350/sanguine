@@ -1,0 +1,96 @@
+namespace sanguine.agent.tests
+
+/// Cancels the turn from inside the `tool_call` hook, as if the user pressed `Esc` while it ran.
+priv layer CancellingHooks(stop: std.sync.Shared<std.sync.Atomic<bool>>, answer: sanguine.core.HookDecision): sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn fire(point: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .ToolCall && cancel is .Some(tok) {
+            std.sync.Shared.with(stop) { a => std.sync.Atomic.store(a, true, .SeqCst) }
+            tok.cancel()
+            return answer.clone()
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
+}
+
+priv layer CountingTools(runs: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true }]
+    }
+    fn is_mutating(_name: str) -> bool {
+        true
+    }
+    fn execute(_name: str, _args_json: str, _cwd: str, _session_id: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with(runs) { a => std.sync.Atomic.store(a, std.sync.Atomic.load(a, .SeqCst) + 1, .SeqCst) }
+        sanguine.core.ToolOutput.text("ran")
+    }
+}
+
+test "Esc while a hook looks at a tool call keeps the tool from running" {
+    // A `fail_closed` guard that is cut off denies the call, which is no verdict on it.
+    for answer in [sanguine.core.HookDecision.Continue, sanguine.core.HookDecision.Deny { reason: "failed closed" }] {
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let call = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([sanguine.llm.StubResponse { chunks: [bytes_of(call)] }]))
+        defer std.sync.Shared.release_mutex(move stub)
+        let stopped = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move stopped)
+        let runs = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move runs)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+            CancellingHooks(stopped, answer), sanguine.core.ApprovalGate.AutoAllow, CountingTools(runs), sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let sess = sanguine.agent.AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+            let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+            defer std.sync.Channel.release(move inbox)
+            let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+            defer std.sync.Channel.release(move ev_ch)
+            let ev_sink = ev_ch.sink()
+            defer std.sync.Sink.release(move ev_sink)
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Cancelled
+            assert std.sync.Shared.with(stopped) { a => std.sync.Atomic.load(a, .SeqCst) }
+            assert std.sync.Shared.with(runs) { a => std.sync.Atomic.load(a, .SeqCst) } == 0
+            // The model is told, so the session goes on from there.
+            let branch = sess.active_branch()
+            assert branch[branch.len() - 1].kind is .Message { msg } && msg.blocks[0] is .ToolResult { is_error: true, .. } && !msg.first_text().contains("hook")
+            assert std.text.show(branch[branch.len() - 1]).contains("cancelled by user")
+        }
+    }
+}
+
+test "saving a session appends to its file, and replaces the file when something else has changed it" {
+    provide { std.sys.MemFs } {
+        let path = "/sessions/proj/s1.jsonl"
+        let (spec, lvl) = opus()?
+        let sess = sanguine.agent.AgentSession.new("s1", "/w", path, spec.clone(), lvl, .Auto, "")
+        add(mut sess, .User, [.Text { text: "one" }])
+        assert sess.persist() is .None
+        // Of the same length, so only writing the whole file would bring the old text back.
+        std.sys.write_text(path, std.text.replace(std.sys.Fs.read_text(path)?, "one", "ONE"))?
+        add(mut sess, .Assistant, [.Text { text: "two" }])
+        assert sess.persist() is .None && sess.persist() is .None
+        assert std.sys.Fs.read_text(path)? == std.text.replace(sess.tree.to_jsonl(), "one", "ONE")
+
+        // The program died halfway through a line.
+        let whole = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, "${whole}{\"id\":\"0000")?
+        let bytes = std.sys.Fs.read(path)?
+        let back = sanguine.agent.AgentSession.new("s1", "/w", path, move spec, lvl, .Auto, "")
+        back.resume(sanguine.core.SessionTree.from_jsonl_bytes(bytes.view_of())?, bytes.view_of())
+        assert back.tree.len() == 2
+        add(mut back, .User, [.Text { text: "three" }])
+        assert back.persist() is .None
+        assert std.sys.Fs.read_text(path)? == back.tree.to_jsonl()
+
+        // Another process wrote to the file in between: ours is the version that stays.
+        std.sys.write_text(path, "${whole}\n")?
+        add(mut back, .Assistant, [.Text { text: "four" }])
+        assert back.persist() is .None
+        assert std.sys.Fs.read_text(path)? == back.tree.to_jsonl() && back.tree.len() == 4
+    }
+}

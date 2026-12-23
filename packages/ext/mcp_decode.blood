@@ -1,0 +1,104 @@
+namespace sanguine.ext
+
+priv const MAX_MCP_IMAGE_BYTES: u64 = 10_485_760
+priv const MAX_MCP_IMAGE_B64_CHARS: u64 = 14_000_000
+priv const MCP_TEXT_SPILL_BYTES: u64 = 32_768
+
+/// Adds one page of `tools/list` to `tools` and `routes`, and returns the cursor of the next one.
+priv fn parse_mcp_tools_page(
+    server_name: str,
+    raw_result: str,
+    mut tools: Vec<sanguine.core.ToolSpec>,
+    mut routes: Vec<ToolRoute>,
+    mut warnings: Vec<str>,
+) -> Option<str> {
+    let .Ok(page) = (try std.json.Value.parse(raw_result)) else { return .None }
+    if page.get_view("tools") is .Some(items) {
+        let dialect = ToolDialect { prefix: "mcp", schema_key: "inputSchema", no_description: "MCP tool", trusts_read_only: false }
+        register_tools(dialect, server_name, items, mut tools, mut routes, mut warnings)
+    }
+    let next = sanguine.core.json_str(page, "nextCursor") ?? ""
+    if next.is_empty() { .None } else { .Some(next) }
+}
+
+priv fn push_text_or_spill(
+    session_id: str,
+    txt: str,
+    mut blocks: Vec<sanguine.core.ContentBlock>,
+) needs { sanguine.core.ArtifactStore } {
+    if txt.len() > MCP_TEXT_SPILL_BYTES {
+        let bytes = std.bytes.of_str(txt)
+        if (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", bytes.view_of())) is .Ok(art_id) {
+            let cut = std.num.min<u64>(txt.len(), 2_048u64)
+            let preview = std.text.from_utf8_lossy(bytes.view_of()[0..cut])
+            blocks.push(.ArtifactRef {
+                artifact_id: art_id,
+                preview: "${preview}\n...[truncated ${txt.len()} bytes; full output stored in artifact]",
+                byte_len: txt.len(),
+            })
+            return
+        }
+    }
+    blocks.push(.Text { text: txt.clone() })
+}
+
+/// Checks an image an MCP server returned and stores it, or says what is wrong with it.
+priv fn store_mcp_image(
+    session_id: str,
+    item: std.json.Value,
+) -> Result<sanguine.core.ContentBlock, str> needs { sanguine.core.ArtifactStore } {
+    let mime = sanguine.core.json_str(item, "mimeType") ?? ""
+    let .Some(declared) = sanguine.core.ImageMediaType.from_mime(mime) else {
+        return .Err("MCP returned unsupported image MIME type `$mime`")
+    }
+    let b64 = sanguine.core.json_str(item, "data") ?? ""
+    if b64.is_empty() || b64.len() > MAX_MCP_IMAGE_B64_CHARS {
+        return .Err("MCP image payload missing or exceeded 10 MiB limit")
+    }
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(b64).view_of(), .Standard)
+    let .Ok(bytes) = move decoded else {
+        return .Err("MCP image payload contained malformed base64")
+    }
+    if bytes.len() > MAX_MCP_IMAGE_BYTES {
+        return .Err("MCP decoded image exceeded 10 MiB limit")
+    }
+    let .Some((media_type, width, height)) = sanguine.core.detect_image(bytes.view_of()) else {
+        return .Err("MCP image bytes failed `$mime` header/dimension validation")
+    }
+    if media_type != declared || width == 0u32 || height == 0u32 {
+        return .Err("MCP image bytes failed `$mime` header/dimension validation")
+    }
+    match (try sanguine.core.ArtifactStore.put_bytes(session_id, media_type.ext(), bytes.view_of())) {
+        .Ok(artifact_id) => .Ok(.Image { media_type, artifact_id, width, height })
+        .Err(_) => .Err("failed to store MCP image artifact")
+    }
+}
+
+/// Turns the result of `tools/call` into tool output. Content the model can't be given as text or
+/// an image, and results without any, are passed on as JSON.
+priv fn decode_mcp_tool_result(
+    session_id: str,
+    raw_result: str,
+) -> sanguine.core.ToolOutput needs { sanguine.core.ArtifactStore } {
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    let is_error = false
+    if (try std.json.Value.parse(raw_result)) is .Ok(result) {
+        is_error = result.get_view("isError") is .Some(flag) && flag is .Bool { value: true }
+        if result.get_view("content") is .Some(content) && content is .List { items } {
+            for item in items.view_of() {
+                match sanguine.core.json_str(item, "type") ?? "" {
+                    "text" => push_text_or_spill(session_id, sanguine.core.json_str(item, "text") ?? "", mut blocks)
+                    "image" => match store_mcp_image(session_id, item) {
+                        .Ok(block) => blocks.push(block)
+                        .Err(why) => return sanguine.core.ToolOutput.error(why)
+                    }
+                    _ => push_text_or_spill(session_id, std.json.encode(item), mut blocks)
+                }
+            }
+        }
+    }
+    if blocks.is_empty() {
+        push_text_or_spill(session_id, raw_result, mut blocks)
+    }
+    sanguine.core.ToolOutput { blocks: move blocks, is_error }
+}

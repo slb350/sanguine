@@ -1,16 +1,28 @@
 namespace sanguine.ext
 
+/// Whether the files that a repository would have Sanguine run are the ones the user approved.
 @derive(Eq, Show)
 pub enum TrustStatus {
     Trusted
-    Untrusted { reason: str }
-    Modified { old_hash: str, new_hash: str }
+    /// `hash` stands for those files as they are now. `old_hash` is what was approved before, if
+    /// anything was.
+    NeedsApproval { hash: str, old_hash: Option<str> }
+}
+
+/// Why the user is being asked.
+pub fn trust_question(old_hash: Option<str>) -> str {
+    if old_hash is .Some(_) {
+        "files that this repository runs have changed since you approved it"
+    } else {
+        "this repository has its own extensions or MCP servers, which you haven't approved yet"
+    }
 }
 
 priv enum ExecArtifactKind {
-    File { full_path: str }
-    Symlink { target: str, resolved_file: Option<str> }
-    Sentinel { detail: str }
+    File { path: str }
+    Link { target: str, file: Option<str> }
+    /// Something that can't be read, which is still part of what gets approved.
+    Odd { detail: str }
 }
 
 priv struct ExecArtifact {
@@ -18,224 +30,146 @@ priv struct ExecArtifact {
     kind: ExecArtifactKind
 }
 
-priv fn already_visited(visited: [str], key: str) -> bool {
-    for v in visited {
-        if v == key { break true }
-    } else {
-        false
-    }
+priv fn add_odd(rel: str, detail: str, mut out: Vec<ExecArtifact>) {
+    out.push(ExecArtifact { rel: rel.clone(), kind: .Odd { detail: detail.clone() } })
 }
 
-priv fn resolve_link_path(link_path: str, target: str) -> str {
-    if target.starts_with("/") {
-        return std.path.normalize(target)
+/// Adds the entry at `full`, which isn't a directory. When it is a link to one, returns where that is.
+priv fn add_entry(
+    full: str,
+    rel: str,
+    kind: std.sys.FileKind,
+    mut out: Vec<ExecArtifact>,
+) -> Option<str> needs { std.sys.Fs } {
+    match kind {
+        .File => out.push(ExecArtifact { rel: rel.clone(), kind: .File { path: full.clone() } })
+        .Symlink => {
+            let target = (try std.sys.Fs.read_link(full)).ok() ?? "?"
+            let end = (try std.sys.Fs.resolve(full)).ok() ?? ""
+            let end_kind = if end.is_empty() { std.Option<std.sys.FileKind>.None } else { sanguine.core.real_kind(end) }
+            match end_kind {
+                .Some(.File) => out.push(ExecArtifact { rel: rel.clone(), kind: .Link { target, file: .Some(end) } })
+                .Some(.Dir) => {
+                    out.push(ExecArtifact { rel: rel.clone(), kind: .Link { target, file: .None } })
+                    return .Some(end)
+                }
+                _ => add_odd(rel, "link to nothing readable: $target", mut out)
+            }
+        }
+        _ => add_odd(rel, "not a regular file", mut out)
     }
-    let parent = (try std.path.parent(link_path)).ok() ?? "."
-    std.path.normalize(std.path.join(parent, target))
+    .None
 }
 
 priv fn collect_files_recursive(
     dir: str,
     rel_prefix: str,
     mut out: Vec<ExecArtifact>,
-    mut visited: Vec<str>,
+    mut visited: Set<str>,
     depth: u64,
 ) needs { std.sys.Fs } {
     if depth > 16 {
-        out.push(ExecArtifact {
-            rel: rel_prefix.clone(),
-            kind: .Sentinel { detail: "DEPTH_LIMIT_EXCEEDED" },
-        })
+        add_odd(rel_prefix, "nested too deeply", mut out)
         return
     }
-    let canon = (try std.sys.Fs.resolve(dir)).ok() ?? std.path.normalize(dir)
-    if already_visited(visited.view_of(), canon) {
-        out.push(ExecArtifact {
-            rel: rel_prefix.clone(),
-            kind: .Sentinel { detail: "SYMLINK_CYCLE:$canon" },
-        })
+    if !visited.insert((try std.sys.Fs.resolve(dir)).ok() ?? std.path.normalize(dir)) {
+        add_odd(rel_prefix, "directory seen before", mut out)
         return
     }
-    visited.push(canon)
-
-    let list_res = try std.sys.Fs.list(dir)
-    let .Ok(entries) = move list_res else {
+    let listed = try std.sys.Fs.list(dir)
+    let .Ok(entries) = move listed else {
         if (try std.sys.Fs.exists(dir)).ok() ?? false {
-            out.push(ExecArtifact {
-                rel: rel_prefix.clone(),
-                kind: .Sentinel { detail: "UNLISTABLE_DIR" },
-            })
+            add_odd(rel_prefix, "unreadable directory", mut out)
         }
         return
     }
-    for e in move entries {
-        if e.name == "." || e.name == ".." {
-            continue
-        }
+    for e in entries {
+        if e.name == "." || e.name == ".." { continue }
         let full = std.path.join(dir, e.name)
-        let rel = if rel_prefix.is_empty() { e.name.clone() } else { "${rel_prefix}/${e.name}" }
-        match e.kind {
-            .Dir => collect_files_recursive(full, rel, mut out, mut visited, depth + 1)
-            .File => out.push(ExecArtifact { rel, kind: .File { full_path: full } })
-            .Symlink => {
-                let target = (try std.sys.Fs.read_link(full)).ok() ?? "UNREADABLE_LINK"
-                let resolved = (try std.sys.Fs.resolve(full)).ok() ?? resolve_link_path(full, target)
-                let target_st = try std.sys.Fs.stat(resolved)
-                match target_st {
-                    .Ok(st) => {
-                        if st.kind is .Dir {
-                            out.push(ExecArtifact {
-                                rel: rel.clone(),
-                                kind: .Symlink { target, resolved_file: .None },
-                            })
-                            collect_files_recursive(resolved, rel, mut out, mut visited, depth + 1)
-                        } else if st.kind is .File {
-                            out.push(ExecArtifact {
-                                rel,
-                                kind: .Symlink { target, resolved_file: .Some(resolved) },
-                            })
-                        } else {
-                            out.push(ExecArtifact {
-                                rel,
-                                kind: .Sentinel { detail: "SYMLINK_SPECIAL:$target" },
-                            })
-                        }
-                    }
-                    .Err(_) => {
-                        out.push(ExecArtifact {
-                            rel,
-                            kind: .Sentinel { detail: "DANGLING_SYMLINK:$target" },
-                        })
-                    }
-                }
-            }
-            _ => {
-                out.push(ExecArtifact {
-                    rel,
-                    kind: .Sentinel { detail: "NON_REGULAR_ENTRY" },
-                })
-            }
+        let rel = "${rel_prefix}/${e.name}"
+        let subdir: Option<str> = if e.kind is .Dir { .Some(full) } else { add_entry(full, rel, e.kind, mut out) }
+        if subdir is .Some(d) {
+            collect_files_recursive(d, rel, mut out, mut visited, depth + 1)
         }
     }
 }
 
-priv fn add_if_file_or_link(repo_root: str, rel: str, mut out: Vec<ExecArtifact>) needs { std.sys.Fs } {
+priv fn add_if_present(repo_root: str, rel: str, mut out: Vec<ExecArtifact>) needs { std.sys.Fs } {
     let full = std.path.join(repo_root, rel)
-    let lst = try std.sys.Fs.lstat(full)
-    let .Ok(st) = lst else {
-        return
-    }
-    match st.kind {
-        .File => out.push(ExecArtifact { rel: rel.clone(), kind: .File { full_path: full } })
-        .Symlink => {
-            let target = (try std.sys.Fs.read_link(full)).ok() ?? "UNREADABLE_LINK"
-            let resolved = (try std.sys.Fs.resolve(full)).ok() ?? resolve_link_path(full, target)
-            if (try std.sys.Fs.stat(resolved)) is .Ok(rst) && rst.kind is .File {
-                out.push(ExecArtifact {
-                    rel: rel.clone(),
-                    kind: .Symlink { target, resolved_file: .Some(resolved) },
-                })
-            } else {
-                out.push(ExecArtifact {
-                    rel: rel.clone(),
-                    kind: .Sentinel { detail: "DANGLING_CONFIG_SYMLINK:$target" },
-                })
-            }
-        }
-        _ => {
-            out.push(ExecArtifact {
-                rel: rel.clone(),
-                kind: .Sentinel { detail: "NON_FILE_CONFIG" },
-            })
-        }
+    if (try std.sys.Fs.lstat(full)) is .Ok(st) && !(st.kind is .Dir) {
+        let _ = add_entry(full, rel, st.kind, mut out)
     }
 }
 
-priv fn sort_artifacts_by_rel(mut items: Vec<ExecArtifact>) {
-    let n = items.len()
-    let i: u64 = 1
-    while i < n {
-        let j = i
-        while j > 0 && items[j].rel < items[j - 1].rel {
-            let tmp = items[j - 1].clone()
-            items[j - 1] = items[j].clone()
-            items[j] = move tmp
-            j -= 1
-        }
-        i += 1
-    }
-}
-
+/// Everything in the repository that approving it allows to run: extensions, the configs that
+/// define MCP servers, and the files both name in their commands. What those files load in turn is
+/// not followed.
 priv fn collect_repo_exec_artifacts(repo_root: str) -> Vec<ExecArtifact> needs { std.sys.Fs } {
     let norm = std.path.normalize(repo_root)
     let files: Vec<ExecArtifact> = []
-    let visited: Vec<str> = []
+    let visited: Set<str> = Set.new()
     collect_files_recursive(std.path.join(norm, ".sanguine/extensions"), ".sanguine/extensions", mut files, mut visited, 0)
-    add_if_file_or_link(norm, ".sanguine/mcp.json", mut files)
-    add_if_file_or_link(norm, ".sanguine/config.toml", mut files)
-    collect_files_recursive(std.path.join(norm, ".pi/extensions"), ".pi/extensions", mut files, mut visited, 0)
-    add_if_file_or_link(norm, ".pi/mcp.json", mut files)
-    add_if_file_or_link(norm, ".codex/config.toml", mut files)
-    sort_artifacts_by_rel(mut files)
+    for rel in [".sanguine/mcp.json", ".pi/mcp.json", ".codex/config.toml"] {
+        add_if_present(norm, rel, mut files)
+    }
+    let seen: Set<str> = Set.new()
+    let configs: Vec<str> = []
+    for f in files {
+        let full = std.path.join(norm, f.rel)
+        if f.rel.ends_with("/extension.toml") || !f.rel.starts_with(".sanguine/extensions/") {
+            configs.push(full.clone())
+        }
+        let _ = seen.insert(full)
+    }
+    for c in configs {
+        collect_referenced_files(norm, c, mut seen, mut files)
+    }
+    files.sort_by({ a, b => std.Ord.cmp(a.rel, b.rel) })
     files
 }
 
-/// Returns `true` if `repo_root` contains any repo-local executable extension or MCP/config
-/// files (including symlinks, skipped-name directories, or dangling/unreadable entries) that
-/// require user trust approval before loading.
-pub fn repo_has_local_executables(repo_root: str) -> bool needs { std.sys.Fs } {
-    !collect_repo_exec_artifacts(repo_root).is_empty()
+priv fn hash_field(mut h: std.crypto.Sha256, data: [u8]) {
+    let len = std.bytes.Bytes.new()
+    len.push_u64(data.len())
+    h.update(len.view_of())
+    h.update(data)
 }
 
-/// Computes a deterministic SHA-256 hex digest over all repo-local executable extension
-/// scripts, symlink targets + resolved contents, and MCP/tool config files under `repo_root`.
-pub fn compute_repo_exec_hash(repo_root: str) -> str needs { std.sys.Fs } {
-    let items = collect_repo_exec_artifacts(repo_root)
-    let acc = std.bytes.Bytes.new()
-    for item in move items {
-        acc.push_str(item.rel)
-        acc.push_byte(0u8)
+priv fn hash_file(mut h: std.crypto.Sha256, path: str) needs { std.sys.Fs } {
+    let read = try std.sys.Fs.read(path)
+    let .Ok(data) = move read else {
+        hash_field(mut h, b"unreadable")
+        return
+    }
+    hash_field(mut h, data.view_of())
+}
+
+priv fn hash_artifacts(items: [ExecArtifact]) -> str needs { std.sys.Fs } {
+    let h = std.crypto.Sha256.new()
+    for item in items {
+        hash_field(mut h, std.bytes.of_str(item.rel).view_of())
         match item.kind {
-            .File { full_path } => {
-                acc.push_str("F")
-                acc.push_byte(0u8)
-                let bytes_res = try std.sys.Fs.read(full_path)
-                match move bytes_res {
-                    .Ok(b) => {
-                        acc.push_u64(b.len())
-                        acc.push_byte(0u8)
-                        acc.push_bytes(b.view_of())
-                    }
-                    .Err(_) => acc.push_str("UNREADABLE")
-                }
+            .File { path } => {
+                h.update(b"F")
+                hash_file(mut h, path)
             }
-            .Symlink { target, resolved_file } => {
-                acc.push_str("L")
-                acc.push_byte(0u8)
-                acc.push_str(target)
-                acc.push_byte(0u8)
-                if resolved_file is .Some(rf) {
-                    let bytes_res = try std.sys.Fs.read(rf)
-                    match move bytes_res {
-                        .Ok(b) => {
-                            acc.push_u64(b.len())
-                            acc.push_byte(0u8)
-                            acc.push_bytes(b.view_of())
-                        }
-                        .Err(_) => acc.push_str("UNREADABLE_LINK_TARGET")
-                    }
-                }
+            .Link { target, file } => {
+                h.update(b"L")
+                hash_field(mut h, std.bytes.of_str(target).view_of())
+                if file is .Some(path) { hash_file(mut h, path) }
             }
-            .Sentinel { detail } => {
-                acc.push_str("S")
-                acc.push_byte(0u8)
-                acc.push_str(detail)
+            .Odd { detail } => {
+                h.update(b"O")
+                hash_field(mut h, std.bytes.of_str(detail).view_of())
             }
         }
-        acc.push_byte(0u8)
     }
-    let digest = std.crypto.sha256(acc.view_of())
-    std.enc.hex_32(digest)
+    std.enc.hex_32(h.finish())
+}
+
+/// A SHA-256 digest over everything that approving `repo_root` allows to run.
+pub fn compute_repo_exec_hash(repo_root: str) -> str needs { std.sys.Fs } {
+    hash_artifacts(collect_repo_exec_artifacts(repo_root).view_of())
 }
 
 priv fn load_trust_map(trust_file: str) -> Vec<(str, str)> needs { std.sys.Fs } {
@@ -275,24 +209,32 @@ priv fn encode_trust_map(entries: [(str, str)]) -> str {
     out.to_str() ?? "{}\n"
 }
 
-/// Checks whether `repo_root`'s local executable config matches its recorded SHA-256 trust hash.
-/// Repos without any local executable configs return `.Trusted` automatically.
+/// Compares what `repo_root` would run with what the user approved. A repository that runs nothing
+/// needs no approval.
 pub fn check_repo_trust(trust_file: str, repo_root: str) -> TrustStatus needs { std.sys.Fs } {
-    if !repo_has_local_executables(repo_root) {
+    let items = collect_repo_exec_artifacts(repo_root)
+    if items.is_empty() {
         return .Trusted
     }
-    let norm = std.path.normalize(repo_root)
-    let cur_hash = compute_repo_exec_hash(norm)
-    let entries = load_trust_map(trust_file)
-    for pair in move entries {
-        if pair.0 == norm {
-            if pair.1 == cur_hash {
-                return .Trusted
-            }
-            return .Modified { old_hash: pair.1, new_hash: cur_hash }
-        }
+    let hash = hash_artifacts(items.view_of())
+    let approved = load_trust_map(trust_file)
+    let old_hash = sanguine.core.find_var(approved.view_of(), std.path.normalize(repo_root))
+    if old_hash is .Some(h) && h == hash { .Trusted } else { .NeedsApproval { hash, old_hash } }
+}
+
+/// Records approval of exactly what the user was shown. If anything changed while the prompt was
+/// open, nothing is recorded and the current hash is returned so it can be shown again.
+pub fn approve_displayed_trust(
+    trust_file: str,
+    repo_root: str,
+    shown_hash: str,
+) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let now = compute_repo_exec_hash(repo_root)
+    if now != shown_hash {
+        return .Some(now)
     }
-    .Untrusted { reason: "repository contains local extensions or MCP configs not yet trusted" }
+    record_repo_trust(trust_file, repo_root, shown_hash)?
+    .None
 }
 
 /// Persists SHA-256 trust approval for `repo_root` into `trust_file` under an exclusive lock.

@@ -1,0 +1,252 @@
+namespace sanguine.ext
+
+@derive(Copy, Eq, Show)
+pub enum ExtScope {
+    User
+    Infra
+}
+
+@derive(Copy, Eq, Show)
+pub enum FailurePolicy {
+    FailOpen
+    FailClosed
+}
+
+@derive(Eq, Show)
+pub struct ExtensionManifest {
+    pub name: str
+    pub dir: str
+    pub command: str
+    pub args: Vec<str>
+    pub scope: ExtScope = .User
+    pub hooks: Vec<(str, FailurePolicy)> = []
+    pub commands: Vec<str> = []
+    pub timeout_ms: u64 = 5_000u64
+}
+
+@derive(Eq, Show)
+pub enum ExtError {
+    InvalidManifest { message: str }
+}
+
+priv struct FailedGuard {
+    priv name: str
+    priv reason: str
+    priv denied_hooks: Vec<str>
+}
+
+pub fn hook_point_name(point: sanguine.core.HookPoint) -> str {
+    match point {
+        .SessionStart => "session_start"
+        .TurnStart => "turn_start"
+        .ContextBuild => "context_build"
+        .PreRequest => "pre_request"
+        .PostRequest => "post_request"
+        .ToolCall => "tool_call"
+        .ToolResult => "tool_result"
+        .PreCompact => "pre_compact"
+        .PostCompact => "post_compact"
+        .TurnEnd => "turn_end"
+        .SessionEnd => "session_end"
+    }
+}
+
+priv const HOOK_POINTS: [sanguine.core.HookPoint; 11] = [
+    .SessionStart, .TurnStart, .ContextBuild, .PreRequest, .PostRequest, .ToolCall,
+    .ToolResult, .PreCompact, .PostCompact, .TurnEnd, .SessionEnd,
+]
+
+priv fn is_known_hook_name(name: str) -> bool {
+    HOOK_POINTS.any({ point => hook_point_name(point) == name })
+}
+
+/// The strings in the array `tbl.key`.
+priv fn read_str_array(tbl: toml.Value, key: str) -> Vec<str> {
+    match tbl.get(key) {
+        .Some(v) => sanguine.llm.string_items(v)
+        .None => []
+    }
+}
+
+pub fn parse_extension_manifest(dir: str, toml_src: str) -> ExtensionManifest fails { ExtError } {
+    let parsed = try toml.parse(toml_src)
+    let .Ok(doc) = move parsed else {
+        fail ExtError.InvalidManifest { message: "invalid TOML in extension.toml under `$dir`" }
+    }
+    let name = doc.get_str("name") ?? ""
+    if name.is_empty() || !sanguine.core.is_safe_session_id(name) {
+        fail ExtError.InvalidManifest { message: "extension.toml under `$dir` has missing or invalid `name`" }
+    }
+    let command = doc.get_str("command") ?? ""
+    if command.is_empty() {
+        fail ExtError.InvalidManifest { message: "extension `$name` missing `command`" }
+    }
+    let scope_str = doc.get_str("scope") ?? "user"
+    let scope: ExtScope = match scope_str {
+        "user" => .User
+        "infra" => .Infra
+        _ => fail ExtError.InvalidManifest { message: "extension `$name` has invalid scope `$scope_str`" }
+    }
+    let raw_timeout = if doc.get_int("timeout_ms") is .Some(v) && v > 0 {
+        v.to_u64()
+    } else {
+        5_000u64
+    }
+    let timeout_ms = std.num.clamp<u64>(raw_timeout, 100u64, MAX_CALL_MS)
+    let hooks: Vec<(str, FailurePolicy)> = []
+    if doc.get("hooks") is .Some(hval) {
+        let .Table(entries) = hval else {
+            fail ExtError.InvalidManifest { message: "extension `$name` `[hooks]` must be a table" }
+        }
+        for e in entries {
+            if !is_known_hook_name(e.key) {
+                fail ExtError.InvalidManifest { message: "extension `$name` declares unknown hook `${e.key}`" }
+            }
+            let .Str(pol_str) = e.value else {
+                fail ExtError.InvalidManifest { message: "extension `$name` hook `${e.key}` policy must be a string" }
+            }
+            let pol: FailurePolicy = match pol_str {
+                "fail_open" => .FailOpen
+                "fail_closed" => .FailClosed
+                _ => fail ExtError.InvalidManifest { message: "extension `$name` hook `${e.key}` has invalid policy `$pol_str`" }
+            }
+            hooks.push((e.key.clone(), pol))
+        }
+    }
+    ExtensionManifest {
+        name,
+        dir: dir.clone(),
+        command,
+        args: read_str_array(doc, "args"),
+        scope,
+        hooks,
+        commands: read_str_array(doc, "commands"),
+        timeout_ms,
+    }
+}
+
+priv fn manifest_hook_policy(m: ExtensionManifest, hook_name: str) -> Option<FailurePolicy> {
+    for pair in m.hooks {
+        if pair.0 == hook_name {
+            return .Some(pair.1)
+        }
+    }
+    .None
+}
+
+priv fn failed_guard_from_manifest(mf: ExtensionManifest, reason: str) -> Option<FailedGuard> {
+    let denied: Vec<str> = []
+    for pair in mf.hooks {
+        if pair.1 == .FailClosed {
+            denied.push(pair.0.clone())
+        }
+    }
+    if denied.is_empty() {
+        return .None
+    }
+    .Some(FailedGuard {
+        name: mf.name.clone(),
+        reason: reason.clone(),
+        denied_hooks: move denied,
+    })
+}
+
+priv fn failed_guard_blocks(fg: FailedGuard, hk_name: str) -> bool {
+    fg.denied_hooks.contains(hk_name)
+}
+
+/// Two extensions can't share a name. The one found first wins (the repository's over the user's),
+/// except that nothing may take the place of a `fail_closed` guard found later. Of two guards with
+/// one name only one can run, so what the other guarded is refused.
+priv fn add_manifest(
+    mut found: Vec<ExtensionManifest>,
+    move mf: ExtensionManifest,
+    mut failed_guards: Vec<FailedGuard>,
+    mut warnings: Vec<str>,
+) {
+    let clash: Option<u64> = for i in 0..found.len() {
+        if found[i].name == mf.name { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(at) = clash else {
+        found.push(move mf)
+        return
+    }
+    let ignored = mf.clone()
+    if failed_guard_from_manifest(mf, "") is .Some(_) {
+        ignored = found[at].clone()
+        found[at] = mf.clone()
+    }
+    let kept = found[at].dir.clone()
+    warnings.push("two extensions are named `${mf.name}`: using `$kept`, ignoring `${ignored.dir}`")
+    if failed_guard_from_manifest(ignored, "it shares its name with the one in `$kept`") is .Some(fg) {
+        failed_guards.push(move fg)
+    }
+}
+
+/// Names of the visible directories in `dir`, links included, in a stable order.
+priv fn sorted_subdirs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    if (try std.sys.Fs.list(dir)) is .Ok(entries) {
+        for e in entries {
+            if (e.kind is .Dir || e.kind is .Symlink) && !e.name.starts_with(".") {
+                names.push(e.name.clone())
+            }
+        }
+    }
+    names.sort()
+    names
+}
+
+priv fn discover_manifests(
+    dirs: [str],
+    include_user: bool,
+    mut failed_guards: Vec<FailedGuard>,
+    mut warnings: Vec<str>,
+) -> Vec<ExtensionManifest> needs { std.sys.Fs } {
+    let out: Vec<ExtensionManifest> = []
+    for base in dirs {
+        if base.is_empty() || !((try std.sys.Fs.exists(base)).ok() ?? false) {
+            continue
+        }
+        for sub in sorted_subdirs(base) {
+            let ext_dir = std.path.join(base, sub)
+            let mf_path = std.path.join(ext_dir, "extension.toml")
+            if !((try std.sys.Fs.exists(mf_path)).ok() ?? false) {
+                continue
+            }
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(mf_path)
+            let .Some(raw) = move raw_opt else {
+                let msg = "unable to read extension manifest `$mf_path`"
+                warnings.push(msg.clone())
+                failed_guards.push(FailedGuard {
+                    name: sub.clone(),
+                    reason: move msg,
+                    denied_hooks: ["tool_call", "pre_request"],
+                })
+                continue
+            }
+            let mf_res = try parse_extension_manifest(ext_dir, raw)
+            match move mf_res {
+                .Ok(mf) => {
+                    if !include_user && mf.scope == .User {
+                        continue
+                    }
+                    add_manifest(mut out, move mf, mut failed_guards, mut warnings)
+                }
+                .Err(e) => {
+                    let msg = std.text.show(e)
+                    warnings.push(msg.clone())
+                    // Unknown/invalid manifest policy fails closed for tool_call & pre_request
+                    failed_guards.push(FailedGuard {
+                        name: sub.clone(),
+                        reason: move msg,
+                        denied_hooks: ["tool_call", "pre_request"],
+                    })
+                }
+            }
+        }
+    }
+    out
+}

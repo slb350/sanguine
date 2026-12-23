@@ -40,17 +40,6 @@ priv fn extract_pi_api_key_env(raw: str) -> str {
     ""
 }
 
-priv fn is_local_or_lan_url(url: str) -> bool {
-    url.starts_with("http://")
-        || url.contains("127.0.0.1")
-        || url.contains("localhost")
-        || url.contains("://10.")
-        || url.contains("://192.168.")
-        || url.contains("://172.16.")
-        || url.contains("://172.17.")
-        || url.contains(".local")
-}
-
 priv fn parse_pi_models_json(
     path: str,
     mut models: Vec<sanguine.llm.ModelSpec>,
@@ -64,80 +53,58 @@ priv fn parse_pi_models_json(
         warnings.push("interop (pi): unable to read `$path`")
         return
     }
-    let root_opt: Option<std.json.Value> = try std.json.decode<std.json.Value>(raw)
-    let .Some(.Object { keys, values }) = move root_opt else {
+    let parsed = try std.json.Value.parse(raw)
+    let .Ok(root) = move parsed else {
         warnings.push("interop (pi): malformed JSON in `$path`")
         return
     }
-    let n = std.num.min<u64>(keys.len(), values.len())
-    for i in 0..n {
-        if keys[i] != "providers" { continue }
-        let .Object { keys: pk, values: pv } = values[i] else { continue }
-        let pn = std.num.min<u64>(pk.len(), pv.len())
-        for j in 0..pn {
-            let prov_name = pk[j].clone()
-            let .Object { keys: fk, values: fv } = pv[j] else { continue }
-            let base_url = json_field_str(fk.view_of(), fv.view_of(), "baseUrl") ?? ""
-            let api_kind_s = json_field_str(fk.view_of(), fv.view_of(), "api") ?? "openai-completions"
-            let raw_key = json_field_str(fk.view_of(), fv.view_of(), "apiKey") ?? ""
-            let api_key_env = extract_pi_api_key_env(raw_key)
-            if !raw_key.is_empty() && api_key_env.is_empty() {
-                warnings.push("interop (pi): skipped literal apiKey for provider `$prov_name` (configure an env var instead)")
-            }
-            let is_local = is_local_or_lan_url(base_url)
-            let kind: sanguine.llm.ProviderKind = if api_kind_s.contains("anthropic") {
-                .Anthropic
-            } else if api_kind_s.contains("responses") {
-                .OpenAiResponses
-            } else if is_local {
-                .LocalOpenAi
+    let .Some(providers) = root.get_view("providers") else { return }
+    let .Object { keys, values } = providers else { return }
+    for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+        let prov_name = keys[i].clone()
+        let prov = values[i]
+        let base_url = sanguine.core.json_str(prov, "baseUrl") ?? ""
+        let api = sanguine.core.json_str(prov, "api") ?? "openai-completions"
+        let raw_key = sanguine.core.json_str(prov, "apiKey") ?? ""
+        let api_key_env = extract_pi_api_key_env(raw_key)
+        if !raw_key.is_empty() && api_key_env.is_empty() {
+            warnings.push("interop (pi): skipped literal apiKey for provider `$prov_name` (configure an env var instead)")
+        }
+        let kind: sanguine.llm.ProviderKind = if api.contains("anthropic") {
+            .Anthropic
+        } else if api.contains("responses") {
+            .OpenAiResponses
+        } else if sanguine.core.is_local_url(base_url) {
+            .LocalOpenAi
+        } else {
+            .OpenAiChat
+        }
+        let .Some(list) = prov.get_view("models") else { continue }
+        let .List { items } = list else { continue }
+        for m in items.view_of() {
+            let id = sanguine.core.json_str(m, "id") ?? ""
+            if id.is_empty() { continue }
+            let thinking_levels: Vec<sanguine.llm.ThinkingLevel> = if json_bool(m, "reasoning") ?? false {
+                [.Off, .Low, .Medium, .High, .XHigh]
             } else {
-                .OpenAiChat
+                [.Off]
             }
-            let fn_len = std.num.min<u64>(fk.len(), fv.len())
-            for k in 0..fn_len {
-                if fk[k] != "models" { continue }
-                let .List { items } = fv[k] else { continue }
-                for m_idx in 0..items.len() {
-                    let .Object { keys: mk, values: mv } = items[m_idx] else { continue }
-                    let mid = json_field_str(mk.view_of(), mv.view_of(), "id") ?? ""
-                    if mid.is_empty() { continue }
-                    let n_ctx = json_field_u64(mk.view_of(), mv.view_of(), "contextWindow") ?? 128_000u64
-                    let max_out = json_field_u64(mk.view_of(), mv.view_of(), "maxTokens") ?? 32_768u64
-                    let reasoning = json_field_bool(mk.view_of(), mv.view_of(), "reasoning") ?? false
-                    let inputs = json_field_str_list(mk.view_of(), mv.view_of(), "input")
-                    let supports_images = for inp in inputs {
-                        if inp == "image" { break true }
-                    } else {
-                        false
-                    }
-                    let thinking_levels: Vec<sanguine.llm.ThinkingLevel> = if reasoning {
-                        [.Off, .Low, .Medium, .High, .XHigh]
-                    } else {
-                        [.Off]
-                    }
-                    let extra_body = ""
-                    let mn = std.num.min<u64>(mk.len(), mv.len())
-                    for fidx in 0..mn {
-                        if mk[fidx] == "samplingParams" && mv[fidx] is .Object { .. } {
-                            extra_body = std.json.encode(mv[fidx])
-                            break
-                        }
-                    }
-                    models.push(sanguine.llm.ModelSpec {
-                        provider: prov_name.clone(),
-                        id: mid,
-                        kind,
-                        base_url: base_url.clone(),
-                        n_ctx,
-                        max_output_tokens: max_out,
-                        supports_images,
-                        thinking_levels,
-                        extra_body_json: extra_body,
-                        api_key_env: api_key_env.clone(),
-                    })
-                }
+            let extra_body_json = match m.get_view("samplingParams") {
+                .Some(sp) => if sp.is_object() { std.json.encode(sp) } else { "" }
+                .None => ""
             }
+            models.push(sanguine.llm.ModelSpec {
+                provider: prov_name.clone(),
+                id,
+                kind,
+                base_url: base_url.clone(),
+                n_ctx: sanguine.core.json_u64(m, "contextWindow") ?? 128_000u64,
+                max_output_tokens: sanguine.core.json_u64(m, "maxTokens") ?? 32_768u64,
+                supports_images: json_strings(m, "input").any({ inp => inp == "image" }),
+                thinking_levels,
+                extra_body_json,
+                api_key_env: api_key_env.clone(),
+            })
         }
     }
 }
@@ -203,18 +170,12 @@ pub fn discover_pi(
 ) needs { std.sys.Fs } {
     let pi_home = std.path.join(home, ".pi/agent")
     if include_repo_exec && !repo_root.is_empty() {
-        parse_mcp_json_file(std.path.join(repo_root, ".pi/mcp.json"), "pi-repo", mut inv.mcp_servers, mut inv.warnings)
-        let repo_skills = std.path.join(repo_root, ".pi/skills")
-        if (try std.sys.Fs.exists(repo_skills)).ok() ?? false {
-            inv.skill_dirs.push((repo_skills, "pi-repo"))
-        }
+        parse_mcp_json_file(std.path.join(repo_root, ".pi/mcp.json"), "pi-repo", mut inv)
+        add_skill_dir(std.path.join(repo_root, ".pi/skills"), "pi-repo", .Some(repo_root.clone()), mut inv)
     }
     parse_pi_models_json(std.path.join(pi_home, "models.json"), mut inv.models, mut inv.warnings)
-    parse_mcp_json_file(std.path.join(pi_home, "mcp.json"), "pi", mut inv.mcp_servers, mut inv.warnings)
-    let user_skills = std.path.join(pi_home, "skills")
-    if (try std.sys.Fs.exists(user_skills)).ok() ?? false {
-        inv.skill_dirs.push((user_skills, "pi"))
-    }
+    parse_mcp_json_file(std.path.join(pi_home, "mcp.json"), "pi", mut inv)
+    add_skill_dir(std.path.join(pi_home, "skills"), "pi", .None, mut inv)
     let agents_dir = std.path.join(pi_home, "agents")
     if (try std.sys.Fs.list(agents_dir)) is .Ok(entries) {
         for e in move entries {

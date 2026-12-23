@@ -4,17 +4,6 @@ priv const MAX_IMAGE_BYTES: u64 = 10_485_760
 priv const MAX_TEXT_READ_BYTES: u64 = 262_144
 priv const MAX_READ_FILE_BYTES: u64 = 16_777_216
 
-priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
-    if max_bytes >= s.len() {
-        return s.len()
-    }
-    let idx = max_bytes
-    while idx > 0 && (s.byte(idx) & 0xc0u8) == 0x80u8 {
-        idx -= 1
-    }
-    idx
-}
-
 priv fn utf8_ceil_boundary_bytes(b: [u8], start: u64) -> u64 {
     let idx = start
     while idx < b.len && (b[idx] & 0xc0u8) == 0x80u8 {
@@ -55,110 +44,16 @@ priv fn write_preserving_mode_and_symlink(path: str, bytes: [u8]) needs { std.sy
     }
 }
 
-priv fn u32_be(b: [u8], off: u64) -> u32 {
-    ((b[off].to_u32()) << 24) | ((b[off + 1].to_u32()) << 16) | ((b[off + 2].to_u32()) << 8) | b[off + 3].to_u32()
-}
-
-priv fn u16_be(b: [u8], off: u64) -> u32 {
-    ((b[off].to_u32()) << 8) | b[off + 1].to_u32()
-}
-
-priv fn u16_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32() | ((b[off + 1].to_u32()) << 8)
-}
-
-priv fn u24_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32() | ((b[off + 1].to_u32()) << 8) | ((b[off + 2].to_u32()) << 16)
-}
-
-priv fn u32_le(b: [u8], off: u64) -> u32 {
-    b[off].to_u32()
-        | ((b[off + 1].to_u32()) << 8)
-        | ((b[off + 2].to_u32()) << 16)
-        | ((b[off + 3].to_u32()) << 24)
-}
-
-priv fn detect_image(data: [u8]) -> Option<(sanguine.core.ImageMediaType, u32, u32)> {
-    // PNG: full 8-byte signature 89 50 4E 47 0D 0A 1A 0A + IHDR chunk at bytes 12..16
-    if data.len() >= 24
-        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8
-        && data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8 {
-        if data[12] == 'I' && data[13] == 'H' && data[14] == 'D' && data[15] == 'R' {
-            let w = u32_be(data, 16)
-            let h = u32_be(data, 20)
-            return .Some((.Png, w, h))
-        }
-        return .Some((.Png, 0u32, 0u32))
-    }
-    // JPEG: FF D8 FF ... handle repeated 0xFF fill bytes and scan for SOF0..SOF3 (0xC0..0xC3)
-    if data.len() >= 4 && data[0] == 0xffu8 && data[1] == 0xd8u8 && data[2] == 0xffu8 {
-        let i: u64 = 2
-        while i < data.len() {
-            if data[i] != 0xffu8 { break }
-            while i < data.len() && data[i] == 0xffu8 {
-                i += 1
-            }
-            if i >= data.len() { break }
-            let marker = data[i]
-            i += 1
-            // Standalone markers without a 2-byte length field
-            if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
-                continue
-            }
-            if marker == 0xd9u8 || marker == 0xdau8 { break }
-            if i + 2 > data.len() { break }
-            let seg_len = u16_be(data, i).to_u64()
-            if seg_len < 2 { break }
-            if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 || marker == 0xc3u8 {
-                if seg_len >= 7 && i + 7 <= data.len() {
-                    let h = u16_be(data, i + 3)
-                    let w = u16_be(data, i + 5)
-                    return .Some((.Jpeg, w, h))
-                }
-                break
-            }
-            if seg_len > data.len() - i { break }
-            i += seg_len
-        }
-        return .Some((.Jpeg, 0u32, 0u32))
-    }
-    // WebP: RIFF....WEBP (minimum 25 bytes for compact lossless VP8L)
-    if data.len() >= 25 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
-        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
-        let chunk_len = u32_le(data, 16)
-        if data.len() >= 30 && chunk_len >= 10u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X' {
-            let w = u24_le(data, 24) + 1u32
-            let h = u24_le(data, 27) + 1u32
-            return .Some((.Webp, w, h))
-        }
-        // RFC 6386 §9.1: bit 0 of byte 20 == 0 indicates a VP8 keyframe
-        if data.len() >= 30 && chunk_len >= 10u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == ' '
-            && (data[20] & 0x01u8) == 0u8
-            && data[23] == 0x9du8 && data[24] == 0x01u8 && data[25] == 0x2au8 {
-            let w = u16_le(data, 26) & 0x3fffu32
-            let h = u16_le(data, 28) & 0x3fffu32
-            return .Some((.Webp, w, h))
-        }
-        if chunk_len >= 5u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'L'
-            && data[20] == 0x2fu8 {
-            let bits = u32_le(data, 21)
-            let w = (bits & 0x3fffu32) + 1u32
-            let h = ((bits >> 14) & 0x3fffu32) + 1u32
-            return .Some((.Webp, w, h))
-        }
-        return .Some((.Webp, 0u32, 0u32))
-    }
-    .None
-}
-
 priv fn looks_binary(data: [u8]) -> bool {
-    let probe = std.num.min<u64>(data.len(), 8192)
-    for i in 0..probe {
-        if data[i] == 0 {
-            return true
-        }
+    std.bytes.find_byte_opt(data[0..std.num.min<u64>(data.len(), 8192)], 0) is .Some(_)
+}
+
+/// Why `path` can't be read or replaced as a file. Opening a FIFO or a device can block for good.
+priv fn irregular(path: str) -> Option<str> needs { std.sys.Fs } {
+    match sanguine.core.real_kind(path) {
+        .None | .Some(.File) => .None
+        .Some(_) => .Some("`$path` is not a regular file")
     }
-    false
 }
 
 pub fn run_read(
@@ -174,7 +69,13 @@ pub fn run_read(
     let offset = (try { cur.field("offset")?.as_u64()? }).ok() ?? 1
     let limit = (try { cur.field("limit")?.as_u64()? }).ok() ?? 0
     let full = resolve_path(cwd, raw_path)
+    if sanguine.core.protected_reason(full, .Read) is .Some(why) {
+        return sanguine.core.ToolOutput.error("read: $why")
+    }
 
+    if irregular(full) is .Some(why) {
+        return sanguine.core.ToolOutput.error("read: $why")
+    }
     // Pre-check file size before loading into RAM
     if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(st) {
         if st.len > MAX_READ_FILE_BYTES {
@@ -187,7 +88,7 @@ pub fn run_read(
         return sanguine.core.ToolOutput.error("read: failed to read `$full`")
     }
 
-    if detect_image(data.view_of()) is .Some((media_type, width, height)) {
+    if sanguine.core.detect_image(data.view_of()) is .Some((media_type, width, height)) {
         if data.len() > MAX_IMAGE_BYTES {
             return sanguine.core.ToolOutput.error("read: image `$full` exceeds 10 MiB limit (${data.len()} bytes)")
         }
@@ -218,7 +119,8 @@ pub fn run_read(
     }
     let start_idx = if offset > 0 { offset - 1 } else { 0 }
     if start_idx >= total {
-        return sanguine.core.ToolOutput.text("")
+        let unit = if total == 1 { "line" } else { "lines" }
+        return sanguine.core.ToolOutput.text("(nothing to show: `$full` has $total $unit)")
     }
     let end_idx = if limit > 0 {
         let room = total - start_idx
@@ -238,7 +140,7 @@ pub fn run_read(
         out.push_u64(line_no)
         out.push_str(": ")
         if line.len() > remaining {
-            let cut = utf8_floor_boundary(line, remaining)
+            let cut = line.floor_char_boundary(remaining)
             out.push_str(line[0..cut])
             out.push_str(" ... [truncated at 256 KiB; pass offset/limit]\n")
             break
@@ -251,6 +153,30 @@ pub fn run_read(
         }
     }
     sanguine.core.ToolOutput.text(out.to_str() ?? "")
+}
+
+/// Whether `path` is an existing file in which every line ends with CRLF. Most files say no within
+/// the first few lines, so this reads no further than it has to.
+priv fn uses_only_crlf(path: str) -> bool needs { std.sys.Fs } {
+    let opened = try std.sys.Fs.open(path, .Read)
+    let .Ok(fd) = move opened else { return false }
+    defer std.sys.Fs.close_quiet(move fd)
+    let at: u64 = 0
+    let last: u8 = 0
+    let lines: u64 = 0
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        if (try std.sys.Fs.read_at(fd, at, 65_536u64, mut chunk)) is .Err(_) { return false }
+        if chunk.is_empty() { return lines > 0 }
+        at += chunk.len()
+        for b in chunk.view_of() {
+            if b == '\n' {
+                if last != '\r' { return false }
+                lines += 1
+            }
+            last = b
+        }
+    }
 }
 
 pub fn run_write(
@@ -267,6 +193,12 @@ pub fn run_write(
         return sanguine.core.ToolOutput.error("write: missing required field `content`")
     }
     let full = resolve_path(cwd, raw_path)
+    if sanguine.core.protected_reason(full, .Write) is .Some(why) {
+        return sanguine.core.ToolOutput.error("write: $why")
+    }
+    if irregular(full) is .Some(why) {
+        return sanguine.core.ToolOutput.error("write: $why")
+    }
     if (try std.path.parent(full)) is .Ok(dir) {
         if !dir.is_empty() {
             let mk = try std.sys.Fs.make_dir_all(dir)
@@ -275,11 +207,14 @@ pub fn run_write(
             }
         }
     }
-    let wr = try write_preserving_mode_and_symlink(full, content)
+    let to_crlf = !content.contains("\r\n") && content.contains("\n") && uses_only_crlf(full)
+    let payload = if to_crlf { std.text.replace(content, "\n", "\r\n") } else { content }
+    let wr = try write_preserving_mode_and_symlink(full, payload)
     if wr is .Err(_) {
         return sanguine.core.ToolOutput.error("write: failed to write `$full`")
     }
-    sanguine.core.ToolOutput.text("wrote ${content.len()} bytes to $full")
+    let note = if to_crlf { " (kept the file's CRLF line endings)" } else { "" }
+    sanguine.core.ToolOutput.text("wrote ${payload.len()} bytes to $full$note")
 }
 
 pub fn run_edit(
@@ -304,6 +239,12 @@ pub fn run_edit(
         return sanguine.core.ToolOutput.error("edit: `old_text` must not be empty")
     }
     let full = resolve_path(cwd, raw_path)
+    if sanguine.core.protected_reason(full, .Write) is .Some(why) {
+        return sanguine.core.ToolOutput.error("edit: $why")
+    }
+    if irregular(full) is .Some(why) {
+        return sanguine.core.ToolOutput.error("edit: $why")
+    }
     let orig_res = try std.sys.Fs.read(full)
     let .Ok(orig_bytes) = move orig_res else {
         return sanguine.core.ToolOutput.error("edit: failed to read `$full`")

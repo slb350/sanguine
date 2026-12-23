@@ -5,8 +5,10 @@ Sanguine Tier A extensions run as isolated child processes in any language (Pyth
 ## Discovery & Trust
 
 Extensions are discovered in descending precedence order:
-1. `<repo>/.sanguine/extensions/<name>/extension.toml` *(requires one-time SHA-256 repo trust approval; modified configs re-trigger approval; headless `-p` fails closed without `--trust-repo`)*
+1. `<repo>/.sanguine/extensions/<name>/extension.toml` *(requires one-time SHA-256 repo trust approval; modified configs re-trigger approval; headless `-p` fails closed without `--trust-repo`)*. The hash also covers repository files that the manifest names in `command` or `args`, wherever they are, and the file that decides what a named runner does (`package.json`, `Makefile`, `justfile`, `Taskfile.yml`, `Rakefile`, `Cargo.toml`, `build.gradle`, compose files, and similar). Files that those load in turn are not covered. Everything in the extension's own directory is, so an extension that writes there asks for approval again on the next start. Keep changing data, databases included, outside the repository.
 2. `~/.sanguine/extensions/<name>/extension.toml`
+
+When two extensions have the same `name`, the first one found is used and a warning names both. A `fail_closed` guard is never replaced this way: it is used wherever it was found.
 
 ### `extension.toml` Manifest
 
@@ -16,7 +18,6 @@ command = "python3"
 args = ["-u", "main.py"]
 scope = "user"          # "user" (disabled by --no-extensions) or "infra" (always active)
 commands = ["/hello"]
-capabilities = ["ui", "tools", "hooks", "state"]
 timeout_ms = 5000
 
 [hooks]
@@ -26,6 +27,9 @@ pre_request = "fail_closed"
 
 - **`scope = "infra"`**: Infrastructure/guardrail extensions remain loaded even when the user passes `--no-extensions`.
 - **`stderr` handling**: Child `stderr` is drained non-blockingly into a 4 KiB diagnostic ring buffer on every poll so noisy logging never deadlocks pipes or corrupts `stdout` JSON-RPC framing.
+- **Reading `stdin`**: Requests can be large, since `tool_call` hooks receive whole file contents. A request that isn't answered within `timeout_ms` (300 seconds at most) stops the extension.
+- **Stray `stdout` lines**: A line that isn't JSON-RPC, such as a leftover `print`, is skipped and shown only if the call then fails. A reply over 4 MiB fails its call, and any other message over 4 MiB is dropped with a toast. Neither stops the extension.
+- **Environment**: Extensions inherit the user's environment without provider API keys, including variables that `config.toml`, `models.json`, or an MCP server's `bearerEnv` names as holding a key.
 - **Re-entrancy guard**: If an extension invokes `host.run_tool` while inside an active `hook.fire`, the host immediately replies with JSON-RPC error `-32001` (`Re-entrancy blocked`).
 
 ---
@@ -49,7 +53,7 @@ Sent once on startup or `/reload`.
   "commands": ["/hello"]
 }
 ```
-Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
+Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`. A short hash is added when that name is too long or could be mistaken for another extension's tool. `schema` must describe an object (`"type": "object"`); anything else is ignored with a warning, because providers reject the whole request over it.
 
 ### `hook.fire`
 - **Hook names:** `session_start`, `turn_start`, `context_build`, `pre_request`, `post_request`, `tool_call`, `tool_result`, `pre_compact`, `post_compact`, `turn_end`, `session_end`
@@ -57,11 +61,21 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
 - **Result:**
   - `{"action": "continue"}`
   - `{"action": "deny", "reason": "..."}`
-  - `{"action": "rewrite_args", "args_json": "{...}"}`
+  - `{"action": "rewrite_args", "args_json": "{...}"}`, where `args_json` is a string that holds a JSON object
+
+Only `tool_call` and `pre_request` can be denied, and only `tool_call` can be rewritten. For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
 
 ### `tool.call`
 - **Params:** `{"name": "<short_tool_name>", "args": {...}}`
 - **Result:** `{"text": "...", "is_error": false}`
+
+A tool registered after the session's first request, for example by `/reload`, is announced to the model in a message and arrives here like any other call.
+
+### `$/cancelRequest`
+A notification, sent when the user presses `Esc` during `tool.call`, `command.run`, `ui.event`, or a `tool_call` or `pre_request` hook, or quits during one of those. Other hooks only report something, so they run to their end, and Sanguine stops waiting for them. A call that the extension hasn't started to receive is withdrawn without one.
+- **Params:** `{"id": <id of the request to stop>}`
+
+Stop the work if you can, and answer the request either way. The content of that reply is ignored, but until it arrives, `host.steer` and `host.follow_up` prompts are held back. They are dropped with a toast if that reply comes next or the call's `timeout_ms` runs out, and run if a reply to a later request comes first. An extension that is still busy with a cancelled call may miss the deadline of the next one once before it is stopped.
 
 ### `command.run`
 - **Params:** `{"command": "/hello", "args": "world"}`
@@ -69,7 +83,7 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
 
 ### `ui.event`
 Delivered when a user interacts with a declarative widget (e.g., clicks a `button`).
-- **Params:** `{"id": "btn_id", "kind": "click", "value": "Label"}`
+- **Params:** `{"id": "btn_id", "kind": "click", "value": "Label"}`, or `{"id": "", "kind": "dismiss", "value": ""}` when the user closes the extension's `modal` with `Esc`
 - **Result:** `{"ok": true}`
 
 ### `state.restore`
@@ -83,10 +97,10 @@ Replayed on `/tree` branch switches and `/reload` with the latest branch-scoped 
 
 Extensions may emit notifications *at any time* (including mid-request during `initialize`, `tool.call`, `command.run`, or `ui.event`):
 
-- **`ui.set_widget`:** `{"slot": "status_item" | "above_input" | "below_transcript" | "modal" | "tool_renderer", "node": <WidgetNode | null>}` *(passing `null` clears the slot)*
+- **`ui.set_widget`:** `{"slot": "status_item" | "above_input" | "below_transcript" | "modal" | "tool_renderer", "node": <WidgetNode | null>}` *(passing `null` clears the slot)*. Updates appear immediately, even during `tool.call`. A `tool_renderer` widget is shown while a tool runs and removed when it ends.
 - **`ui.toast`:** `{"text": "..."}`
-- **`session.append_state`:** `{"state_json": "..."}` *(persisted on the active `.jsonl` branch)*
-- **`host.steer` / `host.follow_up`:** `{"text": "..."}`
+- **`session.append_state`:** `{"state_json": "..."}` *(persisted on the active `.jsonl` branch, including state sent while handling `session_end`)*
+- **`host.steer` / `host.follow_up`:** `{"text": "..."}`. Sent while no turn is running, each one starts a turn of its own, in order.
 
 ---
 

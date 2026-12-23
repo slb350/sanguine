@@ -1,0 +1,121 @@
+namespace sanguine.tui
+
+/// What `Esc` applies to. Every press is counted, and work carries the count from when it was asked
+/// for, so a press stops what was asked for before it and nothing that comes later.
+pub struct JobState {
+    priv presses: u64
+    /// The count that came with the work that is running now.
+    priv running: u64
+    /// Approval questions asked so far.
+    priv questions: u64
+    /// Stops the work that is running now.
+    priv stop: Vec<std.tasks.CancelSource>
+}
+
+pub fn new_job_state() -> std.sync.Shared<std.sync.Mutex<JobState>> {
+    std.sync.Shared.new_mutex(JobState { presses: 0, running: 0, questions: 0, stop: [] })
+}
+
+pub fn release_job_state(move jobs: std.sync.Shared<std.sync.Mutex<JobState>>) {
+    std.sync.Shared.release_mutex_with(move jobs, { move j =>
+        let JobState { stop, .. } = move j
+        close_sources(move stop)
+    })
+}
+
+priv fn close_sources(move sources: Vec<std.tasks.CancelSource>) {
+    for s in move sources { std.tasks.CancelSource.close(move s) }
+}
+
+priv fn esc_presses(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) -> u64 {
+    std.sync.Shared.with_mutex(jobs) { j => j.presses }
+}
+
+priv fn press_esc(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) {
+    std.sync.Shared.with_mutex(jobs) { mut j =>
+        j.presses += 1
+        for s in j.stop { s.cancel() }
+    }
+}
+
+/// Passes `cmd` to the worker with the number of times `Esc` has been pressed so far.
+priv fn ask(cmds: std.sync.Channel<Ask>, jobs: std.sync.Shared<std.sync.Mutex<JobState>>, move cmd: WorkerCmd) {
+    let _ = cmds.send(Ask { cmd: move cmd, asked_at: esc_presses(jobs) })
+}
+
+/// Whether the user has given up on what is running, or on the whole program.
+priv fn job_cancelled(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) -> bool {
+    std.tasks.scope_cancelled() || std.sync.Shared.with_mutex(jobs) { j => j.presses != j.running }
+}
+
+priv const ESC_POLL_NS: u64 = 25_000_000
+
+/// Runs `work` with a token that fires once `job_cancelled`: together with a press of `Esc`, and soon
+/// after the program begins to quit.
+priv fn run_job(
+    jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
+    asked_at: u64,
+    work: |std.tasks.CancelToken| -> (),
+) needs { std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    std.sync.Shared.with_mutex(jobs) { mut j =>
+        j.running = asked_at
+        if j.presses != asked_at { stop.cancel() }
+        j.stop.push(stop.share())
+    }
+    defer {
+        let shared = std.sync.Shared.with_mutex(jobs) { mut j => std.mem.replace(mut j.stop, []) }
+        close_sources(move shared)
+    }
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+    scope {
+        let watch = fork {
+            while !job_cancelled(jobs) {
+                if done.token().wait_timeout(ESC_POLL_NS) { break }
+            }
+            stop.cancel()
+        }
+        work(stop.token())
+        done.cancel()
+        let _ = std.tasks.Task.join(move watch)
+    }
+}
+
+pub struct ApprovalAnswer {
+    pub id: u64
+    pub decision: sanguine.core.ApprovalDecision
+}
+
+/// Asks the user about a tool call and waits for the answer, `Esc`, or the end of the program.
+pub layer InteractiveApproval(
+    ui: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+    answers: std.sync.Channel<ApprovalAnswer>,
+    jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
+): sanguine.core.ApprovalGate needs { terminal.TermWakeSys, std.tasks.Tasks } {
+    fn check(tool_name: str, args_json: str) -> sanguine.core.ApprovalDecision {
+        let id = std.sync.Shared.with_mutex(jobs) { mut j =>
+            j.questions += 1
+            j.questions
+        }
+        if ui.send(.RequestApproval { id, tool_name: tool_name.clone(), args_json: args_json.clone() }) is .Err(_) {
+            return .Deny { reason: "UI closed before manual approval" }
+        }
+        let _ = waker.wake()
+        loop {
+            match answers.recv_timeout(ESC_POLL_NS) {
+                // An answer to an earlier question must not decide this one.
+                .Ok(a) => if a.id == id { return a.decision.clone() }
+                .Err(.Closed) => return .Deny { reason: "UI closed before manual approval" }
+                .Err(.Timeout) => {}
+            }
+            if job_cancelled(jobs) {
+                let _ = ui.send(.WithdrawApproval { id })
+                let _ = waker.wake()
+                return .Deny { reason: "cancelled by user" }
+            }
+        }
+    }
+}

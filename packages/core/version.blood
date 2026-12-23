@@ -1,0 +1,4 @@
+namespace sanguine.core
+
+/// What `--version`, MCP servers, and the docs are told.
+pub const VERSION: str = "0.2.0-m2"

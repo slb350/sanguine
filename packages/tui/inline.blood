@@ -1,0 +1,85 @@
+namespace sanguine.tui
+
+/// ANSI sequence that moves back up over the `rows`-line inline viewport left by
+/// `terminal.host_inline_off(rows)` and clears it before writing permanent scrollback.
+pub fn erase_inline_region_seq(rows: u16) -> str {
+    if rows == 0u16 {
+        return ""
+    }
+    "\r\u{1b}[${rows}A\u{1b}[J"
+}
+
+/// Formats newly completed transcript items for native inline terminal scrollback,
+/// sanitizing all control/escape sequences and advancing `st.flushed_transcript_count`
+/// and `st.flushed_display_line_count` while retaining full history in `st.transcript`
+/// and `st.display_lines` for `Ctrl+F` fullscreen.
+pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
+    if st.flushed_transcript_count >= st.transcript.len() {
+        st.flushed_transcript_count = st.transcript.len()
+        st.flushed_display_line_count = st.display_lines.len()
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    for i in st.flushed_transcript_count..st.transcript.len() {
+        let item = st.transcript[i]
+        let role = sanitize_display_text(item.role)
+        let body = sanitize_display_text(item.body)
+        let lines = if role == "assistant" {
+            render_markdown_lines(body, 96)
+        } else {
+            body.split("\n")
+        }
+        if lines.is_empty() {
+            out.push_str("[${role}]\n")
+        } else {
+            for j in 0..lines.len() {
+                let clean_line = sanitize_display_text(lines[j])
+                if j == 0 {
+                    out.push_str("[${role}] ${clean_line}\n")
+                } else {
+                    out.push_str("  ${clean_line}\n")
+                }
+            }
+        }
+    }
+    st.flushed_transcript_count = st.transcript.len()
+    st.flushed_display_line_count = st.display_lines.len()
+    out.to_str() ?? ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum InlineTransition {
+    InlineTurnFlush { erase_rows: u16 }
+    InlineToFullscreen { erase_rows: u16 }
+    FullscreenToInline
+    ExitFromInline { erase_rows: u16 }
+    ExitFromFullscreen
+}
+
+/// Builds the exact stdout payload emitted when exiting a `tui.run` pass:
+/// - Inline exits erase the stale `erase_rows`-line inline viewport before optionally flushing turns.
+/// - Fullscreen exits omit the erase sequence (alt-screen already restored the primary screen)
+///   and flush any turns completed while in fullscreen.
+pub fn format_inline_transition_output(
+    mut st: AppState,
+    transition: InlineTransition,
+) -> str {
+    let (erase_rows, flush_turns): (u16, bool) = match transition {
+        .InlineTurnFlush { erase_rows } => (erase_rows, true)
+        .InlineToFullscreen { erase_rows } => (erase_rows, false)
+        .FullscreenToInline => (0u16, true)
+        .ExitFromInline { erase_rows } => (erase_rows, true)
+        .ExitFromFullscreen => (0u16, true)
+    }
+    let out = std.bytes.Bytes.new()
+    if erase_rows > 0u16 {
+        out.push_str(erase_inline_region_seq(erase_rows))
+    }
+    if flush_turns {
+        let chunk = take_unflushed_inline_turns(mut st)
+        if !chunk.is_empty() {
+            out.push_str(chunk)
+        }
+    }
+    out.to_str() ?? ""
+}

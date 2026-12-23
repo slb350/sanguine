@@ -1,11 +1,23 @@
 namespace sanguine.llm
 
 priv fn is_adaptive_anthropic_model(id: str) -> bool {
-    id.starts_with("claude-opus-5")
-        || id.starts_with("claude-sonnet-5")
+    for prefix in [
+        "claude-fable-5", "claude-mythos-", "claude-opus-5", "claude-sonnet-5", "claude-haiku-5",
+        "claude-opus-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-sonnet-4-6",
+    ] {
+        if id.starts_with(prefix) { break true }
+    } else {
+        false
+    }
+}
+
+/// Models that accept `thinking: {"type":"disabled"}`. The rest return a 400 for it.
+priv fn accepts_disabled_thinking(id: str) -> bool {
+    id == "claude-opus-5"
+        || id == "claude-sonnet-5"
         || id.starts_with("claude-haiku-5")
-        || id.starts_with("claude-opus-4-6")
-        || id.starts_with("claude-sonnet-4-6")
+        || id.starts_with("claude-opus-4-")
+        || id.starts_with("claude-sonnet-4-")
 }
 
 priv fn adaptive_effort_str(lvl: ThinkingLevel) -> Option<str> {
@@ -38,154 +50,149 @@ priv fn legacy_thinking_budget_for(lvl: ThinkingLevel, max_tokens: u64) -> Optio
     if budget < 1024 { .None } else { .Some(budget) }
 }
 
-pub fn sanitize_json_object(raw: str) -> str {
-    let trimmed = raw.trim()
-    if trimmed.is_empty() {
-        return "{}"
-    }
-    let parsed = try std.json.Value.parse(trimmed)
-    match parsed {
-        .Ok(v) => if v.is_object() { trimmed } else { "{}" }
-        .Err(_) => "{}"
-    }
-}
-
 priv fn is_emittable_anthropic_block(block: sanguine.core.ContentBlock) -> bool {
     match block {
         .Thinking { signature, .. } => match signature {
             .Some(sig) => !sig.is_empty()
             .None => false
         }
+        .ProviderItem { .. } => false
+        .Text { text } => !text.is_empty()
         _ => true
     }
+}
+
+/// `id` as Anthropic accepts it. Other providers issue ids such as `functions.read:0`, which fail
+/// its `[a-zA-Z0-9_-]` rule. `use_no` counts earlier calls with the same id: local servers start
+/// again at `call_0` every turn, and ids have to be unique in a request.
+priv fn anthropic_tool_id(id: str, use_no: u64) -> str {
+    let text = sanguine.core.identifier_chars(id)
+    let same = text == id && !id.is_empty()
+    if !same {
+        std.text.push_hex_u64(mut text, std.hash.fnv1a(std.bytes.of_str(id).view_of()), 16)
+    }
+    if use_no > 0 { "${text}-${use_no}" } else { text }
+}
+
+/// Returns how often this was called for `key` before.
+priv fn count_up(mut counts: Map<str, u64>, key: str) -> u64 {
+    let n = counts.get_cloned(key) ?? 0
+    counts.insert(key.clone(), n + 1)
+    n
 }
 
 priv fn push_anthropic_block(
     mut out: std.bytes.Bytes,
     block: sanguine.core.ContentBlock,
-    supports_images: bool,
     images: Map<str, Vec<u8>>,
+    call_id: str,
     cache_ephemeral: bool,
 ) {
     match block {
-        .Text { text } => {
-            out.push_str("{\"type\":\"text\",\"text\":")
-            out.push_str(std.json.encode(text))
-            if cache_ephemeral {
-                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-            }
-            out.push_byte('}')
-        }
         .Thinking { text, signature } => {
-            if signature is .Some(sig) && !sig.is_empty() {
-                out.push_str("{\"type\":\"thinking\",\"thinking\":")
-                out.push_str(std.json.encode(text))
-                out.push_str(",\"signature\":")
-                out.push_str(std.json.encode(sig))
-                out.push_byte('}')
-            }
+            out.push_str("{\"type\":\"thinking\",\"thinking\":")
+            out.push_str(std.json.encode(text))
+            out.push_str(",\"signature\":")
+            out.push_str(std.json.encode(signature ?? ""))
         }
         .RedactedThinking { data } => {
             out.push_str("{\"type\":\"redacted_thinking\",\"data\":")
             out.push_str(std.json.encode(data))
-            out.push_byte('}')
         }
-        .ToolUse { id, name, args_json } => {
+        .ToolUse { name, args_json, .. } => {
             out.push_str("{\"type\":\"tool_use\",\"id\":")
-            out.push_str(std.json.encode(id))
+            out.push_str(std.json.encode(call_id))
             out.push_str(",\"name\":")
             out.push_str(std.json.encode(name))
             out.push_str(",\"input\":")
             out.push_str(sanitize_json_object(args_json))
-            if cache_ephemeral {
-                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-            }
-            out.push_byte('}')
         }
-        .ToolResult { tool_use_id, content, is_error } => {
+        .ToolResult { content, is_error, .. } => {
             out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
-            out.push_str(std.json.encode(tool_use_id))
+            out.push_str(std.json.encode(call_id))
             if is_error {
                 out.push_str(",\"is_error\":true")
             }
             out.push_str(",\"content\":[")
-            let written: u64 = 0
-            for i in 0..content.len() {
-                if !is_emittable_anthropic_block(content[i]) { continue }
-                if written > 0 { out.push_byte(',') }
-                push_anthropic_block(mut out, content[i].clone(), supports_images, images, false)
-                written += 1
+            let first = true
+            for c in content {
+                if !is_emittable_anthropic_block(c) { continue }
+                begin_item(mut out, mut first)
+                push_anthropic_block(mut out, c, images, "", false)
             }
             out.push_byte(']')
-            if cache_ephemeral {
-                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-            }
-            out.push_byte('}')
         }
-        .Image { media_type, artifact_id, width, height } => {
-            if supports_images {
-                if images.get_cloned(artifact_id) is .Some(raw_bytes) {
-                    let b64 = std.enc.base64_str(raw_bytes.view_of(), std.enc.Base64.Standard)
-                    out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
-                    out.push_str(std.json.encode(media_type.mime()))
-                    out.push_str(",\"data\":")
-                    out.push_str(std.json.encode(b64))
-                    out.push_byte('}')
-                    if cache_ephemeral {
-                        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-                    }
-                    out.push_byte('}')
-                    return
-                }
+        _ => {
+            if block is .Image { media_type, artifact_id, .. } && images.get_view(artifact_id) is .Some(raw) {
+                out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":")
+                out.push_str(std.json.encode(media_type.mime()))
+                out.push_str(",\"data\":\"")
+                out.push_str(std.enc.base64_str(raw.view_of(), .Standard))
+                out.push_str("\"}")
+            } else {
+                out.push_str("{\"type\":\"text\",\"text\":")
+                out.push_str(std.json.encode(block_text(block) ?? ""))
             }
-            out.push_str("{\"type\":\"text\",\"text\":")
-            out.push_str(std.json.encode("[image ${media_type.mime()} ${width}x${height} artifact:${artifact_id}]"))
-            if cache_ephemeral {
-                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-            }
-            out.push_byte('}')
-        }
-        .ArtifactRef { artifact_id, preview, byte_len } => {
-            out.push_str("{\"type\":\"text\",\"text\":")
-            out.push_str(std.json.encode("[offloaded ${byte_len} bytes -> artifact:${artifact_id}]\n${preview}"))
-            if cache_ephemeral {
-                out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
-            }
-            out.push_byte('}')
         }
     }
+    if cache_ephemeral {
+        out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}")
+    }
+    out.push_byte('}')
 }
 
+/// Consecutive messages of one role, which Anthropic wants as a single message. `blocks` holds
+/// indices into the request: message, then block.
 priv struct CoalescedMsg {
     priv is_assistant: bool
-    priv blocks: Vec<sanguine.core.ContentBlock>
+    priv blocks: Vec<(u64, u64)>
+}
+
+priv fn coalesce(messages: [sanguine.core.Message]) -> Vec<CoalescedMsg> {
+    let merged: Vec<CoalescedMsg> = []
+    for mi in 0..messages.len() {
+        let m = messages[mi]
+        if m.role == .System { continue }
+        let blocks: Vec<(u64, u64)> = []
+        for bi in 0..m.blocks.len() {
+            if is_emittable_anthropic_block(m.blocks[bi]) { blocks.push((mi, bi)) }
+        }
+        if blocks.is_empty() { continue }
+        let is_assistant = m.role == .Assistant
+        if !merged.is_empty() && merged[merged.len() - 1].is_assistant == is_assistant {
+            merged[merged.len() - 1].blocks.append_move(move blocks)
+        } else {
+            merged.push(CoalescedMsg { is_assistant, blocks: move blocks })
+        }
+    }
+    merged
 }
 
 /// Encodes an Anthropic `/v1/messages` streaming request with hydrated image bytes.
-/// Fits required `max_tokens` strictly to `min(spec.max_output_tokens, remaining_context)` — never an artificial cap.
+/// `max_tokens` is required, so it is always the model's own maximum. Models from Claude 4.5 on
+/// accept that even when the input leaves less room, and stop when the window is full.
 pub fn anthropic_encode_request_with_images(
     spec: ModelSpec,
     thinking: ThinkingLevel,
     req: ChatRequest,
-    remaining_context: u64,
     images: Map<str, Vec<u8>>,
 ) -> str {
-    let fitted = std.num.min<u64>(spec.max_output_tokens, remaining_context)
-    let max_tokens = if fitted == 0 { 1024 } else { fitted }
     let out = std.bytes.Bytes.with_capacity(2048)
     out.push_str("{\"model\":")
     out.push_str(std.json.encode(spec.id))
     out.push_str(",\"stream\":true,\"max_tokens\":")
-    out.push_u64(max_tokens)
+    out.push_u64(spec.max_output_tokens)
     if is_adaptive_anthropic_model(spec.id) {
         if adaptive_effort_str(thinking) is .Some(eff) {
             out.push_str(",\"thinking\":{\"type\":\"adaptive\"},\"output_config\":{\"effort\":")
             out.push_str(std.json.encode(eff))
             out.push_byte('}')
-        } else {
+        } else if accepts_disabled_thinking(spec.id) {
             out.push_str(",\"thinking\":{\"type\":\"disabled\"}")
+        } else {
+            out.push_str(",\"output_config\":{\"effort\":\"low\"}")
         }
-    } else if legacy_thinking_budget_for(thinking, max_tokens) is .Some(budget) {
+    } else if legacy_thinking_budget_for(thinking, spec.max_output_tokens) is .Some(budget) {
         out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":")
         out.push_u64(budget)
         out.push_byte('}')
@@ -195,72 +202,33 @@ pub fn anthropic_encode_request_with_images(
         out.push_str(std.json.encode(req.system))
         out.push_str(",\"cache_control\":{\"type\":\"ephemeral\"}}]")
     }
-    if !req.tools.is_empty() {
-        out.push_str(",\"tools\":[")
-        for i in 0..req.tools.len() {
-            if i > 0 { out.push_byte(',') }
-            let t = req.tools[i]
-            out.push_str("{\"name\":")
-            out.push_str(std.json.encode(t.name))
-            out.push_str(",\"description\":")
-            out.push_str(std.json.encode(t.description))
-            out.push_str(",\"input_schema\":")
-            out.push_str(sanitize_json_object(if t.schema_json.trim().is_empty() { "{\"type\":\"object\"}" } else { t.schema_json.clone() }))
-            out.push_byte('}')
-        }
-        out.push_byte(']')
-    }
+    push_tools(mut out, req.tools.view_of(), "{", "input_schema", "}")
 
-    // Coalesce adjacent same-role messages (e.g., Role.Tool + Role.User -> single "user" message)
-    let merged: Vec<CoalescedMsg> = []
-    for m in req.messages {
-        if m.role == .System {
-            continue
-        }
-        let is_asst = m.role == .Assistant
-        let valid_blocks: Vec<sanguine.core.ContentBlock> = []
-        for b in m.blocks {
-            if is_emittable_anthropic_block(b) {
-                valid_blocks.push(b.clone())
-            }
-        }
-        if valid_blocks.is_empty() {
-            continue
-        }
-        if !merged.is_empty() && merged[merged.len() - 1].is_assistant == is_asst {
-            let last_i = merged.len() - 1
-            for vb in move valid_blocks {
-                merged[last_i].blocks.push(move vb)
-            }
-        } else {
-            merged.push(CoalescedMsg { is_assistant: is_asst, blocks: move valid_blocks })
-        }
-    }
-
-    // Find the latest user message index for prompt cache breakpoint
-    let cache_msg_idx: Option<u64> = .None
+    let merged = coalesce(req.messages.view_of())
+    // The prompt cache breakpoint goes at the end of the latest user message.
+    let cache_at = merged.len()
     for i in 0..merged.len() {
-        if !merged[i].is_assistant && !merged[i].blocks.is_empty() {
-            cache_msg_idx = .Some(i)
-        }
+        if !merged[i].is_assistant { cache_at = i }
     }
-
+    // How many calls and results each id in the session has had so far. Ids repeat, across turns and
+    // even within one, and results come in the order of their calls.
+    let calls: Map<str, u64> = Map.new()
+    let results: Map<str, u64> = Map.new()
     out.push_str(",\"messages\":[")
+    let first_msg = true
     for i in 0..merged.len() {
-        if i > 0 { out.push_byte(',') }
-        let cm = merged[i]
-        let role_str = if cm.is_assistant { "assistant" } else { "user" }
-        out.push_str("{\"role\":")
-        out.push_str(std.json.encode(role_str))
-        out.push_str(",\"content\":[")
-        let add_cache_here = match cache_msg_idx {
-            .Some(ci) => ci == i
-            .None => false
-        }
-        let last_b = cm.blocks.len() - 1
-        for j in 0..cm.blocks.len() {
-            if j > 0 { out.push_byte(',') }
-            push_anthropic_block(mut out, cm.blocks[j].clone(), spec.supports_images, images, add_cache_here && j == last_b)
+        begin_item(mut out, mut first_msg)
+        out.push_str(if merged[i].is_assistant { "{\"role\":\"assistant\",\"content\":[" } else { "{\"role\":\"user\",\"content\":[" })
+        let first_block = true
+        for j in 0..merged[i].blocks.len() {
+            let (mi, bi) = merged[i].blocks[j]
+            let call_id = match req.messages[mi].blocks[bi] {
+                .ToolUse { id, .. } => anthropic_tool_id(id, count_up(mut calls, id))
+                .ToolResult { tool_use_id, .. } => anthropic_tool_id(tool_use_id, count_up(mut results, tool_use_id))
+                _ => ""
+            }
+            begin_item(mut out, mut first_block)
+            push_anthropic_block(mut out, req.messages[mi].blocks[bi], images, call_id, i == cache_at && j + 1 == merged[i].blocks.len())
         }
         out.push_str("]}")
     }
@@ -272,10 +240,9 @@ pub fn anthropic_encode_request(
     spec: ModelSpec,
     thinking: ThinkingLevel,
     req: ChatRequest,
-    remaining_context: u64,
 ) -> str {
     let empty: Map<str, Vec<u8>> = Map.new()
-    anthropic_encode_request_with_images(spec, thinking, req, remaining_context, empty)
+    anthropic_encode_request_with_images(spec, thinking, req, empty)
 }
 
 pub struct AnthropicStreamDecoder {
@@ -365,10 +332,7 @@ pub fn AnthropicStreamDecoder.feed(mut d: AnthropicStreamDecoder, ev: SseEvent) 
         return out
     }
     if ev.event_type == "content_block_stop" || payload_type == "content_block_stop" {
-        let idx = (try { cur.field("index")?.as_u64()? }).ok() ?? 0
-        if d.tool_ids.get_cloned(idx) is .Some(id) {
-            out.push(.ToolCallEnd { id })
-        }
+        out.push(.BlockEnd)
         return out
     }
     if ev.event_type == "message_delta" || payload_type == "message_delta" {
@@ -378,7 +342,7 @@ pub fn AnthropicStreamDecoder.feed(mut d: AnthropicStreamDecoder, ev: SseEvent) 
         if (try { cur.field("delta")?.field("stop_reason")?.as_str()? }) is .Ok(sr) {
             d.stop_reason = match sr {
                 "tool_use" => .ToolUse
-                "max_tokens" => .MaxTokens
+                "max_tokens" | "model_context_window_exceeded" => .MaxTokens
                 "refusal" => .Refusal
                 _ => .EndTurn
             }

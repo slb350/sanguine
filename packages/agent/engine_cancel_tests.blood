@@ -1,0 +1,170 @@
+namespace sanguine.agent.tests
+
+priv layer BlockingTransport(
+    started: std.sync.Shared<std.sync.WaitFlag>,
+    release: std.sync.Shared<std.sync.WaitFlag>,
+): sanguine.llm.LlmTransport needs { std.tasks.Tasks } {
+    fn stream_into(
+        _req: sanguine.llm.StreamRequest,
+        cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { sanguine.llm.TransportError } {
+        let _ = sink.send(bytes_of("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+        std.sync.Shared.with(started) { f => f.notify_all() }
+        while !cancel.is_cancelled() {
+            let done = std.sync.Shared.with(release) { f => f.is_set() }
+            if done { break }
+            std.sync.Shared.with(release) { f => let _ = f.wait_timeout(20_000_000) }
+        }
+        if cancel.is_cancelled() {
+            fail sanguine.llm.TransportError.Cancelled {}
+        }
+        let _ = sink.send(bytes_of("data: [DONE]\n\n"))
+    }
+}
+
+priv layer MidBatchCancelTools(
+    live_mode_shared: std.sync.Shared<std.sync.Atomic<u8>>,
+): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false },
+            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true },
+        ]
+    }
+
+    fn is_mutating(name: str) -> bool {
+        name == "write"
+    }
+
+    fn execute(
+        name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        if name == "read" {
+            // Flip live mode to Manual mid-turn so the very next write tool is blocked!
+            std.sync.Shared.with(live_mode_shared) { a =>
+                std.sync.Atomic.store(a, sanguine.core.ExecutionMode.Manual.to_u8(), .SeqCst)
+            }
+            sanguine.core.ToolOutput.text("read done")
+        } else {
+            sanguine.core.ToolOutput.text("wrote ok")
+        }
+    }
+}
+
+test "live mode switch to manual blocks next tool mid-turn and UserFollowUp runs after completion" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"First done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let t3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Followup done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t3)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let live_mode = std.sync.Shared.new_atomic<u8>(sanguine.core.ExecutionMode.Auto.to_u8())
+    defer std.sync.Shared.release_atomic(move live_mode)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.DenyManual,
+        MidBatchCancelTools(live_mode),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_live", "/w", "/sessions/s_live.jsonl", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let _ = inbox.try_send(.UserFollowUp { text: "now do followup", typed: true })
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        let outcome = sanguine.agent.run_turn_live(mut sess, "first prompt", inbox, ev_sink, cs.token(), live_mode)
+        assert outcome is .Completed
+        let (req2, req3) = std.sync.Shared.with_mutex(stub) { s =>
+            (s.seen_requests[1].body.clone(), s.seen_requests[2].body.clone())
+        }
+        assert req2.contains("manual mode denied mutating tool: write")
+        assert req3.contains("now do followup")
+    }
+}
+
+priv fn run_turn_locked_test(
+    sess_shared: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    prompt: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+) -> sanguine.agent.TurnOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    std.sync.Shared.with_mutex(sess_shared) { mut s =>
+        sanguine.agent.run_turn(mut s, prompt, inbox, ev_sink, tok)
+    }
+}
+
+test "true mid-stream cancel aborts in-flight stream and always balances PostRequest" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let started = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move started) { move f => std.sync.WaitFlag.close(move f) }
+    let release = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move release) { move f => std.sync.WaitFlag.close(move f) }
+    let spy = std.sync.Shared.new_mutex(SpyHooksState {})
+    defer std.sync.Shared.release_mutex(move spy)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        SpyHooks(spy),
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        BlockingTransport(started, release),
+    } {
+        let sess_shared = std.sync.Shared.new_mutex(
+            sanguine.agent.AgentSession.new("s_mid", "/w", "/sessions/s_mid.jsonl", spec, lvl, .Auto, "")
+        )
+        defer std.sync.Shared.release_mutex(move sess_shared)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let worker = fork {
+                run_turn_locked_test(sess_shared, "stream now", inbox, ev_sink, tok)
+            }
+            std.sync.Shared.with(started) { f => let _ = f.wait_timeout(2_000_000_000) }
+            cs.cancel()
+            std.sync.Shared.with(release) { f => f.notify_all() }
+            let res = std.tasks.Task.join(move worker)
+            assert res is .Ok(.Cancelled)
+        }
+        let (pre_n, post_n) = std.sync.Shared.with_mutex(spy) { s => (s.pre_req, s.post_req) }
+        assert pre_n == 1 && post_n == 1
+    }
+}

@@ -54,11 +54,7 @@ test "interop discovers Antigravity, pi, and Codex configs read-only with preced
             ""
         }
         assert shared_winner == "sanguine"
-        let has_disabled = for s in inv.mcp_servers {
-            if s.name == "cx_disabled" { break true }
-        } else {
-            false
-        }
+        let has_disabled = inv.mcp_servers.any({ s => s.name == "cx_disabled" })
         assert !has_disabled
 
         // pi model imported with full contextWindow & samplingParams in extra_body_json, zero secret leakage
@@ -149,22 +145,10 @@ test "interop redacts URL secrets, blocks writes into external harness dirs or s
         let rep = sanguine.interop.format_inspect_report(inv)
         assert !rep.contains("pw999") && !rep.contains("tok777") && !rep.contains("hdr_sec") && !rep.contains("LITERALTOKEN998877")
 
-        let found_lan = for m in inv.models {
-            if m.provider == "lan-box" && m.id == "qwen-lan" && m.kind == .LocalOpenAi && m.api_key_env.is_empty() {
-                break true
-            }
-        } else {
-            false
-        }
+        let found_lan = inv.models.any({ m => m.provider == "lan-box" && m.id == "qwen-lan" && m.kind == .LocalOpenAi && m.api_key_env.is_empty() })
         assert found_lan
 
-        let found_codex_model = for m in inv.models {
-            if m.provider == "my_resp" && m.id == "gpt-5.4" && m.n_ctx == 272_000 && m.kind == .OpenAiResponses {
-                break true
-            }
-        } else {
-            false
-        }
+        let found_codex_model = inv.models.any({ m => m.provider == "my_resp" && m.id == "gpt-5.4" && m.n_ctx == 272_000 && m.kind == .OpenAiResponses })
         assert found_codex_model
 
         let found_hdrs = for s in inv.mcp_servers {

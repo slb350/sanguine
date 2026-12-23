@@ -1,0 +1,91 @@
+namespace sanguine.cli
+
+priv fn run_print_worker(
+    shared_sess: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
+    prompt: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+) -> sanguine.agent.TurnOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        sanguine.agent.run_turn(mut s, prompt, inbox, ev_sink, tok)
+    }
+}
+
+/// Runs one prompt to completion and ends the session. Returns the exit code and the text to print;
+/// a reply cut off by the model's output limit counts as a failure.
+pub fn run_print_session_existing(
+    move sess: sanguine.agent.AgentSession,
+    prompt: str,
+) -> (u8, str) needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+    defer std.sync.Channel.release(move ev_ch)
+    let ev_sink = ev_ch.sink()
+    defer std.sync.Sink.release(move ev_sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let tok = cs.token()
+
+    let shared_sess = std.sync.Shared.new_mutex(move sess)
+    defer std.sync.Shared.release_mutex(move shared_sess)
+
+    let out = std.bytes.Bytes.new()
+    let cut_short = false
+    let outcome = sanguine.agent.TurnOutcome.Completed
+    scope {
+        let worker = fork {
+            defer std.sync.Sink.close(ev_sink)
+            run_print_worker(shared_sess, prompt, inbox, ev_sink, tok)
+        }
+        while (try ev_ch.recv()) is .Ok(ev) {
+            match move ev {
+                .TextDelta { text } => out.push_str(terminal.sanitize(text))
+                .Error { message } => {
+                    out.push_str("\n[error] ${terminal.sanitize(message)}\n")
+                }
+                .TurnDone { reason: .MaxTokens } => {
+                    cut_short = true
+                    out.push_str("\n[stopped] the reply hit the model's output limit and is incomplete\n")
+                }
+                _ => {}
+            }
+        }
+        outcome = match std.tasks.Task.join(move worker) {
+            .Ok(o) => move o
+            .Err(_) => .Failed { message: "worker task failed" }
+        }
+    }
+    // Only a turn that failed leaves prompts behind. Nobody is there to send them again.
+    for p in sanguine.agent.take_inbox(inbox) {
+        out.push_str("\n[not run] queued prompt: ${terminal.sanitize(p.text)}\n")
+    }
+    std.sync.Shared.with_mutex(shared_sess) { mut s =>
+        sanguine.agent.finish_session(mut s, "{\"mode\":\"print\"}")
+    }
+    let code = match outcome {
+        .Completed => if cut_short { 1u8 } else { 0u8 }
+        .Cancelled => 130u8
+        .Failed { .. } => 1u8
+    }
+    (code, out.to_str() ?? "")
+}

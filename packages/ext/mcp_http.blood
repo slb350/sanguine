@@ -1,0 +1,231 @@
+namespace sanguine.ext
+
+/// How long to try to tell an HTTP server that a call was cancelled.
+priv const MCP_CANCEL_NOTICE_TIMEOUT_MS: u64 = 2_000
+/// How long quitting may wait for the notices that are still on their way.
+priv const QUIT_GRACE_NS: u64 = 500_000_000
+
+/// `notifications/cancelled`, ready to post. Closing the connection is not a cancellation in MCP, so
+/// the server has to be told, but the user who pressed `Esc` shouldn't have to wait for that.
+pub struct McpCancelNotice {
+    priv url: str
+    priv headers: Vec<sanguine.llm.HttpHeader>
+    priv body: str
+}
+
+/// Posts cancel notices until `notices` closes. Give it a task of its own. Once `quit` fires, what
+/// is left has to go out within `QUIT_GRACE_NS`.
+pub fn send_cancel_notices(
+    notices: std.sync.Channel<McpCancelNotice>,
+    quit: std.tasks.CancelToken,
+) needs { std.tasks.Tasks, sanguine.curl.CurlSys } {
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+    let late = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move late)
+    scope {
+        let watch = fork {
+            while !quit.wait_timeout(CANCEL_POLL_NS) && !done.token().is_cancelled() {}
+            let _ = done.token().wait_timeout(QUIT_GRACE_NS)
+            late.cancel()
+        }
+        while (try notices.recv()) is .Ok(n) {
+            // The server may be the reason the user gave up, so it not answering is no news.
+            if (try sanguine.curl.post(n.url, n.headers, n.body, MCP_CANCEL_NOTICE_TIMEOUT_MS, .Some(late.token()))) is .Err(_) {}
+        }
+        done.cancel()
+        let _ = std.tasks.Task.join(move watch)
+    }
+}
+
+/// Refuses to connect where credentials could reach someone they aren't meant for.
+priv fn check_http_credentials(srv: LiveMcpServer, ctx: McpContext) fails { McpError } {
+    let .StreamableHttp { url, bearer_env, oauth_provider, headers } = srv.spec.transport else { return }
+    let name = srv.spec.name
+    let host = sanguine.core.url_host(url)
+    let is_local = sanguine.core.is_loopback_host(host)
+    if host.is_empty() {
+        fail McpError.Transport { message: "MCP server `$name` has an invalid URL" }
+    }
+    let has_creds = !bearer_env.is_empty() || oauth_provider is .Some(_) || !headers.is_empty()
+    if has_creds && !is_local && !url.starts_with("https://") {
+        fail McpError.Transport { message: "refusing to send MCP credentials over plaintext HTTP to non-loopback host `$host` (`$name`)" }
+    }
+    let .Some(prov) = oauth_provider else { return }
+    if prov == "openai-codex" || prov == "codex" {
+        fail McpError.Transport { message: "refusing to bind `openai-codex` OAuth token to MCP server `$name`" }
+    }
+    let .Some(oc) = find_oauth_cfg(ctx.oauth_providers.view_of(), prov) else {
+        fail McpError.Transport { message: "MCP server `$name` uses OAuth provider `$prov`, which has no `[oauth.$prov]` section in config.toml" }
+    }
+    let allowed = oc.allowed_hosts.any({ ah => sanguine.core.url_host("https://${ah}") == host })
+    if !allowed && !is_local {
+        fail McpError.Transport { message: "MCP server `$name` host `$host` is not listed in `allowed_hosts` under `[oauth.$prov]`" }
+    }
+}
+
+/// How far to go for a valid OAuth token.
+@derive(Copy)
+priv enum TokenUse {
+    /// Whatever is stored, without a network round trip.
+    Stored
+    RefreshIfExpired
+    /// The server has just refused the stored one, so only a new one will do.
+    ForceRefresh
+}
+
+/// The `Authorization` header for `srv`, if it needs one and there is one.
+priv fn mcp_authorization(
+    srv: LiveMcpServer,
+    ctx: McpContext,
+    token_use: TokenUse,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } {
+    if !srv.resolved_bearer.is_empty() {
+        return if token_use is .ForceRefresh { .None } else { .Some("Bearer ${srv.resolved_bearer}") }
+    }
+    let .StreamableHttp { oauth_provider: .Some(prov), .. } = srv.spec.transport else { return .None }
+    let store = ctx.auth_store_path
+    let token: Option<sanguine.auth.OAuthToken> = .None
+    if find_oauth_cfg(ctx.oauth_providers.view_of(), prov) is .Some(oc) {
+        token = match token_use {
+            .Stored => .None
+            .RefreshIfExpired => (try refresh_oauth_token_if_expired(store, oc)).ok()
+            .ForceRefresh => (try sanguine.auth.AuthStore.force_refresh(store, prov, { rt =>
+                refresh_oauth_token_http(oc, rt)?
+            })).ok()
+        }
+    }
+    if token is .None && !(token_use is .ForceRefresh) {
+        // One that expired a moment ago may still do.
+        token = (try sanguine.auth.AuthStore.load_token(store, prov)).ok() ?? .None
+    }
+    match token {
+        .Some(t) => if t.access_token.is_empty() { .None } else { .Some("${t.token_type} ${t.access_token}") }
+        .None => .None
+    }
+}
+
+priv fn mcp_request_headers(srv: LiveMcpServer, authorization: Option<str>) -> Vec<sanguine.llm.HttpHeader> {
+    let out: Vec<sanguine.llm.HttpHeader> = [
+        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
+        sanguine.llm.HttpHeader { name: "Accept", value: "application/json, text/event-stream" },
+    ]
+    if srv.spec.transport is .StreamableHttp { headers, .. } {
+        for kv in headers {
+            if !kv.0.is_empty() {
+                out.push(sanguine.llm.HttpHeader { name: kv.0.clone(), value: kv.1.clone() })
+            }
+        }
+    }
+    if authorization is .Some(value) {
+        out.push(sanguine.llm.HttpHeader { name: "Authorization", value: value.clone() })
+    }
+    if srv.http_session_id is .Some(sid) {
+        out.push(sanguine.llm.HttpHeader { name: "Mcp-Session-Id", value: sid.clone() })
+    }
+    out
+}
+
+priv fn encode_notification(method: str, params_json: str) -> Option<str> {
+    (try jsonrpc.encode_message(.Notification {
+        notification: jsonrpc.Notification { method: method.clone(), params: .Some(params_json.clone()) },
+    })).ok()
+}
+
+/// Tells the server that the handshake is over. Old servers refuse with a 404 or 405, which does no
+/// harm.
+priv fn mcp_http_initialized(
+    srv: LiveMcpServer,
+    ctx: McpContext,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } {
+    let .StreamableHttp { url, .. } = srv.spec.transport else { return }
+    let .Some(wire) = encode_notification("notifications/initialized", "{}") else { return }
+    let headers = mcp_request_headers(srv, mcp_authorization(srv, ctx, .Stored))
+    if (try sanguine.curl.post(url, headers, wire, timeout_ms, .Some(cancel))) is .Err(_) {}
+}
+
+priv fn mcp_http_rpc(
+    mut srv: LiveMcpServer,
+    ctx: McpContext,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    cancel: std.tasks.CancelToken,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys } fails { McpError } {
+    let name = srv.spec.name.clone()
+    let .StreamableHttp { url, .. } = srv.spec.transport.clone() else {
+        fail McpError.Transport { message: "MCP server `$name` is not an HTTP server" }
+    }
+    let req_id = srv.http_next_id
+    srv.http_next_id += 1
+    let encoded = try jsonrpc.encode_message(.Request {
+        request: jsonrpc.Request { id: .Int { value: req_id }, method: method.clone(), params: .Some(params_json.clone()) },
+    })
+    let .Ok(wire) = move encoded else {
+        fail McpError.Protocol { message: "failed to encode an MCP request for `$name`" }
+    }
+    let headers = mcp_request_headers(srv, mcp_authorization(srv, ctx, .RefreshIfExpired))
+    let res = try sanguine.curl.post(url, headers, wire, timeout_ms, .Some(cancel))
+    if res is .Ok(first) && first.status == 401u16 && mcp_authorization(srv, ctx, .ForceRefresh) is .Some(fresh) {
+        res = try sanguine.curl.post(url, mcp_request_headers(srv, .Some(fresh)), wire, timeout_ms, .Some(cancel))
+    }
+    if res is .Err(.Cancelled) {
+        // The spec forbids cancelling `initialize`.
+        let note = encode_notification("notifications/cancelled", cancelled_params(req_id))
+        if method != "initialize" && !ctx.notices.is_empty() && note is .Some(body) {
+            let _ = ctx.notices[0].send(McpCancelNotice {
+                url: url.clone(),
+                headers: mcp_request_headers(srv, mcp_authorization(srv, ctx, .Stored)),
+                body,
+            })
+        }
+        fail McpError.Cancelled { message: "MCP `$name` `$method` cancelled: $MAY_HAVE_RUN" }
+    }
+    let .Ok(resp) = move res else {
+        fail McpError.Transport { message: "the request to MCP server `$name` failed" }
+    }
+    let reply = find_mcp_reply(resp.header("Content-Type") ?? "", resp.body, .Int { value: req_id })
+    // An answer to this very request says what is wrong with it, whatever the status.
+    if resp.status != 404u16 && reply is .Some(.Error { error }) {
+        // Unless this is how the server says that the session is gone.
+        if resp.status == 400u16 { srv.suspect = true }
+        fail mcp_refusal(name, error.code, error.message)
+    }
+    // 404 is how a server says that the session is gone. Some say 400.
+    if (resp.status == 404u16 || resp.status == 400u16) && srv.http_session_id is .Some(_) {
+        srv.http_session_id = .None
+        srv.enabled = false
+        fail McpError.Transport { message: "MCP server `$name` answered HTTP ${resp.status} and may have ended the session; call `mcp_enable` to reconnect" }
+    }
+    if !resp.is_success() {
+        fail McpError.Transport { message: "MCP server `$name` answered HTTP ${resp.status}" }
+    }
+    if resp.header("Mcp-Session-Id") is .Some(sid) && !sid.is_empty() {
+        srv.http_session_id = .Some(sid)
+    }
+    if reply is .Some(.Result { raw }) {
+        return raw
+    }
+    fail McpError.Protocol { message: "MCP server `$name` sent no reply to the request" }
+}
+
+/// The answer to request `want` in a response body, which is either one JSON-RPC message or a stream
+/// of events that may hold others too.
+priv fn find_mcp_reply(content_type: str, body: str, want: jsonrpc.Id) -> Option<jsonrpc.Outcome> {
+    let messages: Vec<str> = []
+    if (try std.text.find_fold_from(content_type, "text/event-stream", 0u64)) is .Ok(_) {
+        let parser = sanguine.llm.SseParser.with_limit(MCP_MAX_FRAME_BYTES)
+        for ev in parser.feed(std.bytes.of_str(body).view_of()) { messages.push(ev.data.clone()) }
+        for ev in parser.finish() { messages.push(ev.data.clone()) }
+    } else {
+        messages.push(body.clone())
+    }
+    for text in messages {
+        if (try jsonrpc.parse_message(text.trim())) is .Ok(.Response { response }) && response.id == want {
+            return .Some(response.outcome.clone())
+        }
+    }
+    .None
+}

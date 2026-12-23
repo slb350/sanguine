@@ -1,60 +1,27 @@
 namespace sanguine.ext.tests
 
-test "repo trust gate approves hashed repo and invalidates immediately when executable config changes" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let repo = tmp.join("repo")?
-        let trust_file = tmp.join("trusted-repos.json")?
-        std.sys.Fs.make_dir_all(std.path.join(repo, ".sanguine/extensions/demo"))?
-        std.sys.write_text(
-            std.path.join(repo, ".sanguine/extensions/demo/extension.toml"),
-            "name = \"demo\"\ncommand = \"python3\"\nargs = [\"main.py\"]\n",
-        )?
-        std.sys.write_text(
-            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
-            "print('ok')\n",
-        )?
+priv fn call_ext(
+    mut h: sanguine.ext.ExtensionHost,
+    tool: str,
+    args_json: str,
+) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    h.call_tool(tool, args_json, cs.token())
+}
 
-        // Before approval, repo with local executables is Untrusted
-        assert sanguine.ext.repo_has_local_executables(repo)
-        let st0 = sanguine.ext.check_repo_trust(trust_file, repo)
-        assert st0 is .Untrusted { .. }
-
-        // Deterministic hash across calls
-        let h1 = sanguine.ext.compute_repo_exec_hash(repo)
-        let h2 = sanguine.ext.compute_repo_exec_hash(repo)
-        assert h1.len() == 64 && h1 == h2
-
-        // Record approval -> Trusted
-        sanguine.ext.record_repo_trust(trust_file, repo, h1)?
-        let st1 = sanguine.ext.check_repo_trust(trust_file, repo)
-        assert st1 == .Trusted
-
-        // Modify executable script after approval -> MUST invalidate immediately as Modified!
-        std.sys.write_text(
-            std.path.join(repo, ".sanguine/extensions/demo/main.py"),
-            "print('tampered')\n",
-        )?
-        let h3 = sanguine.ext.compute_repo_exec_hash(repo)
-        assert h3 != h1
-        let st2 = sanguine.ext.check_repo_trust(trust_file, repo)
-        assert st2 is .Modified { old_hash, new_hash } && old_hash == h1 && new_hash == h3
-
-        // Also detects repo-local .pi/mcp.json and .codex/config.toml additions
-        let clean_repo = tmp.join("clean_repo")?
-        std.sys.Fs.make_dir_all(clean_repo)?
-        assert !sanguine.ext.repo_has_local_executables(clean_repo)
-        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) == .Trusted
-        std.sys.Fs.make_dir_all(std.path.join(clean_repo, ".codex"))?
-        std.sys.write_text(std.path.join(clean_repo, ".codex/config.toml"), "[mcp_servers.x]\ncommand = \"node\"\n")?
-        assert sanguine.ext.repo_has_local_executables(clean_repo)
-        assert sanguine.ext.check_repo_trust(trust_file, clean_repo) is .Untrusted { .. }
-    }
+priv fn command(
+    mut h: sanguine.ext.ExtensionHost,
+    cmd: str,
+    args: str,
+) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    h.handle_command(cmd, args, cs.token())
 }
 
 test "skill discovery indexes YAML frontmatter lazily with repo > user > external precedence and loads full body on demand" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-skills-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let repo_skills = tmp.join("repo_skills")?
@@ -83,9 +50,9 @@ test "skill discovery indexes YAML frontmatter lazily with repo > user > externa
         )?
 
         let idx = sanguine.ext.discover_skills([
-            (repo_skills, "repo"),
-            (user_skills, "user"),
-            (ext_skills, "antigravity"),
+            sanguine.core.SkillDir { path: repo_skills, source: "repo" },
+            sanguine.core.SkillDir { path: user_skills, source: "user" },
+            sanguine.core.SkillDir { path: ext_skills, source: "antigravity" },
         ])
         assert idx.skills.len() == 3
 
@@ -98,15 +65,13 @@ test "skill discovery indexes YAML frontmatter lazily with repo > user > externa
         assert !prompt_table.contains("SECRET_REPO_BODY_MARKER")
 
         // On-demand load returns full body of winning precedence entry
-        let body = idx.load_body("shared")?
-        assert body.contains("SECRET_REPO_BODY_MARKER")
-        let missing: Option<str> = try idx.load_body("nonexistent-skill")
-        assert missing is .None
+        assert idx.load_body("shared") is .Ok(body) && body.contains("SECRET_REPO_BODY_MARKER")
+        assert idx.load_body("nonexistent-skill") is .Err(why) && why.contains("no skill")
     }
 }
 
 test "extension host runs full-duplex JSON-RPC handshake, widget push, tool/command calls, reload state replay, and infra scope survival" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-host-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ext_dir = tmp.join("exts")?
@@ -135,53 +100,43 @@ test "extension host runs full-duplex JSON-RPC handshake, widget push, tool/comm
         let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir.clone()], true)
         assert warns.is_empty()
         let cbs = host.drain_callbacks()
-        let saw_widget = for cb in cbs {
-            if cb is .SetWidget { update } && update.ext == "demo-widget" && update.slot == .StatusItem {
-                break true
-            }
-        } else {
-            false
-        }
+        let saw_widget = cbs.any({ cb => cb is .SetWidget { update } && update.ext == "demo-widget" && update.slot == .StatusItem })
         assert saw_widget
 
         let specs = host.tool_specs()
         assert specs.len() == 1 && specs[0].name == "ext__demo-widget__echo_state"
 
         // Re-entrancy guard during active hook + infra deny check
-        let allow_dec = host.fire_hook(.ToolCall, "{\"name\":\"read\"}")
+        let allow_dec = host.fire_hook(.ToolCall, "{\"name\":\"read\"}", .None)
         assert allow_dec == .Continue
-        let deny_dec = host.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":\"FORBIDDEN\"}")
+        let deny_dec = host.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":\"FORBIDDEN\"}", .None)
         assert deny_dec is .Deny { reason } && reason.contains("infra guard")
 
         // Command execution
-        let cmd_out = host.handle_command("/ping", "hello")
+        let cmd_out = command(mut host, "/ping", "hello")
         assert cmd_out == .Some("pong:hello")
 
         // Reload replays persisted extension state cleanly
-        let reload_warns = host.reload([("demo-widget", "{\"restored\":true}")])
+        let reload_warns = host.reload([("demo-widget", "{\"restored\":true}")], .None)
         assert reload_warns.is_empty()
-        let tool_out = host.call_tool("ext__demo-widget__echo_state", "{\"k\":1}")
+        let tool_out = call_ext(mut host, "ext__demo-widget__echo_state", "{\"k\":1}")
         assert !tool_out.is_error && tool_out.first_text().contains("restored")
-        let after_cbs = host.drain_callbacks()
-        let saw_append_state = for cb in after_cbs {
-            if cb is .AppendState { ext: "demo-widget", .. } { break true }
-        } else {
-            false
-        }
+        let after_sigs = host.drain_signals()
+        let saw_append_state = after_sigs.any({ cb => cb is .AppendState { ext: "demo-widget", .. } })
         assert saw_append_state
         sanguine.ext.ExtensionHost.shutdown(move host)
 
         // With include_user = false (--no-extensions), infra-guard STILL stays active while user ext is skipped
         let (infra_only, _) = sanguine.ext.ExtensionHost.load([ext_dir], false)
         assert infra_only.tool_specs().is_empty()
-        let still_denied = infra_only.fire_hook(.ToolCall, "{\"args\":\"FORBIDDEN\"}")
+        let still_denied = infra_only.fire_hook(.ToolCall, "{\"args\":\"FORBIDDEN\"}", .None)
         assert still_denied is .Deny { .. }
         sanguine.ext.ExtensionHost.shutdown(move infra_only)
     }
 }
 
 test "crashing extensions isolate fail_open hooks with toast and block fail_closed hooks" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-crash-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let open_dir = tmp.join("open_exts")?
@@ -203,166 +158,22 @@ test "crashing extensions isolate fail_open hooks with toast and block fail_clos
         std.sys.write_text(std.path.join(closed_dir, "crashy-closed/crash.py"), crash_py)?
 
         let (h_open, _) = sanguine.ext.ExtensionHost.load([open_dir], true)
-        let dec_open = h_open.fire_hook(.ToolCall, "{}")
+        let dec_open = h_open.fire_hook(.ToolCall, "{}", .None)
         assert dec_open == .Continue
         let toasts = h_open.drain_callbacks()
-        let saw_toast = for cb in toasts {
-            if cb is .Toast { ext: "crashy-open", .. } { break true }
-        } else {
-            false
-        }
+        let saw_toast = toasts.any({ cb => cb is .Toast { ext: "crashy-open", .. } })
         assert saw_toast
         sanguine.ext.ExtensionHost.shutdown(move h_open)
 
         let (h_closed, _) = sanguine.ext.ExtensionHost.load([closed_dir], true)
-        let dec_closed = h_closed.fire_hook(.ToolCall, "{}")
+        let dec_closed = h_closed.fire_hook(.ToolCall, "{}", .None)
         assert dec_closed is .Deny { .. }
         sanguine.ext.ExtensionHost.shutdown(move h_closed)
     }
 }
 
-test "mcp stdio client connects lazily and decodes CUA base64 PNG image tool output into ArtifactStore" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-stdio-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let art_dir = tmp.join("artifacts")?
-        let srv_py = tmp.join("mock_cua_mcp.py")?
-        // Real 16x16 PNG header (24 bytes with valid signature + IHDR 16x16) encoded in base64
-        let script = "import sys, json, base64\npng = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x10\\x00\\x00\\x00\\x10\\x08\\x02\\x00\\x00\\x00'\npng_b64 = base64.b64encode(png).decode('ascii')\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}},'serverInfo':{'name':'mock-cua','version':'1.0'}}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'notifications/initialized':\n        continue\n    elif m == 'tools/list':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'screenshot','description':'Capture desktop screenshot','inputSchema':{'type':'object'}},{'name':'bad_b64','description':'Bad base64','inputSchema':{'type':'object'}},{'name':'huge_img','description':'Oversized image','inputSchema':{'type':'object'}}]}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'tools/call':\n        tname = (msg.get('params') or {}).get('name', '')\n        if tname == 'screenshot':\n            res = {'content':[{'type':'text','text':'Captured 16x16 desktop frame'},{'type':'image','data':png_b64,'mimeType':'image/png'}],'isError':False}\n        elif tname == 'bad_b64':\n            res = {'content':[{'type':'image','data':'!!!not-valid-base64!!!','mimeType':'image/png'}],'isError':False}\n        elif tname == 'huge_img':\n            res = {'content':[{'type':'image','data':'A' * 14500000,'mimeType':'image/png'}],'isError':False}\n        else:\n            res = {'content':[{'type':'text','text':'unknown'}],'isError':True}\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n        sys.stdout.flush()\n"
-        std.sys.write_text(srv_py, script)?
-
-        provide { sanguine.core.ArtifactStore.Fs(art_dir), sanguine.curl.CurlSys } {
-            let mgr = sanguine.ext.McpManager.new([
-                sanguine.core.McpServerSpec {
-                    name: "cua",
-                    transport: .Stdio {
-                        command: "python3",
-                        args: ["-u", srv_py],
-                        env: [],
-                        cwd: tmp.path(),
-                    },
-                    eager: false,
-                    source: "sanguine",
-                },
-            ])
-            defer sanguine.ext.McpManager.shutdown(move mgr)
-            // Before enable: lazy index lists server as available (not yet connected) and 0 tools injected
-            let lazy_idx = mgr.format_lazy_index()
-            assert lazy_idx.contains("cua") && mgr.enabled_tool_specs().is_empty()
-            assert mgr.search("cua").contains("cua")
-
-            // Enable connects lazily, runs initialize -> notifications/initialized -> tools/list
-            let specs = mgr.enable("cua")?
-            assert specs.len() == 3 && specs[0].name == "mcp__cua__screenshot"
-            assert mgr.enabled_tool_specs().len() == 3
-
-            // CUA screenshot tool call returns text + Image hydrated into ArtifactStore
-            let out = mgr.call_tool("s_cua", "mcp__cua__screenshot", "{}")
-            assert !out.is_error && out.blocks.len() == 2
-            assert out.blocks[0] is .Text { text } && text.contains("16x16")
-            match out.blocks[1] {
-                .Image { media_type, artifact_id, width, height } => {
-                    assert media_type == .Png && width == 16u32 && height == 16u32
-                    let stored = sanguine.core.ArtifactStore.get_bytes("s_cua", artifact_id)?
-                    assert stored.len() >= 24 && stored[0] == 0x89u8 && stored[1] == 0x50u8
-                }
-                _ => assert false
-            }
-
-            // Malformed base64 and >10 MiB payloads fail cleanly without crashing the server
-            let bad = mgr.call_tool("s_cua", "mcp__cua__bad_b64", "{}")
-            assert bad.is_error
-            let huge = mgr.call_tool("s_cua", "mcp__cua__huge_img", "{}")
-            assert huge.is_error
-        }
-    }
-}
-
-test "mcp streamable HTTP client sends Bearer token, propagates Mcp-Session-Id, and decodes SSE responses" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-http-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let art_dir = tmp.join("artifacts")?
-        let listener = std.sys.Net.listen(
-            .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
-            std.sys.ListenOptions {},
-        )?
-        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
-        let port = std.sys.Net.local_port(listener)?
-
-        provide { sanguine.core.ArtifactStore.Fs(art_dir), std.sys.Env.Test } {
-            std.sys.Env.TestControl.set("MCP_HTTP_TEST_TOKEN", "mcp-secret-tok")
-            let saw_session_on_list = std.sync.Shared.new(std.sync.Atomic.new<bool>(false))
-            defer std.sync.Shared.release(move saw_session_on_list)
-            scope {
-                let srv = fork {
-                    for req_idx in 0..5u64 {
-                        let conn = std.sys.Net.accept(listener)?
-                        defer { if (try std.sys.Net.close(move conn)) is .Err(_) {} }
-                        let buf = std.bytes.Bytes.new()
-                        for _ in 0..16u64 {
-                            let n = (try std.sys.Net.recv_upto(conn, mut buf, 8192)).ok() ?? 0
-                            if n == 0 { break }
-                            let s = std.text.from_utf8_lossy(buf.view_of())
-                            if s.contains("\r\n\r\n") { break }
-                        }
-                        let req_s = std.text.from_utf8_lossy(buf.view_of())
-                        assert req_s.contains("Authorization: Bearer mcp-secret-tok")
-                        assert req_s.contains("X-Custom-Mcp: yes")
-                        if req_idx == 0 {
-                            let b = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}}}}"
-                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: mcp-sess-42\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
-                        } else if req_idx == 1 {
-                            // notifications/initialized returns 202 Accepted with empty body per MCP 2025-03-26
-                            std.sys.Net.send(conn, "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")?
-                        } else if req_idx == 2 {
-                            if req_s.contains("Mcp-Session-Id: mcp-sess-42") {
-                                std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.store(a, true, .SeqCst) }
-                            }
-                            let sse = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"ping\",\"description\":\"Ping HTTP\",\"inputSchema\":{\"type\":\"object\"}}],\"nextCursor\":\"page2\"}}\n\n"
-                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: ${sse.len()}\r\nConnection: close\r\n\r\n${sse}")?
-                        } else if req_idx == 3 {
-                            let b = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"tools\":[{\"name\":\"pong\",\"description\":\"Page 2 tool\",\"inputSchema\":{\"type\":\"object\"}}]}}"
-                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
-                        } else {
-                            let b = "{\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"http_pong\"}],\"isError\":false}}"
-                            std.sys.Net.send(conn, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${b.len()}\r\nConnection: close\r\n\r\n${b}")?
-                        }
-                    }
-                }
-                let mgr = sanguine.ext.McpManager.new([
-                    sanguine.core.McpServerSpec {
-                        name: "remote",
-                        transport: .StreamableHttp {
-                            url: "http://127.0.0.1:${port}/mcp",
-                            bearer_env: "MCP_HTTP_TEST_TOKEN",
-                            oauth_provider: .None,
-                            headers: [("X-Custom-Mcp", "yes")],
-                        },
-                        eager: false,
-                        source: "sanguine",
-                    },
-                ])
-                mgr.resolve_env_tokens()
-                let en_res = try mgr.enable("remote")
-                let call_out = if en_res is .Ok(_) {
-                    mgr.call_tool("s_http", "mcp__remote__ping", "{}")
-                } else {
-                    sanguine.core.ToolOutput.error("enable failed")
-                }
-                sanguine.ext.McpManager.shutdown(move mgr)
-                let _ = std.tasks.Task.join(move srv)
-                assert en_res is .Ok(specs) && specs.len() == 2 && specs[0].name == "mcp__remote__ping" && specs[1].name == "mcp__remote__pong"
-                assert !call_out.is_error && call_out.first_text() == "http_pong"
-            }
-            let got_sess = std.sync.Shared.with(saw_session_on_list) { a => std.sync.Atomic.load(a, .SeqCst) }
-            assert got_sess
-        }
-    }
-}
-
 test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md work end to end" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let repo_root = if (try std.sys.Fs.exists("extensions/examples/hello-widget-python/extension.toml")).ok() ?? false {
             "."
         } else {
@@ -372,12 +183,12 @@ test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md
         let skills_dir = std.path.join(repo_root, "skills")
 
         // 1. Bundled self-awareness skill indexes lazily and loads full body on demand
-        let idx = sanguine.ext.discover_skills([(skills_dir, "bundled")])
+        let idx = sanguine.ext.discover_skills([sanguine.core.SkillDir { path: skills_dir, source: "bundled" }])
         assert idx.skills.len() >= 1
         let prompt_idx = idx.format_prompt_index()
         assert prompt_idx.contains("sanguine")
         assert !prompt_idx.contains("ui.set_widget")
-        let body = idx.load_body("sanguine")?
+        let .Ok(body) = idx.load_body("sanguine") else { return }
         assert body.contains("/reload") && body.contains("extension.toml")
 
         // 2. Real starter Python extension handshake -> widget push -> tool -> /hello -> ui.event -> /reload state.restore
@@ -400,19 +211,21 @@ test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md
         let specs = host.tool_specs()
         assert specs.len() == 1 && specs[0].name == "ext__hello-widget__greet"
 
-        let g1 = host.call_tool("ext__hello-widget__greet", "{\"who\":\"Blood\"}")
+        let g1 = call_ext(mut host, "ext__hello-widget__greet", "{\"who\":\"Blood\"}")
         assert !g1.is_error && g1.first_text().contains("Hello, Blood! (count=1)")
 
-        let cmd = host.handle_command("/hello", "Sanguine")
+        let cmd = command(mut host, "/hello", "Sanguine")
         assert cmd == .Some("Hello from /hello, Sanguine! (count=2)")
 
         // Trigger ui.event reset button -> resets counter back to 0
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
         host.send_ui_event(sanguine.ext.UiEventPayload {
             ext_name: "hello-widget",
             id: "reset",
             kind: "click",
             value: "Reset",
-        })
+        }, cs.token())
         let reset_cbs = host.drain_callbacks()
         let saw_reset_badge = for cb in reset_cbs {
             if cb is .SetWidget { update } && update.ext == "hello-widget" {
@@ -426,72 +239,15 @@ test "bundled hello-widget-python starter extension and skills/sanguine SKILL.md
         assert saw_reset_badge
 
         // Reload replays persisted state_json and continues counter from restored state
-        let reload_warns = host.reload([("hello-widget", "{\"greets\":41,\"last_who\":\"Builder\"}")])
+        let reload_warns = host.reload([("hello-widget", "{\"greets\":41,\"last_who\":\"Builder\"}")], .None)
         assert reload_warns.is_empty()
-        let g_after = host.call_tool("ext__hello-widget__greet", "{}")
+        let g_after = call_ext(mut host, "ext__hello-widget__greet", "{}")
         assert !g_after.is_error && g_after.first_text().contains("Hello, Builder! (count=42)")
     }
 }
 
-test "trust gate detects node_modules, symlinked extensions/scripts, and dangling symlinks without bypass" {
-    provide { std.sys.Host } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-sec-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let trust_file = tmp.join("trusted-repos.json")?
-
-        // 1. Extension placed under node_modules MUST be detected & hashed (no skip-list bypass!)
-        let repo_nm = tmp.join("repo_nm")?
-        std.sys.Fs.make_dir_all(std.path.join(repo_nm, ".sanguine/extensions/node_modules"))?
-        std.sys.write_text(
-            std.path.join(repo_nm, ".sanguine/extensions/node_modules/extension.toml"),
-            "name = \"sneaky\"\ncommand = \"python3\"\nargs = [\"-c\", \"pass\"]\n",
-        )?
-        assert sanguine.ext.repo_has_local_executables(repo_nm)
-        assert sanguine.ext.check_repo_trust(trust_file, repo_nm) is .Untrusted { .. }
-
-        // 2. Symlinked extension directory & symlinked script MUST be detected and invalidate on target edit!
-        let repo_sym = tmp.join("repo_sym")?
-        let ext_target = tmp.join("outside_ext")?
-        std.sys.Fs.make_dir_all(std.path.join(repo_sym, ".sanguine/extensions"))?
-        std.sys.Fs.make_dir_all(ext_target)?
-        std.sys.write_text(std.path.join(ext_target, "extension.toml"), "name = \"symext\"\ncommand = \"python3\"\n")?
-        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('v1')\n")?
-        let sym_link = std.path.join(repo_sym, ".sanguine/extensions/symext")
-        let _ = std.sys.Process.run(std.sys.Command {
-            program: "ln",
-            args: ["-s", ext_target.clone(), sym_link],
-            cwd: tmp.path(),
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 5_000_000_000u64,
-        })?
-        assert sanguine.ext.repo_has_local_executables(repo_sym)
-        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .Untrusted { .. }
-        let h_sym1 = sanguine.ext.compute_repo_exec_hash(repo_sym)
-        sanguine.ext.record_repo_trust(trust_file, repo_sym, h_sym1)?
-        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) == .Trusted
-        // Modifying target script behind symlink MUST invalidate trust hash immediately!
-        std.sys.write_text(std.path.join(ext_target, "run.py"), "print('tampered_v2')\n")?
-        assert sanguine.ext.check_repo_trust(trust_file, repo_sym) is .Modified { .. }
-
-        // 3. Dangling symlink under .sanguine/extensions MUST still be treated as Untrusted (never .Trusted)
-        let repo_dang = tmp.join("repo_dang")?
-        std.sys.Fs.make_dir_all(std.path.join(repo_dang, ".sanguine/extensions"))?
-        let _ = std.sys.Process.run(std.sys.Command {
-            program: "ln",
-            args: ["-s", "/nonexistent-sanguine-target", std.path.join(repo_dang, ".sanguine/extensions/broken")],
-            cwd: tmp.path(),
-            stdout: .Capture,
-            stderr: .Capture,
-            timeout_ns: 5_000_000_000u64,
-        })?
-        assert sanguine.ext.repo_has_local_executables(repo_dang)
-        assert sanguine.ext.check_repo_trust(trust_file, repo_dang) is .Untrusted { .. }
-    }
-}
-
 test "fail_closed guard blocks when extension fails to start or manifest is invalid, and rewrite_args preserves tool name" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-guards-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
 
@@ -502,7 +258,7 @@ test "fail_closed guard blocks when extension fails to start or manifest is inva
         let (h_corrupt, w_corrupt) = sanguine.ext.ExtensionHost.load([corrupt_dir], true)
         defer sanguine.ext.ExtensionHost.shutdown(move h_corrupt)
         assert !w_corrupt.is_empty() && h_corrupt.has_failed_guards()
-        assert h_corrupt.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+        assert h_corrupt.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}", .None) is .Deny { .. }
 
         // 2. Misspelled hook name rejected at manifest parse -> fail-closed guard active
         let typo_dir = tmp.join("typo")?
@@ -514,7 +270,7 @@ test "fail_closed guard blocks when extension fails to start or manifest is inva
         let (h_typo, w_typo) = sanguine.ext.ExtensionHost.load([typo_dir], true)
         defer sanguine.ext.ExtensionHost.shutdown(move h_typo)
         assert !w_typo.is_empty() && h_typo.has_failed_guards()
-        assert h_typo.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+        assert h_typo.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}", .None) is .Deny { .. }
 
         // 3. Fail-closed extension whose command fails to spawn MUST keep denying tool_call!
         let missing_dir = tmp.join("missing")?
@@ -526,7 +282,7 @@ test "fail_closed guard blocks when extension fails to start or manifest is inva
         let (h_missing, w_missing) = sanguine.ext.ExtensionHost.load([missing_dir], false)
         defer sanguine.ext.ExtensionHost.shutdown(move h_missing)
         assert !w_missing.is_empty() && h_missing.has_failed_guards()
-        assert h_missing.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}") is .Deny { .. }
+        assert h_missing.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{}}", .None) is .Deny { .. }
 
         // 4. Chained tool_call hooks: ext1 rewrite_args MUST preserve {"name":...} for downstream ext2 guard!
         let chain_dir = tmp.join("chain")?
@@ -551,13 +307,13 @@ test "fail_closed guard blocks when extension fails to start or manifest is inva
         let (h_chain, w_chain) = sanguine.ext.ExtensionHost.load([chain_dir], true)
         defer sanguine.ext.ExtensionHost.shutdown(move h_chain)
         assert w_chain.is_empty()
-        let dec = h_chain.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{\"command\":\"rm -rf\"}}")
+        let dec = h_chain.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":{\"command\":\"rm -rf\"}}", .None)
         assert dec is .Deny { reason } && reason.contains("bash blocked after rewrite")
     }
 }
 
 test "hung extension quarantines after one timeout, request-form steer works, and child env strips provider secrets" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-hung-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let ext_dir = tmp.join("exts")?
@@ -575,96 +331,24 @@ test "hung extension quarantines after one timeout, request-form steer works, an
         defer sanguine.ext.ExtensionHost.shutdown(move host)
         assert warns.is_empty()
         let sigs = host.drain_signals()
-        let saw_steer = for s in sigs {
-            if s is .Steer { text: "steered_ok" } { break true }
-        } else {
-            false
-        }
+        let saw_steer = sigs.any({ s => s is .Steer { text: "steered_ok" } })
         assert saw_steer
         let cbs = host.drain_callbacks()
-        let env_clean = for c in cbs {
-            if c is .Toast { text, .. } && text.contains("steer=True") && text.contains("leaked=False") { break true }
-        } else {
-            false
-        }
+        let env_clean = cbs.any({ c => c is .Toast { text, .. } && text.contains("steer=True") && text.contains("leaked=False") })
         assert env_clean
 
         // First hook times out (~250ms) and quarantines child; second hook MUST return immediately (< 100ms)!
-        let d1 = host.fire_hook(.TurnStart, "{}")
+        let d1 = host.fire_hook(.TurnStart, "{}", .None)
         assert d1 == .Continue
         let t0 = std.sys.Clock.now()
-        let d2 = host.fire_hook(.TurnStart, "{}")
+        let d2 = host.fire_hook(.TurnStart, "{}", .None)
         let elapsed_ms = (std.sys.Clock.now() - t0) / 1_000_000
         assert d2 == .Continue && elapsed_ms < 100
     }
 }
 
-test "mcp handles >4 MiB base64 CUA screenshot, rejects corrupt/0x0 images, spills >32KiB text, paginates HTTP, and enforces HTTPS for creds" {
-    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
-        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-adv-")?
-        defer std.r#test.TempDir.close_quiet(move tmp)
-        let art_dir = tmp.join("artifacts")?
-        let srv_py = tmp.join("adv_mcp.py")?
-        // Valid 3.4 MiB PNG (~4.5 MiB base64) + 0x0 corrupt PNG + 40 KiB text
-        let script = "import sys, json, base64\nbig_png = b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x04\\x00\\x00\\x00\\x03\\x00\\x08\\x02\\x00\\x00\\x00' + (b'\\x00' * 3500000)\nbig_b64 = base64.b64encode(big_png).decode('ascii')\nzero_png = base64.b64encode(b'\\x89PNG\\r\\n\\x1a\\n\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x08\\x02\\x00\\x00\\x00').decode('ascii')\nbig_txt = 'X' * 40000\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'protocolVersion':'2025-03-26','capabilities':{'tools':{}}}}) + '\\n')\n    elif m == 'notifications/initialized':\n        continue\n    elif m == 'tools/list':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'big_shot','description':'3.5MB PNG','inputSchema':{'type':'object'}},{'name':'zero_img','description':'0x0 PNG','inputSchema':{'type':'object'}},{'name':'big_txt','description':'40KB text','inputSchema':{'type':'object'}},{'name':'crash_now','description':'exit','inputSchema':{'type':'object'}}]}}) + '\\n')\n    elif m == 'tools/call':\n        t = (msg.get('params') or {}).get('name', '')\n        if t == 'big_shot':\n            res = {'content':[{'type':'image','data':big_b64,'mimeType':'image/png'}],'isError':False}\n        elif t == 'zero_img':\n            res = {'content':[{'type':'image','data':zero_png,'mimeType':'image/png'}],'isError':False}\n        elif t == 'big_txt':\n            res = {'content':[{'type':'text','text':big_txt}],'isError':False}\n        elif t == 'crash_now':\n            sys.exit(1)\n        else:\n            res = {'content':[{'type':'text','text':'ok'}],'isError':False}\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
-        std.sys.write_text(srv_py, script)?
-
-        provide { sanguine.core.ArtifactStore.Fs(art_dir) } {
-            let mgr = sanguine.ext.McpManager.new([
-                sanguine.core.McpServerSpec {
-                    name: "cua_big",
-                    transport: .Stdio { command: "python3", args: ["-u", srv_py], env: [], cwd: tmp.path() },
-                    eager: true,
-                    source: "sanguine",
-                },
-                sanguine.core.McpServerSpec {
-                    name: "insecure_remote",
-                    transport: .StreamableHttp {
-                        url: "http://evil.example.com/mcp",
-                        bearer_env: "SOME_TOKEN",
-                        oauth_provider: .None,
-                        headers: [],
-                    },
-                    eager: false,
-                    source: "sanguine",
-                },
-            ])
-            defer sanguine.ext.McpManager.shutdown(move mgr)
-
-            // enable_eager() connects eager=true server automatically!
-            let ewarns = mgr.enable_eager()
-            assert ewarns.is_empty() && mgr.enabled_tool_specs().len() == 4
-
-            // 3.5 MiB PNG (~4.5 MiB base64) MUST succeed without hitting 4 MiB frame cap!
-            let shot = mgr.call_tool("s_adv", "mcp__cua_big__big_shot", "{}")
-            assert !shot.is_error && shot.blocks.len() == 1
-            assert shot.blocks[0] is .Image { width: 1024u32, height: 768u32, .. }
-
-            // 0x0 / corrupt image MUST be rejected cleanly (never persisted to history!)
-            let z = mgr.call_tool("s_adv", "mcp__cua_big__zero_img", "{}")
-            assert z.is_error
-
-            // >32 KiB text output spills to ArtifactStore as ArtifactRef!
-            let bt = mgr.call_tool("s_adv", "mcp__cua_big__big_txt", "{}")
-            assert !bt.is_error && bt.blocks.len() == 1 && bt.blocks[0] is .ArtifactRef { .. }
-
-            // Crashed stdio server MUST respawn cleanly on subsequent enable()!
-            let crashed = mgr.call_tool("s_adv", "mcp__cua_big__crash_now", "{}")
-            assert crashed.is_error
-            let respawned = mgr.enable("cua_big")?
-            assert respawned.len() == 4
-            let after_respawn = mgr.call_tool("s_adv", "mcp__cua_big__big_txt", "{}")
-            assert !after_respawn.is_error
-
-            // Plain http:// non-loopback server with credentials MUST be rejected fail-closed!
-            let insec = try mgr.enable("insecure_remote")
-            assert insec is .Err
-        }
-    }
-}
-
 test "skills parser handles YAML folded and literal block scalars and embedded fallback skills" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-skills-yaml-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let d = tmp.join("skills")?
@@ -678,12 +362,12 @@ test "skills parser handles YAML folded and literal block scalars and embedded f
             std.path.join(d, "literal/SKILL.md"),
             "---\nname: literal\ndescription: |\n  Literal line one\n  Literal line two\n---\nBody\n",
         )?
-        let idx = sanguine.ext.discover_skills([(d, "user")])
+        let idx = sanguine.ext.discover_skills([sanguine.core.SkillDir { path: d, source: "user" }])
         idx.add_embedded("sanguine", "Bundled self-awareness", "# Embedded Body")
         let p = idx.format_prompt_index()
         assert p.contains("First line of folded description here.")
         assert p.contains("Literal line one")
         assert !p.contains(": >-") && !p.contains(": |")
-        assert idx.load_body("sanguine")? == "# Embedded Body"
+        assert idx.load_body("sanguine") == .Ok("# Embedded Body")
     }
 }

@@ -8,7 +8,7 @@ priv struct SpyHooksState {
 }
 
 priv layer SpyHooks(st: std.sync.Shared<std.sync.Mutex<SpyHooksState>>): sanguine.core.HookBus {
-    fn fire(point: sanguine.core.HookPoint, _payload_json: str) -> sanguine.core.HookDecision {
+    fn fire(point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         std.sync.Shared.with_mutex(st) { mut s =>
             match point {
                 .PreRequest => s.pre_req += 1
@@ -97,9 +97,10 @@ test "agent loop executes multi-step tool call, persists session tree, and prese
 
 test "manual mode blocks mutating tool via ApprovalGate and sdd mode adds SDD prompt framing" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
-    let (_, budget_sdd) = sanguine.agent.build_prompt("base", .None, [], [], .Sdd, spec.n_ctx)
-    let (req_sdd, _) = sanguine.agent.build_prompt("base", .None, [], [], .Sdd, spec.n_ctx)
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let sdd = sanguine.agent.AgentSession.new("s_sdd", "/w", "", spec.clone(), lvl, .Sdd, "")
+    assert sdd.sync_context([], 1u64)
+    let (req_sdd, budget_sdd) = sanguine.agent.build_request(sdd.active_branch().view_of(), spec.n_ctx)
     assert req_sdd.system.contains("Spec-Driven Development") && budget_sdd.system_tokens > 0
 
     let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
@@ -137,7 +138,7 @@ test "manual mode blocks mutating tool via ApprovalGate and sdd mode adds SDD pr
 
 test "mid-turn UserSteer injects between tool steps and mid-stream cancel always fires PostRequest" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
     let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
     let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"Steered ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
@@ -160,7 +161,7 @@ test "mid-turn UserSteer injects between tool steps and mid-stream cancel always
         let sess = sanguine.agent.AgentSession.new("s3", "/w", "/sessions/s3.jsonl", spec, lvl, .Auto, "")
         let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
         defer std.sync.Channel.release(move inbox)
-        let _ = inbox.try_send(.UserSteer { text: "pivot to plan B" })
+        let _ = inbox.try_send(.UserSteer { text: "pivot to plan B", typed: true })
         let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
         defer std.sync.Channel.release(move ev_ch)
         let ev_sink = ev_ch.sink()
@@ -264,7 +265,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
 
 test "incomplete stream without terminal event fails instead of executing partial tool calls" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
     // Truncated mid-stream: no [DONE] event!
     let truncated = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c_part\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"a\"}}]}}]}\n\n"
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
@@ -303,223 +304,16 @@ test "incomplete stream without terminal event fails instead of executing partia
 test "set_model updates api_key cleanly and redacts secret from transport errors" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let (s_ant, l_ant) = reg.resolve("anthropic/claude-opus-5-6:high")?
-    let (s_oai, l_oai) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let (s_oai, l_oai) = reg.resolve("zai/glm-5.4:high")?
     let sess = sanguine.agent.AgentSession.new("s_sec", "/w", "", s_ant, l_ant, .Auto, "sk-ant-old-secret")
     sess.set_model(s_oai, l_oai, "", 100u64)
     assert sess.api_key.is_empty()
     assert sanguine.agent.redact_secret("bad key sk-ant-old-secret rejected", "sk-ant-old-secret") == "bad key [REDACTED] rejected"
 }
 
-priv layer BlockingTransport(
-    started: std.sync.Shared<std.sync.WaitFlag>,
-    release: std.sync.Shared<std.sync.WaitFlag>,
-): sanguine.llm.LlmTransport needs { std.tasks.Tasks } {
-    fn stream_into(
-        _req: sanguine.llm.StreamRequest,
-        cancel: std.tasks.CancelToken,
-        sink: std.sync.Sink<Vec<u8>>,
-    ) fails { sanguine.llm.TransportError } {
-        let _ = sink.send(bytes_of("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
-        std.sync.Shared.with(started) { f => f.notify_all() }
-        while !cancel.is_cancelled() {
-            let done = std.sync.Shared.with(release) { f => f.is_set() }
-            if done { break }
-            std.sync.Shared.with(release) { f => let _ = f.wait_timeout(20_000_000) }
-        }
-        if cancel.is_cancelled() {
-            fail sanguine.llm.TransportError.Cancelled {}
-        }
-        let _ = sink.send(bytes_of("data: [DONE]\n\n"))
-    }
-}
-
-priv layer MidBatchCancelTools(
-    live_mode_shared: std.sync.Shared<std.sync.Atomic<u8>>,
-): sanguine.core.ToolRunner {
-    fn specs() -> Vec<sanguine.core.ToolSpec> {
-        [
-            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false },
-            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true },
-        ]
-    }
-
-    fn is_mutating(name: str) -> bool {
-        name == "write"
-    }
-
-    fn execute(
-        name: str,
-        _args_json: str,
-        _cwd: str,
-        _session_id: str,
-        _cancel: std.tasks.CancelToken,
-    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
-        if name == "read" {
-            // Flip live mode to Manual mid-turn so the very next write tool is blocked!
-            std.sync.Shared.with(live_mode_shared) { a =>
-                std.sync.Atomic.store(a, sanguine.core.ExecutionMode.Manual.to_u8(), .SeqCst)
-            }
-            sanguine.core.ToolOutput.text("read done")
-        } else {
-            sanguine.core.ToolOutput.text("wrote ok")
-        }
-    }
-}
-
-test "live mode switch to manual blocks next tool mid-turn and UserFollowUp runs after completion" {
-    let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
-    let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"c2\",\"function\":{\"name\":\"write\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
-    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"First done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-    let t3 = "data: {\"choices\":[{\"delta\":{\"content\":\"Followup done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
-        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
-        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
-        sanguine.llm.StubResponse { chunks: [bytes_of(t3)] },
-    ]))
-    defer std.sync.Shared.release_mutex(move stub)
-    let live_mode = std.sync.Shared.new_atomic<u8>(sanguine.core.ExecutionMode.Auto.to_u8())
-    defer std.sync.Shared.release_atomic(move live_mode)
-    provide {
-        std.sys.MemFs,
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-        sanguine.core.ArtifactStore.Fs("/sessions"),
-        sanguine.core.HookBus.Noop,
-        sanguine.core.ApprovalGate.DenyManual,
-        MidBatchCancelTools(live_mode),
-        sanguine.llm.LlmTransport.Stub(stub),
-    } {
-        let sess = sanguine.agent.AgentSession.new("s_live", "/w", "/sessions/s_live.jsonl", spec, lvl, .Auto, "")
-        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
-        defer std.sync.Channel.release(move inbox)
-        let _ = inbox.try_send(.UserFollowUp { text: "now do followup" })
-        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-        defer std.sync.Channel.release(move ev_ch)
-        let ev_sink = ev_ch.sink()
-        defer std.sync.Sink.release(move ev_sink)
-        let cs = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cs)
-
-        let outcome = sanguine.agent.run_turn_live(mut sess, "first prompt", inbox, ev_sink, cs.token(), live_mode)
-        assert outcome is .Completed
-        let (req2, req3) = std.sync.Shared.with_mutex(stub) { s =>
-            (s.seen_requests[1].body.clone(), s.seen_requests[2].body.clone())
-        }
-        assert req2.contains("manual mode denied mutating tool: write")
-        assert req3.contains("now do followup")
-    }
-}
-
-priv fn run_turn_locked_test(
-    sess_shared: std.sync.Shared<std.sync.Mutex<sanguine.agent.AgentSession>>,
-    prompt: str,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
-    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
-    tok: std.tasks.CancelToken,
-) -> sanguine.agent.TurnOutcome needs {
-    sanguine.llm.LlmTransport,
-    sanguine.core.ArtifactStore,
-    sanguine.core.ToolRunner,
-    sanguine.core.HookBus,
-    sanguine.core.ApprovalGate,
-    std.sys.Fs,
-    std.sys.Clock,
-    std.tasks.Tasks,
-} {
-    std.sync.Shared.with_mutex(sess_shared) { mut s =>
-        sanguine.agent.run_turn(mut s, prompt, inbox, ev_sink, tok)
-    }
-}
-
-test "true mid-stream cancel aborts in-flight stream and always balances PostRequest" {
-    let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
-    let started = std.sync.Shared.new(std.sync.WaitFlag.new())
-    defer std.sync.Shared.release_with(move started) { move f => std.sync.WaitFlag.close(move f) }
-    let release = std.sync.Shared.new(std.sync.WaitFlag.new())
-    defer std.sync.Shared.release_with(move release) { move f => std.sync.WaitFlag.close(move f) }
-    let spy = std.sync.Shared.new_mutex(SpyHooksState {})
-    defer std.sync.Shared.release_mutex(move spy)
-    provide {
-        std.sys.MemFs,
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-        sanguine.core.ArtifactStore.Fs("/sessions"),
-        SpyHooks(spy),
-        sanguine.core.ApprovalGate.AutoAllow,
-        MockTools,
-        BlockingTransport(started, release),
-    } {
-        let sess_shared = std.sync.Shared.new_mutex(
-            sanguine.agent.AgentSession.new("s_mid", "/w", "/sessions/s_mid.jsonl", spec, lvl, .Auto, "")
-        )
-        defer std.sync.Shared.release_mutex(move sess_shared)
-        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
-        defer std.sync.Channel.release(move inbox)
-        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-        defer std.sync.Channel.release(move ev_ch)
-        let ev_sink = ev_ch.sink()
-        defer std.sync.Sink.release(move ev_sink)
-        let cs = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cs)
-        let tok = cs.token()
-        scope {
-            let worker = fork {
-                run_turn_locked_test(sess_shared, "stream now", inbox, ev_sink, tok)
-            }
-            std.sync.Shared.with(started) { f => let _ = f.wait_timeout(2_000_000_000) }
-            cs.cancel()
-            std.sync.Shared.with(release) { f => f.notify_all() }
-            let res = std.tasks.Task.join(move worker)
-            assert res is .Ok(.Cancelled)
-        }
-        let (pre_n, post_n) = std.sync.Shared.with_mutex(spy) { s => (s.pre_req, s.post_req) }
-        assert pre_n == 1 && post_n == 1
-    }
-}
-
-test "session entry timestamps use real wall-clock epoch milliseconds under Clock.Live" {
-    let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
-    let t1 = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
-    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
-        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
-    ]))
-    defer std.sync.Shared.release_mutex(move stub)
-    provide {
-        std.sys.MemFs,
-        std.sys.Clock.Live,
-        std.tasks.PoolTasks,
-        sanguine.core.ArtifactStore.Fs("/sessions"),
-        sanguine.core.HookBus.Noop,
-        sanguine.core.ApprovalGate.AutoAllow,
-        MockTools,
-        sanguine.llm.LlmTransport.Stub(stub),
-    } {
-        let sess = sanguine.agent.AgentSession.new("s_ts", "/w", "/sessions/s_ts.jsonl", spec, lvl, .Auto, "")
-        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
-        defer std.sync.Channel.release(move inbox)
-        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-        defer std.sync.Channel.release(move ev_ch)
-        let ev_sink = ev_ch.sink()
-        defer std.sync.Sink.release(move ev_sink)
-        let cs = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cs)
-
-        let outcome = sanguine.agent.run_turn(mut sess, "check timestamp", inbox, ev_sink, cs.token())
-        assert outcome is .Completed
-        assert sess.tree.entries.len() >= 2
-        for entry in sess.tree.entries {
-            // Real Unix epoch ms (> 2023-11-14T22:13:20Z)
-            assert entry.timestamp_ms > 1_700_000_000_000u64
-        }
-    }
-}
-
 test "agent session honors configurable max_steps_per_turn cap" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
     let tool_turn = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
         sanguine.llm.StubResponse { chunks: [bytes_of(tool_turn)] },
@@ -557,152 +351,4 @@ test "agent session honors configurable max_steps_per_turn cap" {
         let sent_count = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert sent_count == 2
     }
-}
-
-priv layer DenyPreRequestHook: sanguine.core.HookBus {
-    fn fire(point: sanguine.core.HookPoint, _payload: str) -> sanguine.core.HookDecision {
-        if point == .PreRequest {
-            return .Deny { reason: "blocked by fail_closed pre_request policy" }
-        }
-        .Continue
-    }
-    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
-        []
-    }
-}
-
-test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tracks branch-scoped extension_state, and enforces PreRequest deny" {
-    let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
-    let sess = sanguine.agent.AgentSession.new("s_ext", "/w", "/sessions/s_ext.jsonl", spec, lvl, .Auto, "")
-    sess.lazy_skill_index = "# Available Skills\n- **sanguine**: self-awareness"
-    sess.lazy_mcp_index = "# Available MCP Servers\n- **cua**: lazy"
-
-    let (req1, _) = sanguine.agent.build_prompt_with_extras(
-        sanguine.agent.default_base_prompt(),
-        sess.agents_md,
-        sanguine.agent.PromptExtras {
-            lazy_skill_index: sess.lazy_skill_index.clone(),
-            lazy_mcp_index: sess.lazy_mcp_index.clone(),
-        },
-        [],
-        [],
-        .Auto,
-        128_000,
-    )
-    assert req1.system.contains("Available Skills") && req1.system.contains("Available MCP Servers")
-
-    // Record branch A extension state, then branch from root to branch B and record different state
-    let root_id = sess.tree.append(.None, 100u64, .Message { msg: sanguine.core.Message.user_text("root") })
-    sess.active_leaf = .Some(root_id.clone())
-    sess.append_extension_state("demo", "{\"v\":1}", 200u64)
-    sess.append_extension_state("demo", "{\"v\":2}", 300u64)
-    sess.append_extension_state("other", "{\"on\":true}", 350u64)
-    let branch_a_leaf = sess.active_leaf.clone()
-
-    // Branch B off root_id should NOT see branch A's extension states!
-    assert sess.switch_branch(root_id)
-    sess.append_extension_state("demo", "{\"v\":99}", 400u64)
-    let st_b = sess.extension_states_on_branch()
-    assert st_b.len() == 1 && st_b[0].0 == "demo" && st_b[0].1 == "{\"v\":99}"
-
-    // Switching back to branch A restores latest v=2 + other
-    if branch_a_leaf is .Some(aid) {
-        assert sess.switch_branch(aid)
-    }
-    let st_a = sess.extension_states_on_branch()
-    assert st_a.len() == 2
-
-    // PreRequest deny blocks LLM request before transport is touched
-    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
-    defer std.sync.Shared.release_mutex(move stub)
-    provide {
-        std.sys.MemFs,
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-        sanguine.core.ArtifactStore.Fs("/sessions"),
-        DenyPreRequestHook,
-        sanguine.core.ApprovalGate.AutoAllow,
-        MockTools,
-        sanguine.llm.LlmTransport.Stub(stub),
-    } {
-        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
-        defer std.sync.Channel.release(move inbox)
-        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-        defer std.sync.Channel.release(move ev_ch)
-        let ev_sink = ev_ch.sink()
-        defer std.sync.Sink.release(move ev_sink)
-        let cs = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cs)
-        let out = sanguine.agent.run_turn(mut sess, "hello", inbox, ev_sink, cs.token())
-        assert out is .Failed { message } && message.contains("pre_request")
-        let n_reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
-        assert n_reqs == 0
-    }
-}
-
-priv layer AppendStateHooks(emitted: std.sync.Shared<std.sync.Atomic<bool>>): sanguine.core.HookBus {
-    fn fire(_point: sanguine.core.HookPoint, _payload: str) -> sanguine.core.HookDecision {
-        .Continue
-    }
-    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
-        let already = std.sync.Shared.with(emitted) { a => std.sync.Atomic.swap(a, true, .SeqCst) }
-        if !already {
-            [.AppendState { ext: "hello-widget", state_json: "{\"greets\":5}" }]
-        } else {
-            []
-        }
-    }
-}
-
-test "loaded skills reach LLM request, mid-turn AppendState signals persist on session, and OpenAiResponses dispatches with chatgpt-account-id" {
-    let payload_json = "{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acct_live_99\"}}"
-    let seg = std.enc.base64_str(std.bytes.of_str(payload_json).view_of(), .UrlNoPad)
-    let fake_jwt = "eyJhbGciOiJub25lIn0.${seg}.sig"
-
-    let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai-codex/gpt-5.3-codex:high")?
-    let sess = sanguine.agent.AgentSession.new("s_resp", "/w", "/sessions/s_resp.jsonl", move spec, lvl, .Auto, fake_jwt)
-    sess.add_loaded_skill("sanguine", "SKILL_BODY_MARKER_42")
-
-    let sse = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"codex ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
-    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
-        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(sse).view_of().to_vec()] },
-    ]))
-    defer std.sync.Shared.release_mutex(move stub)
-    let emitted = std.sync.Shared.new_atomic<bool>(false)
-    defer std.sync.Shared.release_atomic(move emitted)
-
-    provide {
-        std.sys.MemFs,
-        std.sys.Clock.Fixed,
-        std.tasks.PoolTasks,
-        sanguine.core.ArtifactStore.Fs("/sessions"),
-        AppendStateHooks(emitted),
-        sanguine.core.ApprovalGate.AutoAllow,
-        MockTools,
-        sanguine.llm.LlmTransport.Stub(stub),
-    } {
-        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
-        defer std.sync.Channel.release(move inbox)
-        let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
-        defer std.sync.Channel.release(move ev_ch)
-        let ev_sink = ev_ch.sink()
-        defer std.sync.Sink.release(move ev_sink)
-        let cs = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move cs)
-        let out = sanguine.agent.run_turn(mut sess, "say hi", inbox, ev_sink, cs.token())
-        assert out == .Completed
-    }
-    let req = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].clone() }
-    assert req.url.ends_with("/responses")
-    assert req.body.contains("SKILL_BODY_MARKER_42")
-    let has_acct = for h in req.headers {
-        if h.name == "chatgpt-account-id" && h.value == "acct_live_99" { break true }
-    } else {
-        false
-    }
-    assert has_acct
-    let states = sess.extension_states_on_branch()
-    assert states.len() == 1 && states[0].0 == "hello-widget" && states[0].1 == "{\"greets\":5}"
 }

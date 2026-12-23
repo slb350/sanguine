@@ -12,10 +12,6 @@ pub struct InvalidMode {
     pub raw: str
 }
 
-pub fn ExecutionMode.default() -> ExecutionMode {
-    .Auto
-}
-
 pub fn ExecutionMode.parse(raw: str) -> ExecutionMode fails { InvalidMode } {
     match raw.trim() {
         "auto" => .Auto
@@ -56,30 +52,29 @@ pub enum ApprovalDecision {
     Deny { reason: str }
 }
 
-pub service ApprovalGate {
-    fn check(mode: ExecutionMode, tool_name: str, args_json: str, mutating: bool) -> ApprovalDecision;
+/// Asks whether a mutating tool may run. Only consulted in manual mode.
+pub shareable service ApprovalGate {
+    fn check(tool_name: str, args_json: str) -> ApprovalDecision;
 }
 
 pub layer ApprovalGate.AutoAllow: ApprovalGate {
-    fn check(_mode: ExecutionMode, _tool_name: str, _args_json: str, _mutating: bool) -> ApprovalDecision {
+    fn check(_tool_name: str, _args_json: str) -> ApprovalDecision {
         .AllowOnce
     }
 }
 
 pub layer ApprovalGate.DenyManual: ApprovalGate {
-    fn check(mode: ExecutionMode, tool_name: str, _args_json: str, mutating: bool) -> ApprovalDecision {
-        if mode == .Manual && mutating {
-            .Deny { reason: "manual mode denied mutating tool: $tool_name" }
-        } else {
-            .AllowOnce
-        }
+    fn check(tool_name: str, _args_json: str) -> ApprovalDecision {
+        .Deny { reason: "manual mode denied mutating tool: $tool_name" }
     }
 }
 
 @derive(Eq, Show)
 pub enum InboxEvent {
-    UserSteer { text: str }
-    UserFollowUp { text: str }
+    /// For the running turn. `typed` says that the user wrote it, and not an extension.
+    UserSteer { text: str, typed: bool }
+    /// For after the running turn.
+    UserFollowUp { text: str, typed: bool }
     PeerMessage { from_session: str, text: str, mode: str }
     ExtensionTrigger { ext: str, payload: str }
     ChildEvent { child_id: str, payload: str }
@@ -113,6 +108,8 @@ pub enum AgentEvent {
     BudgetUpdate { budget: ContextBudgetSnapshot }
     TreeUpdate { rows: Vec<TreeRowSnapshot> }
     TurnDone { reason: StopReason }
+    /// A prompt the user queued that a cancelled turn didn't get to.
+    PromptUnsent { text: str }
     StatusNotice { text: str }
     Error { message: str }
 }
@@ -146,13 +143,15 @@ pub enum ExtensionSignal {
     FollowUp { text: str }
 }
 
-pub service HookBus {
-    fn fire(point: HookPoint, payload_json: str) -> HookDecision;
+pub shareable service HookBus {
+    /// Runs every hook on `point`. `cancel` stops waiting for them; `.None` is for hooks that report
+    /// the end of something and have to run even when the user cancelled it.
+    fn fire(point: HookPoint, payload_json: str, cancel: Option<std.tasks.CancelToken>) -> HookDecision;
     fn drain_signals() -> Vec<ExtensionSignal>;
 }
 
 pub layer HookBus.Noop: HookBus {
-    fn fire(_point: HookPoint, _payload_json: str) -> HookDecision {
+    fn fire(_point: HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> HookDecision {
         .Continue
     }
     fn drain_signals() -> Vec<ExtensionSignal> {

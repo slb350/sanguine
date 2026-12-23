@@ -1,0 +1,202 @@
+namespace sanguine.ext
+
+/// Files an interpreter runs when it is given a directory. `package.json` names one of its own.
+priv const DIR_ENTRY_POINTS: [str; 7] = ["package.json", "index.js", "index.mjs", "index.cjs", "index.ts", "__main__.py", "main.go"]
+/// Endings an interpreter adds to a name by itself: `node server` runs `server.js`.
+priv const IMPLIED_ENDINGS: [str; 7] = [".js", ".mjs", ".cjs", ".ts", ".json", ".py", ".rb"]
+/// The parts of a `package.json` that name files to run.
+priv const PACKAGE_KEYS: [str; 5] = ["main", "module", "bin", "exports", "scripts"]
+
+priv fn json_strings(v: std.json.Value, mut out: Vec<str>) {
+    match v {
+        .Str { value } => out.push(value.clone())
+        .List { items } => for i in 0..items.len() {
+            json_strings(items[i], mut out)
+        }
+        .Object { values, .. } => for i in 0..values.len() {
+            json_strings(values[i], mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn toml_strings(v: toml.Value, mut out: Vec<str>) {
+    match v {
+        .Str(s) => out.push(s.clone())
+        .Array(items) => for it in items {
+            toml_strings(it, mut out)
+        }
+        .Table(entries) => for e in entries {
+            toml_strings(e.value, mut out)
+        }
+        _ => {}
+    }
+}
+
+priv fn config_strings(path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = move raw_opt else { return out }
+    if path.ends_with(".toml") {
+        if (try toml.parse(raw)) is .Ok(doc) {
+            toml_strings(doc, mut out)
+        }
+    } else if (try std.json.Value.parse(raw)) is .Ok(doc) {
+        if !path.ends_with("/package.json") {
+            json_strings(doc, mut out)
+        } else if doc is .Object { keys, values } {
+            for i in 0..std.num.min<u64>(keys.len(), values.len()) {
+                let names_files = PACKAGE_KEYS.any({ k => k == keys[i] })
+                if names_files { json_strings(values[i], mut out) }
+            }
+        }
+    }
+    out
+}
+
+/// Splits a command, argument, or environment value into the words that could name a file.
+priv fn path_words(value: str) -> Vec<str> {
+    let out: Vec<str> = [value.trim()]
+    let start: u64 = 0
+    for i in 0..value.len() + 1 {
+        let at_break = i == value.len() || (match value.byte(i) {
+            ' ' | '\t' | '\n' | '\r' | ';' | '&' | '|' | '(' | ')' | '<' | '>' | '\'' | '"' | '`' | '=' | ',' | ':' => true
+            _ => false
+        })
+        if at_break {
+            let word = value[start..i]
+            if !word.is_empty() && word.len() < value.len() {
+                out.push(word.clone())
+            }
+            // `-r./hook.js`, `-Ilib`
+            if word.len() > 2 && word.byte(0) == '-' && word.byte(1) != '-' && std.text.is_char_boundary(word, 2) {
+                out.push(word[2..word.len()].clone())
+            }
+            start = i + 1
+        }
+    }
+    out
+}
+
+/// The part of `word` that could be a path once shell syntax is gone. A variable or substitution
+/// usually stands for the repository, so `$VAR/x`, `$(pwd)/x`, and `${VAR:-.}/x` all give `x`.
+/// `path_words` has already split the last two, leaving `$`, `pwd`, `/x` and `$`, `{VAR`, `-.}/x`.
+priv fn path_part(word: str) -> str {
+    if (try word.rfind("}")) is .Ok(brace) {
+        return word[brace + 1..word.len()].clone()
+    }
+    if word.starts_with("$") {
+        return match (try word.find("/")) {
+            .Ok(slash) => word[slash + 1..word.len()].clone()
+            .Err(_) => "."
+        }
+    }
+    word.clone()
+}
+
+/// Places in `root` that `word` could mean, `root` itself included.
+priv fn candidates(root: str, bases: [str], word: str) -> Vec<str> {
+    let rel = path_part(word)
+    let tried: Vec<str> = []
+    if rel.starts_with("/") {
+        tried.push(std.path.normalize(rel))
+        tried.push(std.path.normalize("${root}${rel}"))
+    } else if !rel.is_empty() {
+        for b in bases {
+            tried.push(std.path.normalize(std.path.join(b, rel)))
+        }
+    }
+    let inside: Vec<str> = []
+    for p in tried {
+        if p == root || p.starts_with("${root}/") {
+            inside.push(p.clone())
+        }
+    }
+    inside
+}
+
+/// Files that decide what a task runner does when it is named without one.
+priv fn runner_files(program: str) -> Vec<str> {
+    match program {
+        "npm" | "npx" | "pnpm" | "yarn" | "bun" | "bunx" => ["package.json"]
+        "make" | "gmake" => ["Makefile", "makefile", "GNUmakefile"]
+        "just" => ["justfile", "Justfile", ".justfile"]
+        "deno" => ["deno.json", "deno.jsonc"]
+        "uv" | "uvx" | "poetry" | "pipx" => ["pyproject.toml"]
+        "rake" | "bundle" => ["Gemfile", "Rakefile"]
+        "cargo" => ["Cargo.toml", "build.rs", "src/main.rs"]
+        "go" => ["go.mod"]
+        "task" | "go-task" => ["Taskfile.yml", "Taskfile.yaml", "taskfile.yml", "taskfile.yaml"]
+        "gradle" | "gradlew" => ["build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts"]
+        "docker" | "docker-compose" | "podman" | "podman-compose" => [
+            "compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml",
+            "compose.override.yaml", "compose.override.yml", "docker-compose.override.yaml", "docker-compose.override.yml", "Dockerfile",
+        ]
+        _ => []
+    }
+}
+
+/// Adds the repository files that the config at `config_path` names in a command, argument,
+/// working directory, or environment value, and what a `package.json` among them runs. Other
+/// files those go on to load are not followed.
+priv fn collect_referenced_files(
+    root: str,
+    config_path: str,
+    mut seen: Set<str>,
+    mut out: Vec<ExecArtifact>,
+) needs { std.sys.Fs } {
+    let words: Vec<str> = []
+    let known: Set<str> = Set.new()
+    for value in config_strings(config_path) {
+        for w in path_words(value) {
+            // What follows `-m` is a module there and may be a file elsewhere.
+            let is_module = !words.is_empty() && words[words.len() - 1] == "-m"
+            if known.insert(w.clone()) || is_module || w == "-m" { words.push(w.clone()) }
+        }
+    }
+    let bases: Vec<str> = [(try std.path.parent(config_path)).ok() ?? root.clone()]
+    if bases[0] != root {
+        bases.push(root.clone())
+    }
+    // Directories first: one of them may be the `cwd` other words are relative to.
+    let dirs: Vec<str> = []
+    for w in words {
+        for p in candidates(root, bases.view_of(), w) {
+            if sanguine.core.real_kind(p) is .Some(.Dir) && !bases.contains(p) && !dirs.contains(p) {
+                dirs.push(p.clone())
+            }
+        }
+    }
+    bases.append_move(move dirs)
+    let files: Vec<str> = []
+    for i in 0..words.len() {
+        for p in candidates(root, bases.view_of(), words[i]) {
+            files.push(p.clone())
+            for entry in DIR_ENTRY_POINTS {
+                files.push(std.path.join(p, entry))
+            }
+            for ending in IMPLIED_ENDINGS {
+                files.push("${p}${ending}")
+            }
+        }
+        for name in runner_files((try std.path.file_name(words[i])).ok() ?? "") {
+            for b in bases {
+                files.push(std.path.join(b, name))
+            }
+        }
+        if i > 0 && words[i - 1] == "-m" {
+            let module = std.text.replace(words[i], ".", "/")
+            for p in candidates(root, bases.view_of(), module) {
+                files.push("${p}.py")
+                files.push("${p}/__main__.py")
+            }
+        }
+    }
+    for f in files {
+        if !seen.insert(f.clone()) || !(sanguine.core.real_kind(f) is .Some(.File)) { continue }
+        add_if_present(root, f[root.len() + 1..f.len()].clone(), mut out)
+        if f.ends_with("/package.json") {
+            collect_referenced_files(root, f, mut seen, mut out)
+        }
+    }
+}

@@ -1,0 +1,183 @@
+namespace sanguine.core
+
+@derive(Copy)
+pub enum FileAccess {
+    Read
+    Write
+}
+
+/// Token stores of Sanguine and the harnesses it can mount, plus pi's `models.json`, which may hold
+/// literal API keys. Lowercase, relative to the home directory they normally live in. Other config
+/// files can carry secrets too (an `env` block in `mcp.json`, say) but have to stay editable.
+priv const CREDENTIAL_FILES: [str; 8] = [
+    ".sanguine/auth.json",
+    ".codex/auth.json",
+    ".codex/.credentials.json",
+    ".pi/agent/auth.json",
+    ".pi/agent/models.json",
+    ".gemini/oauth_creds.json",
+    ".gemini/mcp-oauth-tokens.json",
+    ".gemini/antigravity-cli/antigravity-oauth-token",
+]
+priv const TRUST_FILE: str = ".sanguine/trusted-repos.json"
+
+/// Follows symlinks in `path`, including in its parents when the file itself doesn't exist yet.
+priv fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if (try std.sys.Fs.resolve(path)) is .Ok(full) {
+        return full
+    }
+    let .Ok(dir) = (try std.path.parent(path)) else { return path.clone() }
+    let .Ok(name) = (try std.path.file_name(path)) else { return path.clone() }
+    let .Ok(real_dir) = (try std.sys.Fs.resolve(dir)) else { return path.clone() }
+    std.path.join(real_dir, name)
+}
+
+priv fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(sa) = (try std.sys.Fs.stat(a)) else { return false }
+    let .Ok(sb) = (try std.sys.Fs.stat(b)) else { return false }
+    match sa.file_id() {
+        .Some(ia) => sb.file_id() == .Some(ia)
+        .None => false
+    }
+}
+
+/// Whether `path` is `<some directory>/<target>`. Comparing ASCII names without regard to case is
+/// enough for ASCII paths. Filesystems fold other letters as well (APFS reads U+017F as `s`), so
+/// for those the files themselves are compared. A longer name than `target`'s also counts, which
+/// covers lock and temporary files.
+priv fn is_target(path: str, target: str) -> bool needs { std.sys.Fs } {
+    if std.text.find_byte_from(path, 0, { b => b >= 0x80u8 }) is .None {
+        let needle = "/${target}"
+        return match (try std.text.rfind(std.text.ascii_lower_str(path), needle)) {
+            .Ok(at) => !path[at + needle.len()..path.len()].contains("/")
+            .Err(_) => false
+        }
+    }
+    let base = path.clone()
+    for _ in 0..target.split("/").len() {
+        let .Ok(up) = (try std.path.parent(base)) else { return false }
+        base = up
+    }
+    let real = std.path.join(base, target)
+    if same_file(path, real) {
+        return true
+    }
+    // Nothing to compare yet: refuse to create an oddly spelled file in the protected directory.
+    let .Ok(dir) = (try std.path.parent(path)) else { return false }
+    let .Ok(real_dir) = (try std.path.parent(real)) else { return false }
+    !((try std.sys.Fs.exists(path)).ok() ?? false) && same_file(dir, real_dir)
+}
+
+/// What `path` leads to. `stat` describes a symlink itself, so that has to be followed first. Most
+/// callers ask about paths that don't exist or are no symlinks, which `lstat` finds out fastest.
+priv fn stat_target(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let .Ok(st) = (try std.sys.Fs.lstat(path)) else { return .None }
+    if !(st.kind is .Symlink) {
+        return .Some(st)
+    }
+    let .Ok(real) = (try std.sys.Fs.resolve(path)) else { return .None }
+    (try std.sys.Fs.stat(real)).ok()
+}
+
+/// Whether one of `files` in a directory above `real` is a link to it, as when the user keeps
+/// `~/.codex` in `~/dotfiles`.
+priv fn is_link_target(real: str, files: [str]) -> bool needs { std.sys.Fs } {
+    let .Ok(real_dir) = (try std.path.parent(real)) else { return false }
+    let .Ok(name) = (try std.path.file_name(std.text.ascii_lower_str(real))) else { return false }
+    // A file that doesn't exist yet is recognised by its directory.
+    let exists = (try std.sys.Fs.exists(real)).ok() ?? false
+    let .Ok(st) = (try std.sys.Fs.stat(if exists { real } else { real_dir })) else { return false }
+    let id = st.file_id()
+    if id is .None { return false }
+    let dir = real.clone()
+    while (try std.path.parent(dir)) is .Ok(up) && up != dir {
+        dir = up
+        for f in files {
+            let store = std.path.join(dir, f)
+            if !exists {
+                if ((try std.path.file_name(store)).ok() ?? "") != name { continue }
+                store = (try std.path.parent(store)).ok() ?? store
+            }
+            if stat_target(store) is .Some(found) && found.file_id() == id {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Why file access on the model's behalf must not touch `path`, if it mustn't. What is read here
+/// goes to the model provider, so credential stores are never opened; the trust list can be read
+/// but not edited. `bash` runs with the user's own permissions and is not covered by this.
+pub fn protected_reason(path: str, access: FileAccess) -> Option<str> needs { std.sys.Fs } {
+    let real = real_path(path)
+    let is_store = is_link_target(real, CREDENTIAL_FILES)
+        || CREDENTIAL_FILES.any({ f => is_target(path, f) || is_target(real, f) })
+    if is_store {
+        return .Some("`$path` is a credential store, which the file tools never open")
+    }
+    if access is .Write && (is_target(path, TRUST_FILE) || is_target(real, TRUST_FILE) || is_link_target(real, [TRUST_FILE])) {
+        return .Some("`$path` records which repositories the user trusts, and only the user can change it")
+    }
+    .None
+}
+
+/// Text that a repository contributes to the prompt without the user asking for it.
+@derive(Eq, Show)
+pub enum ProjectText {
+    Missing
+    Found { text: str }
+    /// The file is a symlink out of the repository or into a credential store.
+    Refused { reason: str }
+}
+
+/// What `path` is once symlinks are followed, or `.None` when nothing is there.
+pub fn real_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } {
+    let .Some(st) = stat_target(path) else { return .None }
+    .Some(st.kind)
+}
+
+/// Why an existing `path` from a repository must not reach the model. Once symlinks are followed it
+/// has to be inside `root`: a cloned repository could otherwise point it at any file of the user's.
+pub fn project_refusal(root: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(real) = (try std.sys.Fs.resolve(path)) else { return .None }
+    let real_root = (try std.sys.Fs.resolve(root)).ok() ?? root.clone()
+    if !real.starts_with("${real_root}/") {
+        return .Some("`$path` points outside `$root`")
+    }
+    protected_reason(real, .Read)
+}
+
+/// Reads `path`, unless `project_refusal` has something against it.
+pub fn read_project_text(root: str, path: str) -> ProjectText needs { std.sys.Fs } {
+    if project_refusal(root, path) is .Some(reason) {
+        return .Refused { reason }
+    }
+    if real_kind(path) != .Some(.File) {
+        return .Missing
+    }
+    match (try std.sys.Fs.read(path)) {
+        .Ok(raw) => .Found { text: std.text.from_utf8_lossy(raw.view_of()) }
+        .Err(_) => .Missing
+    }
+}
+
+/// The value of variable `name` in `env`.
+pub fn find_var(env: [(str, str)], name: str) -> Option<str> {
+    for pair in env {
+        if pair.0 == name { break .Some(pair.1.clone()) }
+    } else {
+        .None
+    }
+}
+
+/// `env` without the variables in `names`, for keys that go by a name of the user's choosing.
+pub fn without_vars(env: [(str, str)], names: [str]) -> Vec<(str, str)> {
+    let kept: Vec<(str, str)> = []
+    for pair in env {
+        if !names.any({ n => n == pair.0 }) {
+            kept.push(pair.clone())
+        }
+    }
+    kept
+}

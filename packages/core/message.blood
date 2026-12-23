@@ -31,6 +31,16 @@ pub fn ImageMediaType.ext(m: ImageMediaType) -> str {
     }
 }
 
+/// The supported image type that `mime` names. `image/jpg` isn't registered but is in wide use.
+pub fn ImageMediaType.from_mime(mime: str) -> Option<ImageMediaType> {
+    match mime {
+        "image/png" => .Some(.Png)
+        "image/jpeg" | "image/jpg" => .Some(.Jpeg)
+        "image/webp" => .Some(.Webp)
+        _ => .None
+    }
+}
+
 @derive(Eq, Show, std.Json)
 pub enum ContentBlock {
     Text { text: str }
@@ -40,6 +50,9 @@ pub enum ContentBlock {
     ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false }
     Image { media_type: ImageMediaType, artifact_id: str, width: u32, height: u32 }
     ArtifactRef { artifact_id: str, preview: str, byte_len: u64 }
+    /// A provider's own output item, kept verbatim so it can be replayed to that provider: OpenAI
+    /// Responses `reasoning` (encrypted) and `message` (carries `phase`). Other providers skip it.
+    ProviderItem { provider: str, kind: str, item_json: str }
 }
 
 @derive(Eq, Show, std.Json)
@@ -54,10 +67,6 @@ pub fn Message.user_text(text: str) -> Message {
 
 pub fn Message.assistant_text(text: str) -> Message {
     Message { role: .Assistant, blocks: [.Text { text: text.clone() }] }
-}
-
-pub fn Message.system_text(text: str) -> Message {
-    Message { role: .System, blocks: [.Text { text: text.clone() }] }
 }
 
 pub fn Message.first_text(m: Message) -> str {

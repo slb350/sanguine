@@ -1,46 +1,15 @@
 namespace sanguine.core
 
-pub service ArtifactStore {
+pub shareable service ArtifactStore {
     fn put_bytes(session_id: str, ext: str, data: [u8]) -> str fails { std.sys.IoError };
     fn get_bytes(session_id: str, artifact_id: str) -> Vec<u8> fails { std.sys.IoError, NotFound };
-}
-
-@overflow(wrap)
-priv fn fnv1a64(data: [u8]) -> u64 {
-    let h: u64 = 14695981039346656037
-    for b in data {
-        h ^= b.to_u64()
-        h *= 1099511628211
-    }
-    h
-}
-
-priv fn hex_char(n: u64) -> u8 {
-    let d = (n & 15).to_u8()
-    if d < 10 { '0' + d } else { 'a' + (d - 10) }
-}
-
-priv fn u64_hex(v: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(16)
-    loop (s: u64 = 60) {
-        b.push_byte(hex_char(v >> s))
-        if s == 0 { break }
-        continue(s - 4)
-    }
-    b.to_str() ?? "0000000000000000"
 }
 
 pub fn is_safe_session_id(s: str) -> bool {
     if s.is_empty() || s == "." || s == ".." {
         return false
     }
-    for i in 0..s.len() {
-        let c = s.byte(i)
-        if c == '/' || c == '\\' || c < 0x20 || c == 0x7f {
-            return false
-        }
-    }
-    true
+    std.text.find_byte_from(s, 0, { c => c == '/' || c == '\\' || c < 0x20 || c == 0x7f }) is .None
 }
 
 priv fn is_safe_segment(s: str) -> bool {
@@ -68,7 +37,9 @@ pub layer ArtifactStore.Fs(root: str): ArtifactStore needs { std.sys.Fs } {
         let dir = std.path.join(std.path.join(root, session_id), "artifacts")
         std.sys.Fs.make_dir_all(dir)?
         let clean_ext = sanitize_ext(ext)
-        let id = "${u64_hex(fnv1a64(data))}.${clean_ext}"
+        let id = ""
+        std.text.push_hex_u64(mut id, std.hash.fnv1a(data), 16)
+        id = "${id}.${clean_ext}"
         let path = std.path.join(dir, id)
         std.sys.Fs.write_atomic(path, data)?
         id

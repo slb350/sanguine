@@ -1,0 +1,148 @@
+namespace sanguine.ext
+
+/// Handles one message at a time and doesn't read while it works. Reports what it ran. A hook is
+/// answered with the hook name's value in `answers.json`, if it has one.
+priv const SERIAL_PY: str = "import sys, json, time, os\nran = []\ncancelled = 0\nanswers = json.load(open('answers.json')) if os.path.exists('answers.json') else {}\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == '$$/cancelRequest':\n        cancelled += 1\n        continue\n    if 'id' not in m:\n        continue\n    result = {'action': 'continue'}\n    if k == 'initialize':\n        result = {'tools': [{'name': n} for n in ['nap', 'mark', 'report', 'bulk']]}\n    elif k == 'hook.fire':\n        result = answers.get(m['params']['hook'], result)\n        if result == 'hang':\n            continue\n    elif k == 'tool.call':\n        name = m['params']['name']\n        if name == 'report':\n            result = {'text': 'ran=%s cancelled=%d' % (','.join(ran), cancelled)}\n        else:\n            ran.append(name)\n            result = {'text': 'done'}\n        if name == 'nap':\n            send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'napping'}})\n            time.sleep(1.5)\n        if name == 'bulk':\n            send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'bulk'}})\n            time.sleep(0.3)\n            result = {'text': 'x' * 5000000}\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': result})\n    if k == 'tool.call' and m['params'].get('args', {}).get('then_shout'):\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'y' * 5000000}})\n"
+
+/// Starts a tool that announces itself with a toast, and cancels it once it does.
+priv fn call_and_cancel(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let ui = std.sync.Channel.unbounded<HostCallback>()
+    defer std.sync.Channel.release(move ui)
+    host.attach_ui_sink(ui.sink())
+    let out = sanguine.core.ToolOutput.text("")
+    scope {
+        let canceller = fork {
+            let _ = ui.recv_timeout(5_000_000_000u64)
+            cs.cancel()
+        }
+        out = host.call_tool(tool, "{}", cs.token())
+        let _ = std.tasks.Task.join(move canceller)
+    }
+    host.detach_ui_sink()
+    out
+}
+
+/// Does what the worker does while the user is idle.
+priv fn poll_for(mut host: ExtensionHost, ms: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    for _ in 0..ms / 20 {
+        let _ = host.poll_unsolicited()
+        let _ = never.token().wait_timeout(20_000_000)
+    }
+}
+
+/// A call that is given up on before the extension reads anything of it.
+priv fn call_cancelled_at_once(mut host: ExtensionHost, tool: str) -> sanguine.core.ToolOutput needs { std.sys.Clock, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    scope {
+        let canceller = fork {
+            let _ = cs.token().wait_timeout(50_000_000)
+            cs.cancel()
+        }
+        let out = host.call_tool(tool, "{}", cs.token())
+        let _ = std.tasks.Task.join(move canceller)
+        out
+    }
+}
+
+test "a fail_closed guard that gives no clear answer denies, and other hooks let the call through" {
+    let unclear = ["{}", "null", "{\"action\":\"Deny\"}", "{\"action\":\"rewrite_args\"}", "{\"action\":\"rewrite_args\",\"args_json\":\"[1]\"}", "\"no\""]
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-unclear-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        for i in 0..unclear.len() {
+            let exts = tmp.join("exts-$i")?
+            write_ext(exts, "guard", "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\npre_request = \"fail_open\"\n", SERIAL_PY)?
+            std.sys.write_text(std.path.join(exts, "guard/answers.json"), "{\"tool_call\":${unclear[i]},\"pre_request\":${unclear[i]}}")?
+            let (host, _) = ExtensionHost.load([exts], true)
+            defer ExtensionHost.shutdown(move host)
+            assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) is .Deny { reason } && reason.contains("failed closed")
+            assert host.fire_hook(.PreRequest, "{}", .None) == .Continue
+            assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("pre_request") })
+        }
+    }
+}
+
+test "a call cancelled before the extension saw it never runs, and a busy extension survives the wait" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-unseen-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        // Shorter than the nap, so the hook below runs into it.
+        write_ext(exts, "demo", "timeout_ms = 400\n\n[hooks]\ntool_result = \"fail_open\"\n", SERIAL_PY)?
+        let (host, _) = ExtensionHost.load([exts], true)
+        defer ExtensionHost.shutdown(move host)
+        assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
+        // Too much for the pipe while nobody reads, so what comes after it stays here.
+        let fill = "{\"name\":\"bash\",\"blob\":\"${std.text.repeat("z", 300_000)}\"}"
+        let _ = host.fire_hook(.ToolResult, fill, .None)
+        assert call_cancelled_at_once(mut host, "ext__demo__mark").first_text().contains("cancelled")
+
+        poll_for(mut host, 2_000)
+        let report = call(mut host, "ext__demo__report", "{}")
+        assert report.first_text().starts_with("ran=nap cancelled=")
+    }
+}
+
+test "an oversized message costs nobody else anything" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-loud-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "demo", "timeout_ms = 8000\n\n[hooks]\ntool_call = \"fail_closed\"\n", SERIAL_PY)?
+        let (host, _) = ExtensionHost.load([exts], true)
+        defer ExtensionHost.shutdown(move host)
+        // The reply comes after its call was cancelled, while the guard is being asked.
+        assert call_and_cancel(mut host, "ext__demo__bulk").first_text().contains("cancelled")
+        assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) == .Continue
+        // Nothing is waiting for this one, so the user is told.
+        let _ = host.drain_callbacks()
+        assert call(mut host, "ext__demo__mark", "{\"then_shout\":true}").first_text() == "done"
+        let told = false
+        for _ in 0..100u64 {
+            poll_for(mut host, 100)
+            told = host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a message") })
+            if told { break }
+        }
+        assert told
+        assert host.fire_hook(.ToolCall, "{\"name\":\"write\",\"args\":{}}", .None) == .Continue
+    }
+}
+
+test "session_end waits a few seconds at most, whatever an extension's timeout" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-end-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        for name in ["one", "two"] {
+            write_ext(exts, name, "timeout_ms = 60000\n\n[hooks]\nsession_end = \"fail_open\"\n", SERIAL_PY)?
+            std.sys.write_text(std.path.join(exts, "$name/answers.json"), "{\"session_end\":\"hang\"}")?
+        }
+        let (host, _) = ExtensionHost.load([exts], true)
+        defer ExtensionHost.shutdown(move host)
+        let t0 = std.sys.Clock.now()
+        assert host.fire_hook(.SessionEnd, "{}", .None) == .Continue
+        assert std.sys.Clock.now() - t0 < (SESSION_END_MS + 2_000) * 1_000_000
+    }
+}
+
+test "tokens of every configured MCP server stay out of child processes" {
+    let mgr = McpManager.empty()
+    mgr.set_base_env([("PATH", "/bin"), ("MY_TOKEN", "secret"), ("OTHER", "x")])
+    mgr.hide_env(["MY_TOKEN"])
+    assert mgr.child_env() == [("PATH", "/bin"), ("OTHER", "x")]
+    provide { std.sys.Host } {
+        McpManager.shutdown(move mgr)
+    }
+}
+
+test "an SSE reply may be as large as any other" {
+    let blob = std.text.repeat("A", 5_000_000)
+    let body = "event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\ndata: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"blob\":\"${blob}\"}}\n\n"
+    assert find_mcp_reply("Text/Event-Stream; charset=utf-8", body, .Int { value: 3 }) is .Some(.Result { raw }) && raw.len() > 5_000_000
+    assert find_mcp_reply("text/event-stream", body, .Int { value: 4 }) is .None
+}

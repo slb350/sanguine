@@ -45,18 +45,7 @@ pub struct ArgError {
 }
 
 pub fn usage_text() -> str {
-    "sanguine 0.2.0-m2 — fast, extensible coding agent harness written in Blood\n\nUsage:\n  sanguine [--model P/M:T] [--mode auto|sdd|manual] [--fullscreen] [--continue | --session ID] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine -p <prompt> [--model P/M:T] [--mode auto|sdd|manual] [--continue] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine models list | refresh\n  sanguine auth login <provider> | status | logout <provider>\n  sanguine interop inspect | import <src_path> [dest_agents_md]\n  sanguine docs [overview|extension-protocol|architecture|skill]\n  sanguine doctor\n  sanguine --version | --help\n\nModes:\n  auto    (default) autonomous execution\n  sdd     spec-driven development + software factory mode\n  manual  explicit approval before mutating tools (write/edit/bash)\n"
-}
-
-priv fn join_words(words: [str]) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..words.len() {
-        if i > 0 {
-            out.push_byte(' ')
-        }
-        out.push_str(words[i])
-    }
-    out.to_str() ?? ""
+    "sanguine ${sanguine.core.VERSION} — fast, extensible coding agent harness written in Blood\n\nUsage:\n  sanguine [--model P/M:T] [--mode auto|sdd|manual] [--fullscreen] [--continue | --session ID] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine -p <prompt> [--model P/M:T] [--mode auto|sdd|manual] [--continue] [--trust-repo] [--no-extensions] [--no-skills] [--no-mcp]\n  sanguine models list | refresh\n  sanguine auth login <provider> | status | logout <provider>\n  sanguine interop inspect | import <src_path> [dest_agents_md]\n  sanguine docs [overview|extension-protocol|architecture|skill]\n  sanguine doctor\n  sanguine --version | --help\n\nModes:\n  auto    (default) autonomous execution\n  sdd     spec-driven development + software factory mode\n  manual  explicit approval before mutating tools (write/edit/bash)\n"
 }
 
 pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
@@ -225,7 +214,7 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     }
 
     if !prompt_parts.is_empty() {
-        return .Print { prompt: join_words(prompt_parts.view_of()), model, mode, session_id, continue_last, flags }
+        return .Print { prompt: std.text.join(prompt_parts, " "), model, mode, session_id, continue_last, flags }
     }
     .Interactive { model, mode, fullscreen, session_id, continue_last, flags }
 }

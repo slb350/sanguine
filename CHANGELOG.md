@@ -1,0 +1,57 @@
+# Changelog
+
+## Unreleased
+
+### 2026-12-23: fixes after the M2 review
+
+Extensions and MCP:
+
+- Writing more than a pipe buffer to an extension (64 KB on macOS) no longer kills it. Before this, a healthy `fail_closed` guard denied every large `write`.
+- Non-ASCII `stderr` from an extension can't crash Sanguine any more.
+- `Esc` cancels extension tools, commands, and hooks, and stdio and HTTP MCP calls. It returns right away, tells the other side, and keeps the server or extension loaded. A call the extension hadn't received yet never runs, and prompts that an extension queues from cancelled work are dropped.
+- A `fail_closed` guard that gives an unclear answer, such as `{}` or `{"action": "Deny"}`, denies the call. It used to allow it.
+- Widgets and toasts appear while the tool that sent them is running, and `tool_renderer` widgets go away with their tool.
+- All prompts an extension queues now run. Only the first did before, and after an `Esc` it was cancelled at once.
+- State saved during `session_end` is kept.
+- Quitting no longer waits for a stuck extension or MCP server, or for a model that is still thinking. `session_end` hooks get 5 seconds.
+- Extensions start at the same time, so the slowest one sets the startup time. A slow one doesn't use up the time of the others.
+- A stray `print`, an oversized reply, or `Esc` during a large write costs one call at most, not the extension.
+- Two extensions with the same name produce a warning, and a `fail_closed` guard can't be replaced by one. Tool names from different extensions can't collide.
+- Extensions get a `ui.event` of kind `dismiss` when the user closes their modal.
+- An MCP server that has exited or dropped its HTTP session can be reconnected with `mcp_enable`, including servers that answer 400 instead of 404. An error that such a server sends for one call reaches the model and leaves the session alone.
+- Replies over SSE can be as large as other MCP replies (16 MiB), so large screenshots arrive.
+- `/reload` keeps unchanged MCP servers connected and reports servers that fail to start. `Esc` skips only what it is waiting for, so a stuck MCP server doesn't cost you your extensions.
+
+Models:
+
+- The system prompt and tool list are fixed for the life of a session. Skills, MCP tools, and mode changes are appended as messages, and survive a resume.
+- A session killed during a tool call, or resumed at one with `/tree`, works again. Providers used to reject every later request. `--continue` opens the branch last chosen in `/tree`.
+- Follow-ups that a failed turn didn't reach are run, not dropped. `-p` runs them too unless the turn failed, in which case it names them, and it can't hang when an extension queues many.
+- `Esc` stops what was sent before it, prompts that are still waiting included, and nothing sent after it. What you typed and wasn't sent yet goes back to the input line. A tool whose hook or approval was still pending doesn't run. `Esc` also works during `/reload`, `/tree`, a trust approval, and `turn_end` hooks.
+- Kimi and Z.ai get their reasoning back with each tool call, and Gemini its thought signatures. `replay_reasoning` turns this on for other providers.
+- A session can move from any provider to Anthropic: tool call IDs that Anthropic would reject are rewritten.
+- Saving appends to the session file. It used to write the whole file after every step.
+- A session that is open in one Sanguine can't be opened in another. The two used to overwrite each other's turns.
+- A malformed extension or MCP tool schema no longer breaks every request in the session.
+- Local models whose chat template needs alternating roles work after a mode change or a loaded skill.
+- `/model` no longer freezes the screen while `api_key_cmd` runs.
+- Empty signed thinking blocks are replayed. Encrypted OpenAI reasoning is requested and replayed.
+- `openai/*` models use the Responses API, also behind a `base_url` of your own. If your server only has Chat Completions, set `kind = "openai_chat"` for that provider.
+- Codex models that OpenAI retired are replaced by `gpt-6.2-sol`, `gpt-6.3-astra`, `gpt-6.2-astra`, and `gpt-6.1-terra`.
+- `:off` is refused for models that can't turn thinking off.
+- Replies cut off by the output limit or the context window say so, and `-p` exits with status 1.
+- Cached OpenAI tokens are counted once.
+- A local provider sends its API key when it names one. Local means loopback, private, link-local, and Tailscale addresses, `.local` and `.lan` names, and names without a dot.
+
+Safety:
+
+- File tools refuse the credential stores of Sanguine, Codex, `pi`, Gemini CLI, and Antigravity CLI, including through symlinks and where a store is itself a symlink, and refuse pipes and devices. `AGENTS.md` and repository skills can't be symlinks out of the repository.
+- Keys typed just as an approval or trust question appears go to the prompt. They used to answer it, as did shortcuts such as Ctrl+A and Ctrl+Y.
+- Approval questions show the whole command, or say how many bytes are missing, and fit narrow terminals. They were cut at 160 bytes.
+- `bash`, extensions, and MCP servers no longer inherit API key variables that the config or an MCP server names, even one that is disabled.
+- Malformed URLs can't send a token to another host, and URLs in logs lose user info, query, and fragment, even when a password contains `#` or `?`.
+- Repository trust also covers files outside `.sanguine/` that a manifest or MCP config runs, including `node .`, `npm run`, `make`, `cargo run`, `go run`, and `docker compose`, and an approval applies only to the hash that was shown.
+- OAuth tokens go only to hosts listed in `allowed_hosts` and to servers on this machine. A provider without that list no longer matches every host, so add it to `[oauth.<name>]` for remote MCP servers. An MCP server whose `[oauth.<name>]` section is missing is refused.
+- `write` keeps CRLF line endings.
+
+`sanguine docs` and the built-in skill show the files in this repository, bundled by `scripts/bundle_docs.py`. The manifest key `capabilities`, which nothing read, is gone from the docs. Every source file is under 600 lines. The design document has the append-only context and the features adopted from Antigravity CLI.

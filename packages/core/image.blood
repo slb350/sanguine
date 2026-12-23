@@ -1,0 +1,76 @@
+namespace sanguine.core
+
+/// The type, width, and height of a PNG, JPEG, or WebP file, read from its header. A known type with
+/// an unreadable size gives 0 by 0.
+pub fn detect_image(data: [u8]) -> Option<(ImageMediaType, u32, u32)> {
+    // PNG: full 8-byte signature 89 50 4E 47 0D 0A 1A 0A + IHDR chunk at bytes 12..16
+    if data.len() >= 24
+        && data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4eu8 && data[3] == 0x47u8
+        && data[4] == 0x0du8 && data[5] == 0x0au8 && data[6] == 0x1au8 && data[7] == 0x0au8 {
+        if data[12] == 'I' && data[13] == 'H' && data[14] == 'D' && data[15] == 'R' {
+            let w = std.bytes.load_u32_be(data, 16)
+            let h = std.bytes.load_u32_be(data, 20)
+            return .Some((.Png, w, h))
+        }
+        return .Some((.Png, 0u32, 0u32))
+    }
+    // JPEG: FF D8 FF ... handle repeated 0xFF fill bytes and scan for SOF0..SOF3 (0xC0..0xC3)
+    if data.len() >= 4 && data[0] == 0xffu8 && data[1] == 0xd8u8 && data[2] == 0xffu8 {
+        let i: u64 = 2
+        while i < data.len() {
+            if data[i] != 0xffu8 { break }
+            while i < data.len() && data[i] == 0xffu8 {
+                i += 1
+            }
+            if i >= data.len() { break }
+            let marker = data[i]
+            i += 1
+            // Standalone markers without a 2-byte length field
+            if marker == 0x00u8 || marker == 0x01u8 || (marker >= 0xd0u8 && marker <= 0xd8u8) {
+                continue
+            }
+            if marker == 0xd9u8 || marker == 0xdau8 { break }
+            if i + 2 > data.len() { break }
+            let seg_len = std.bytes.load_u16_be(data, i).to_u64()
+            if seg_len < 2 { break }
+            if marker == 0xc0u8 || marker == 0xc1u8 || marker == 0xc2u8 || marker == 0xc3u8 {
+                if seg_len >= 7 && i + 7 <= data.len() {
+                    let h = std.bytes.load_u16_be(data, i + 3).to_u32()
+                    let w = std.bytes.load_u16_be(data, i + 5).to_u32()
+                    return .Some((.Jpeg, w, h))
+                }
+                break
+            }
+            if seg_len > data.len() - i { break }
+            i += seg_len
+        }
+        return .Some((.Jpeg, 0u32, 0u32))
+    }
+    // WebP: RIFF....WEBP (minimum 25 bytes for compact lossless VP8L)
+    if data.len() >= 25 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F'
+        && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
+        let chunk_len = std.bytes.load_u32_le(data, 16)
+        if data.len() >= 30 && chunk_len >= 10u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'X' {
+            let w = std.bytes.load_u24_le(data, 24) + 1u32
+            let h = std.bytes.load_u24_le(data, 27) + 1u32
+            return .Some((.Webp, w, h))
+        }
+        // RFC 6386 §9.1: bit 0 of byte 20 == 0 indicates a VP8 keyframe
+        if data.len() >= 30 && chunk_len >= 10u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == ' '
+            && (data[20] & 0x01u8) == 0u8
+            && data[23] == 0x9du8 && data[24] == 0x01u8 && data[25] == 0x2au8 {
+            let w = std.bytes.load_u16_le(data, 26).to_u32() & 0x3fffu32
+            let h = std.bytes.load_u16_le(data, 28).to_u32() & 0x3fffu32
+            return .Some((.Webp, w, h))
+        }
+        if chunk_len >= 5u32 && data[12] == 'V' && data[13] == 'P' && data[14] == '8' && data[15] == 'L'
+            && data[20] == 0x2fu8 {
+            let bits = std.bytes.load_u32_le(data, 21)
+            let w = (bits & 0x3fffu32) + 1u32
+            let h = ((bits >> 14) & 0x3fffu32) + 1u32
+            return .Some((.Webp, w, h))
+        }
+        return .Some((.Webp, 0u32, 0u32))
+    }
+    .None
+}

@@ -1,0 +1,122 @@
+namespace sanguine.tui
+
+pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        // Status HUD bar (with any extension StatusItem badges appended)
+        let pct = s.budget.percent_used()
+        let mode_lbl = s.mode.label()
+        let view_lbl = if s.fullscreen { "full" } else { "inline" }
+        let busy_lbl = if s.busy { " [streaming]" } else { "" }
+        let ext_status = std.bytes.Bytes.new()
+        for w in s.ext_widgets {
+            if w.slot == .StatusItem {
+                if w.node is .Some(n) {
+                    let s_txt = status_widget_summary(n)
+                    if !s_txt.is_empty() {
+                        ext_status.push_byte(' ')
+                        ext_status.push_str(s_txt)
+                    }
+                }
+            }
+        }
+        let ext_s = ext_status.to_str() ?? ""
+        let left = "sanguine | ${s.pinned_model} | mode:${mode_lbl}${busy_lbl}${ext_s}"
+        let right = "ctx ${pct}% (${s.budget.total_tokens}/${s.budget.n_ctx}) | ${view_lbl}"
+        tui.kit.status_bar(mut v, "hdr", left, right)
+
+        // Overlay, extension Modal widget, or manual approval banner when active
+        if s.overlay != .None || (s.approval is .Some(_)) {
+            draw_overlay(s, mut v)
+        }
+        for w in s.ext_widgets {
+            if w.slot == .Modal {
+                if w.node is .Some(n) {
+                    draw_widget_node(n, w.ext, mut v)
+                }
+            }
+        }
+
+        // Transcript area: fullscreen shows full scrollable VList history; inline shows ONLY
+        // unflushed active-turn lines so already-flushed scrollback turns are never duplicated.
+        let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
+        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || (s.active_tool is .Some(_))
+            if s.fullscreen {
+                let hist_rows = if has_live {
+                    if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
+                } else {
+                    vis_h
+                }
+                let vr = s.vlist.visible_range(hist_rows, 0u64)
+                let end = std.num.min<u64>(vr.end, s.display_lines.len())
+                for i in vr.first..end {
+                    v.text_untrusted(s.display_lines[i])
+                }
+            } else {
+                let base = std.num.min<u64>(s.flushed_display_line_count, s.display_lines.len())
+                let active_len = s.display_lines.len() - base
+                let max_rows = if has_live {
+                    if vis_h > 6i64 { (vis_h - 6i64).to_u64() } else { 2u64 }
+                } else {
+                    vis_h.to_u64()
+                }
+                let start = if active_len > max_rows { s.display_lines.len() - max_rows } else { base }
+                for i in start..s.display_lines.len() {
+                    v.text_untrusted(s.display_lines[i])
+                }
+            }
+            if has_live {
+                if s.live_thinking.len() > 0 {
+                    v.text("... thinking ...")
+                }
+                if s.active_tool is .Some(tname) {
+                    if s.last_tool_args.is_empty() {
+                        v.text_untrusted("[running tool: ${tname}]")
+                    } else {
+                        v.text_untrusted("[running tool: ${tname} ${s.last_tool_args}]")
+                    }
+                    for w in s.ext_widgets {
+                        if w.slot == .ToolRenderer {
+                            if w.node is .Some(n) {
+                                draw_widget_node(n, w.ext, mut v)
+                            }
+                        }
+                    }
+                }
+                if s.live_text.len() > 0 {
+                    let live = s.live_text.to_str() ?? ""
+                    let lines = render_markdown_lines(live, 96)
+                    let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
+                    for i in start..lines.len() {
+                        v.text_untrusted(lines[i])
+                    }
+                }
+            }
+        }
+
+        // Declarative extension widgets (BelowTranscript + AboveInput)
+        for w in s.ext_widgets {
+            if w.slot == .BelowTranscript || w.slot == .AboveInput {
+                if w.node is .Some(n) {
+                    draw_widget_node(n, w.ext, mut v)
+                }
+            }
+        }
+
+        // Queued steer / follow-up badges & status notices
+        if !s.queued_steers.is_empty() || !s.queued_followups.is_empty() {
+            v.text("queued: ${s.queued_steers.len()} steer, ${s.queued_followups.len()} follow-up")
+        }
+        if !s.status_notice.is_empty() {
+            v.text_untrusted(s.status_notice)
+        }
+
+        // Prompt input box
+        let placeholder = if s.busy {
+            "Type to steer (Enter) or follow-up (Alt+Enter), Esc to cancel..."
+        } else {
+            "Ask Sanguine... (/context /tree /model /mode PgUp/PgDn=scroll Ctrl+F=fullscreen)"
+        }
+        tui.text_input(mut v, "prompt_input", mut s.input, placeholder)
+    }
+}

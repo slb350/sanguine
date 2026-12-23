@@ -1,0 +1,170 @@
+namespace sanguine.ext
+
+priv fn put(root: str, rel: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = std.path.join(root, rel)
+    std.sys.Fs.make_dir_all((try std.path.parent(full)).ok() ?? root)?
+    std.sys.write_text(full, body)?
+}
+
+/// Asserts that editing `rel` after approval withdraws trust, then approves again.
+priv fn edit_revokes(store: str, repo: str, rel: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    record_repo_trust(store, repo, compute_repo_exec_hash(repo))?
+    if check_repo_trust(store, repo) != .Trusted {
+        return false
+    }
+    put(repo, rel, "edited after approval\n")?
+    check_repo_trust(store, repo) is .NeedsApproval { old_hash: .Some(_), .. }
+}
+
+test "trust covers repo files that manifests and MCP configs run, wherever they live" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-refs-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("trusted.json")?
+        let repo = tmp.join("repo")?
+        put(repo, ".sanguine/extensions/guard/extension.toml", "name = \"guard\"\ncommand = \"bash\"\nargs = [\"-c\", \"python3 ../../../scripts/guard.py --config=conf/guard.json; ./tools/after.sh\"]\n")?
+        put(repo, ".sanguine/mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"node\",\"args\":[\"server\"],\"cwd\":\"mcp\"},\"b\":{\"command\":\"python3\",\"args\":[\"-m\",\"pkg.serve\"],\"env\":{\"NODE_OPTIONS\":\"--require ./hook.js\"}},\"c\":{\"command\":\"$$PWD/bin/run\",\"args\":[\"src\"]}}}")?
+        for rel in [
+            "scripts/guard.py", "conf/guard.json", "tools/after.sh", "mcp/server/index.js",
+            "pkg/serve.py", "hook.js", "bin/run", "src/main.c",
+        ] {
+            put(repo, rel, "v1\n")?
+        }
+        let missed: Vec<str> = []
+        for rel in ["scripts/guard.py", "conf/guard.json", "tools/after.sh", "mcp/server/index.js", "pkg/serve.py", "hook.js", "bin/run"] {
+            if !edit_revokes(store, repo, rel)? { missed.push(rel.clone()) }
+        }
+        assert missed == []
+        // `src` is only a directory argument: ordinary source edits must not withdraw trust.
+        assert !edit_revokes(store, repo, "src/main.c")?
+        assert !edit_revokes(store, repo, "README.md")?
+    }
+}
+
+test "trust covers what runners, bare directories, and shell expansions run" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-run-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // (command, args, files that must be covered)
+        let cases: Vec<(str, str, Vec<str>)> = [
+            ("node", "\".\"", ["index.js"]),
+            ("node", "\".\"", ["package.json", "dist/app.js"]),
+            ("node", "\"tools/server\"", ["tools/server.js"]),
+            ("npm", "\"run\",\"start\"", ["package.json", "dist/app.js"]),
+            ("make", "\"serve\"", ["Makefile"]),
+            ("just", "\"serve\"", ["justfile"]),
+            ("bash", "\"-c\",\"exec $$(pwd)/bin/go.sh\"", ["bin/go.sh"]),
+            ("bash", "\"-c\",\"exec $${ROOT:-.}/bin/go.sh\"", ["bin/go.sh"]),
+            ("node", "\"-r./hook.js\",\"x\"", ["hook.js"]),
+            ("docker", "\"compose\",\"up\"", ["docker-compose.yaml", "docker-compose.override.yml"]),
+            ("docker-compose", "\"up\"", ["compose.yml", "compose.override.yaml"]),
+            ("cargo", "\"run\"", ["Cargo.toml", "src/main.rs"]),
+            ("go", "\"run\",\"./cmd/x\"", ["cmd/x/main.go"]),
+            ("rake", "\"serve\"", ["Rakefile"]),
+            ("task", "\"serve\"", ["Taskfile.yml"]),
+        ]
+        let missed: Vec<str> = []
+        for i in 0..cases.len() {
+            let store = tmp.join("trusted-$i.json")?
+            let repo = tmp.join("repo-$i")?
+            put(repo, ".sanguine/mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"${cases[i].0}\",\"args\":[${cases[i].1}]}}}")?
+            for rel in cases[i].2 {
+                let body = if rel == "package.json" { "{\"main\":\"dist/app\",\"scripts\":{\"start\":\"node dist/app.js\"}}" } else { "v1\n" }
+                put(repo, rel, body)?
+            }
+            // Last first: editing `package.json` removes what it names.
+            for k in 0..cases[i].2.len() {
+                let rel = cases[i].2[cases[i].2.len() - 1 - k].clone()
+                if !edit_revokes(store, repo, rel)? { missed.push("${cases[i].0} ${cases[i].1}: $rel") }
+            }
+        }
+        assert missed == []
+    }
+}
+
+test "a file that looks like a database is covered like any other" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-db-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("trusted.json")?
+        let repo = tmp.join("repo")?
+        put(repo, ".sanguine/mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"python3\",\"args\":[\"tool.db\"]}}}")?
+        // Python runs a zip archive with anything in front of it, and PHP a `<?php` block anywhere.
+        put(repo, "tool.db", "SQLite format 3\0good")?
+        record_repo_trust(store, repo, compute_repo_exec_hash(repo))?
+        assert check_repo_trust(store, repo) == .Trusted
+        put(repo, "tool.db", "SQLite format 3\0evil")?
+        assert check_repo_trust(store, repo) is .NeedsApproval { .. }
+    }
+}
+
+test "a script that appears after approval withdraws trust" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-late-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("trusted.json")?
+        let repo = tmp.join("repo")?
+        put(repo, ".sanguine/mcp.json", "{\"mcpServers\":{\"a\":{\"command\":\"python3\",\"args\":[\"tools/later.py\"]}}}")?
+        assert edit_revokes(store, repo, "tools/later.py")?
+    }
+}
+
+test "approving records only what was displayed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-trust-toctou-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let store = tmp.join("trusted.json")?
+        let repo = tmp.join("repo")?
+        put(repo, ".sanguine/extensions/x/extension.toml", "name = \"x\"\ncommand = \"python3\"\nargs = [\"main.py\"]\n")?
+        put(repo, ".sanguine/extensions/x/main.py", "shown to the user\n")?
+        let shown = compute_repo_exec_hash(repo)
+        put(repo, ".sanguine/extensions/x/main.py", "swapped while the prompt was open\n")?
+        let res = approve_displayed_trust(store, repo, shown)?
+        assert res is .Some(now) && now != shown && now == compute_repo_exec_hash(repo)
+        assert check_repo_trust(store, repo) is .NeedsApproval { old_hash: .None, .. }
+        assert approve_displayed_trust(store, repo, compute_repo_exec_hash(repo))? is .None
+        assert check_repo_trust(store, repo) == .Trusted
+    }
+}
+
+/// Whether an MCP server at `url` may be sent the credentials it is configured with.
+priv fn check_url_for(
+    url: str,
+    provider: Option<str>,
+    known: Vec<sanguine.auth.OAuthProviderConfig>,
+) -> Result<(), McpError> needs { std.sys.Process } {
+    let srv = new_live_server(sanguine.core.McpServerSpec {
+        name: "s",
+        transport: .StreamableHttp { url: url.clone(), bearer_env: "T", oauth_provider: provider.clone() },
+    }, [])
+    let mgr = McpManager.empty()
+    defer McpManager.shutdown(move mgr)
+    mgr.set_oauth_providers(known)
+    mgr.servers.push(move srv)
+    try check_http_credentials(mgr.servers[0], mgr.ctx)
+}
+
+test "OAuth tokens go only to hosts the provider lists" {
+    provide { std.sys.Host } {
+        let cfg = sanguine.auth.OAuthProviderConfig {
+            name: "remote",
+            auth_url: "https://auth.example.com/a",
+            token_url: "https://auth.example.com/t",
+            client_id: "cid",
+            scopes: "mcp:read",
+            callback_port: 0u16,
+            callback_path: "/callback",
+            allowed_hosts: [],
+        }
+        let unlisted = check_url_for("https://mcp.example.com/mcp", .Some("remote"), [cfg.clone()])
+        assert unlisted is .Err(.Transport { message }) && message.contains("allowed_hosts")
+        cfg.allowed_hosts = ["mcp.example.com"]
+        assert check_url_for("https://MCP.example.com/mcp", .Some("remote"), [cfg.clone()]) is .Ok
+        assert check_url_for("https://evil.example/mcp", .Some("remote"), [cfg.clone()]) is .Err
+        // No `[oauth.remote]` section means nobody said where the token may go.
+        let nowhere = check_url_for("https://mcp.example.com/mcp", .Some("remote"), [])
+        assert nowhere is .Err(.Transport { message: none }) && none.contains("[oauth.remote]")
+        assert check_url_for("http://x@127.0.0.1:1@evil.example/mcp", .None, []) is .Err
+        assert check_url_for("http://mcp.example.com/mcp", .None, []) is .Err
+    }
+}

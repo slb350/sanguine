@@ -1,7 +1,5 @@
 namespace sanguine.agent
 
-priv const DEFAULT_MAX_STEPS_PER_TURN: u64 = 64
-
 @derive(Eq, Show)
 pub enum TurnOutcome {
     Completed
@@ -16,656 +14,144 @@ pub fn redact_secret(text: str, secret: str) -> str {
     std.text.replace(text, secret, "[REDACTED]")
 }
 
-priv fn utf8_floor_boundary(s: str, max_bytes: u64) -> u64 {
-    if max_bytes >= s.len() {
-        return s.len()
-    }
-    let idx = max_bytes
-    while idx > 0 && (s.byte(idx) & 0xc0u8) == 0x80u8 {
-        idx -= 1
-    }
-    idx
-}
-
-priv fn trim_trailing_slash(url: str) -> str {
-    let end = url.len()
-    while end > 0 && url.byte(end - 1) == '/' {
-        end -= 1
-    }
-    url[0..end].clone()
-}
-
-pub struct AgentSession {
-    pub id: str
-    pub cwd: str
-    pub session_path: str
-    pub model_spec: sanguine.llm.ModelSpec
-    pub thinking: sanguine.llm.ThinkingLevel
-    pub mode: sanguine.core.ExecutionMode
-    pub api_key: str
-    pub agents_md: Option<str>
-    pub tree: sanguine.core.SessionTree
-    pub active_leaf: Option<str>
-    pub last_budget: ContextBudget
-    pub last_usage: sanguine.core.TokenUsage
-    pub session_approved_tools: Set<str>
-    pub max_steps_per_turn: u64 = 64
-    pub lazy_skill_index: str = ""
-    pub lazy_mcp_index: str = ""
-    pub loaded_skills: Vec<(str, str)> = []
-}
-
-pub fn AgentSession.new(
-    id: str,
-    cwd: str,
-    session_path: str,
-    move model_spec: sanguine.llm.ModelSpec,
-    thinking: sanguine.llm.ThinkingLevel,
-    mode: sanguine.core.ExecutionMode,
-    api_key: str,
-) -> AgentSession {
-    let n_ctx = model_spec.n_ctx
-    AgentSession {
-        id: id.clone(),
-        cwd: cwd.clone(),
-        session_path: session_path.clone(),
-        model_spec: move model_spec,
-        thinking,
-        mode,
-        api_key: api_key.clone(),
-        agents_md: .None,
-        tree: sanguine.core.SessionTree.new(),
-        active_leaf: .None,
-        last_budget: ContextBudget { n_ctx },
-        last_usage: sanguine.core.TokenUsage {},
-        session_approved_tools: Set.new(),
-        max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
-        lazy_skill_index: "",
-        lazy_mcp_index: "",
-        loaded_skills: [],
-    }
-}
-
-/// Registers a skill loaded via `/skill:<name>` so its body enters the dynamic tail of subsequent requests.
-pub fn AgentSession.add_loaded_skill(mut s: AgentSession, name: str, body: str) {
-    for i in 0..s.loaded_skills.len() {
-        if s.loaded_skills[i].0 == name {
-            s.loaded_skills[i] = (name.clone(), body.clone())
-            return
-        }
-    }
-    s.loaded_skills.push((name.clone(), body.clone()))
-}
-
-pub fn AgentSession.pinned_selector(s: AgentSession) -> str {
-    "${s.model_spec.qualified()}:${s.thinking.label()}"
-}
-
-pub fn AgentSession.set_model(
-    mut s: AgentSession,
-    move spec: sanguine.llm.ModelSpec,
-    thinking: sanguine.llm.ThinkingLevel,
-    new_api_key: str,
-    ts_ms: u64,
-) {
-    s.last_budget.n_ctx = spec.n_ctx
-    s.model_spec = move spec
-    s.thinking = thinking
-    s.api_key = new_api_key.clone()
-    let sel = s.pinned_selector()
-    let id = s.tree.append(s.active_leaf.clone(), ts_ms, .ModelSwitch { selector: sel })
-    s.active_leaf = .Some(id)
-}
-
-pub fn AgentSession.set_mode(mut s: AgentSession, mode: sanguine.core.ExecutionMode, ts_ms: u64) {
-    s.mode = mode
-    let id = s.tree.append(s.active_leaf.clone(), ts_ms, .ModeSwitch { mode })
-    s.active_leaf = .Some(id)
-}
-
-pub fn AgentSession.switch_branch(mut s: AgentSession, leaf_id: str) -> bool {
-    if s.tree.get_entry(leaf_id) is .Some(_) {
-        s.active_leaf = .Some(leaf_id.clone())
-        true
-    } else {
-        false
-    }
-}
-
-/// Appends a branch-scoped `ExtensionState` entry onto the session tree.
-pub fn AgentSession.append_extension_state(
-    mut s: AgentSession,
-    ext: str,
-    state_json: str,
-    ts_ms: u64,
-) {
-    let id = s.tree.append(
-        s.active_leaf.clone(),
-        ts_ms,
-        .ExtensionState { ext: ext.clone(), state_json: state_json.clone() },
-    )
-    s.active_leaf = .Some(id)
-}
-
-/// Returns the latest `(ext, state_json)` per extension along the active branch
-/// for `/tree` branch switches and `/reload` `state.restore` replay.
-pub fn AgentSession.extension_states_on_branch(s: AgentSession) -> Vec<(str, str)> {
-    let out: Vec<(str, str)> = []
-    let .Some(lid) = s.active_leaf else {
-        return out
-    }
-    let branch = (try s.tree.branch_path(lid)).ok() ?? []
-    for entry in move branch {
-        if entry.kind is .ExtensionState { ext, state_json } {
-            let replaced = for i in 0..out.len() {
-                if out[i].0 == ext {
-                    out[i] = (ext.clone(), state_json.clone())
-                    break true
-                }
-            } else {
-                false
-            }
-            if !replaced {
-                out.push((ext, state_json))
-            }
-        }
-    }
-    out
-}
-
-pub fn AgentSession.persist(s: AgentSession) -> Option<str> needs { std.sys.Fs } {
-    if s.session_path.is_empty() {
-        return .None
-    }
-    if (try std.path.parent(s.session_path)) is .Ok(dir) {
-        if !dir.is_empty() {
-            if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) {
-                return .Some("warning: failed to create session directory `$dir`")
-            }
-        }
-    }
-    let payload = s.tree.to_jsonl()
-    // `Fs.write` atomically writes with `0600` permissions on POSIX.
-    if (try std.sys.Fs.write(s.session_path, std.bytes.of_str(payload))) is .Err(_) {
-        return .Some("warning: failed to persist session file `${s.session_path}`")
-    }
-    .None
-}
-
-pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot> {
-    let rows: Vec<sanguine.core.TreeRowSnapshot> = []
-    for e in sess.tree.entries {
-        let lbl = match e.kind {
-            .Message { msg } => {
-                let first = msg.first_text()
-                let preview = if first.len() > 60 {
-                    let cut = utf8_floor_boundary(first, 60)
-                    "${first[0..cut]}..."
-                } else {
-                    first
-                }
-                "${std.text.show(msg.role)}: ${preview}"
-            }
-            .ModelSwitch { selector } => "model -> ${selector}"
-            .ModeSwitch { mode } => "mode -> ${mode.label()}"
-            .Checkpoint { oid, note } => "checkpoint ${oid}: ${note}"
-            .CompactionCheckpoint { summary, .. } => "compact: ${summary}"
-            .ToolEvent { name, status, .. } => "tool ${name}: ${status}"
-            .ExtensionState { ext, .. } => "ext ${ext}"
-            .Meta { key, value } => "meta ${key}=${value}"
-        }
-        let active = match sess.active_leaf {
-            .Some(aid) => aid == e.id
-            .None => false
-        }
-        rows.push(sanguine.core.TreeRowSnapshot {
-            id: e.id.clone(),
-            label: lbl,
-            active,
-        })
-    }
-    rows
-}
-
-pub fn wall_now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns <= 0 {
-        0u64
-    } else {
-        ns.to_u64() / 1_000_000
-    }
-}
-
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
-    wall_now_ms()
-}
-
 priv fn emit(out: std.sync.Sink<sanguine.core.AgentEvent>, move ev: sanguine.core.AgentEvent) {
     let _ = out.send(move ev)
 }
 
-priv fn persist_and_sync_tree(sess: AgentSession, out_events: std.sync.Sink<sanguine.core.AgentEvent>) needs { std.sys.Fs } {
+priv fn persist_and_sync_tree(mut sess: AgentSession, out_events: std.sync.Sink<sanguine.core.AgentEvent>) needs { std.sys.Fs } {
     if sess.persist() is .Some(warn_msg) {
         emit(out_events, .StatusNotice { text: warn_msg })
     }
     emit(out_events, .TreeUpdate { rows: build_tree_rows(sess) })
 }
 
-priv fn fire_post_request_quiet(selector: str) needs { sanguine.core.HookBus } {
-    let _ = sanguine.core.HookBus.fire(.PostRequest, "{\"model\":${std.json.encode(selector)}}")
+/// A prompt that waits for its turn. `typed` says that the user wrote it.
+@derive(Eq, Show)
+pub struct QueuedPrompt {
+    pub text: str
+    pub typed: bool
 }
 
-priv fn collect_block_images(
-    session_id: str,
-    block: sanguine.core.ContentBlock,
-    mut images: Map<str, Vec<u8>>,
-) needs { sanguine.core.ArtifactStore } {
-    match block {
-        .Image { artifact_id, .. } => {
-            if !images.contains(artifact_id) {
-                let bytes_opt: Option<Vec<u8>> = try sanguine.core.ArtifactStore.get_bytes(session_id, artifact_id)
-                if bytes_opt is .Some(raw) {
-                    images.insert(artifact_id.clone(), move raw)
-                }
-            }
-        }
-        .ToolResult { content, .. } => {
-            for cb in content {
-                collect_block_images(session_id, cb, mut images)
-            }
-        }
-        _ => {}
-    }
-}
-
-priv fn hydrate_request_images(
-    session_id: str,
-    req: sanguine.llm.ChatRequest,
-) -> Map<str, Vec<u8>> needs { sanguine.core.ArtifactStore } {
-    let images: Map<str, Vec<u8>> = Map.new()
-    for m in req.messages {
-        for b in m.blocks {
-            collect_block_images(session_id, b, mut images)
-        }
-    }
-    images
-}
-
-priv fn build_stream_request(
-    sess: AgentSession,
-    req: sanguine.llm.ChatRequest,
-    remaining_ctx: u64,
-    images: Map<str, Vec<u8>>,
-) -> sanguine.llm.StreamRequest {
-    let headers: Vec<sanguine.llm.HttpHeader> = [
-        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
-        sanguine.llm.HttpHeader { name: "Accept", value: "text/event-stream" },
-    ]
-    let base = trim_trailing_slash(sess.model_spec.base_url)
-    match sess.model_spec.kind {
-        .Anthropic => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "x-api-key", value: sess.api_key.clone() })
-            }
-            headers.push(sanguine.llm.HttpHeader { name: "anthropic-version", value: "2023-06-01" })
-            let url = if base.ends_with("/v1") { "${base}/messages" } else { "${base}/v1/messages" }
-            let body = sanguine.llm.anthropic_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                remaining_ctx,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
-        .OpenAiResponses => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
-                if sanguine.llm.extract_jwt_chatgpt_account_id(sess.api_key) is .Some(acct_id) {
-                    headers.push(sanguine.llm.HttpHeader { name: "chatgpt-account-id", value: acct_id })
-                }
-            }
-            headers.push(sanguine.llm.HttpHeader { name: "originator", value: "sanguine" })
-            let url = "${base}/responses"
-            let body = sanguine.llm.openai_responses_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
-        _ => {
-            if !sess.api_key.is_empty() {
-                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
-            }
-            if sess.model_spec.kind == .OpenRouter {
-                headers.push(sanguine.llm.HttpHeader { name: "HTTP-Referer", value: "https://github.com/slb350/sanguine" })
-                headers.push(sanguine.llm.HttpHeader { name: "X-Title", value: "Sanguine" })
-            }
-            let url = "${base}/chat/completions"
-            let body = sanguine.llm.openai_chat_encode_request_with_images(
-                sess.model_spec,
-                sess.thinking,
-                req,
-                images,
-            )
-            sanguine.llm.StreamRequest { url, headers: move headers, body }
-        }
-    }
-}
-
-priv struct PendingTool {
-    pub id: str
-    pub name: str
-    pub args: std.bytes.Bytes
-}
-
-priv struct ModelStepResult {
-    pub blocks: Vec<sanguine.core.ContentBlock>
-    pub tool_uses: Vec<(str, str, str)>
-    pub usage: sanguine.core.TokenUsage
-    pub stop_reason: sanguine.core.StopReason
-    pub error_message: Option<str>
-    pub cancelled: bool
-}
-
-priv fn apply_stream_events(
-    move events: Vec<sanguine.llm.StreamEvent>,
-    mut text_acc: std.bytes.Bytes,
-    mut think_acc: std.bytes.Bytes,
-    mut think_sig: std.bytes.Bytes,
-    mut redacted_thinking: Vec<str>,
-    mut tools: Vec<PendingTool>,
-    mut usage: sanguine.core.TokenUsage,
-    mut stop_reason: sanguine.core.StopReason,
-    mut saw_done: bool,
-    mut err_msg: Option<str>,
-    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
-) {
-    for ev in move events {
-        match move ev {
-            .TextDelta { text } => {
-                text_acc.push_str(text)
-                emit(out_events, .TextDelta { text })
-            }
-            .ThinkingDelta { text } => {
-                think_acc.push_str(text)
-                emit(out_events, .ThinkingDelta { text })
-            }
-            .ThinkingSignatureDelta { delta } => {
-                think_sig.push_str(delta)
-            }
-            .RedactedThinking { data } => {
-                redacted_thinking.push(data)
-            }
-            .ToolCallStart { id, name } => {
-                tools.push(PendingTool { id: id.clone(), name: name.clone(), args: std.bytes.Bytes.new() })
-            }
-            .ToolCallArgsDelta { id, delta } => {
-                for i in 0..tools.len() {
-                    if tools[i].id == id || (id.is_empty() && i + 1 == tools.len()) {
-                        tools[i].args.push_str(delta)
-                        break
-                    }
-                }
-            }
-            .ToolCallEnd { .. } => {}
-            .Usage { usage: u } => {
-                usage = u
-                emit(out_events, .TurnUsage { usage: u })
-            }
-            .Done { reason } => {
-                saw_done = true
-                stop_reason = reason
-            }
-            .Error { kind, message } => {
-                err_msg = .Some("${kind}: ${message}")
-            }
-        }
-    }
-}
-
-priv fn run_model_step(
-    sess: AgentSession,
-    req: sanguine.llm.ChatRequest,
-    remaining_ctx: u64,
-    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
-    cancel: std.tasks.CancelToken,
-) -> ModelStepResult needs {
-    sanguine.llm.LlmTransport,
-    sanguine.core.ArtifactStore,
-    sanguine.core.HookBus,
-    std.tasks.Tasks,
-} {
-    let selector = sess.pinned_selector()
-    let pre = sanguine.core.HookBus.fire(.PreRequest, "{\"model\":${std.json.encode(selector)}}")
-    // PostRequest ALWAYS fires once PreRequest was invoked, including on deny, error, or cancel.
-    defer fire_post_request_quiet(selector)
-
-    if pre is .Deny { reason } {
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage: sanguine.core.TokenUsage {},
-            stop_reason: .Error,
-            error_message: .Some("pre_request denied: $reason"),
-            cancelled: false,
-        }
-    }
-    if cancel.is_cancelled() {
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage: sanguine.core.TokenUsage {},
-            stop_reason: .Cancelled,
-            error_message: .None,
-            cancelled: true,
-        }
-    }
-
-    let images = if sess.model_spec.supports_images {
-        hydrate_request_images(sess.id, req)
-    } else {
-        Map.new()
-    }
-    let sreq = build_stream_request(sess, req, remaining_ctx, images)
-    let kind = sess.model_spec.kind
-    let chunk_ch = std.sync.Channel.new<Vec<u8>>(64)
-    defer std.sync.Channel.release(move chunk_ch)
-    let chunk_sink = chunk_ch.sink()
-    defer std.sync.Sink.release(move chunk_sink)
-
-    let parser = sanguine.llm.SseParser.new()
-    let ant_dec = sanguine.llm.AnthropicStreamDecoder.new()
-    let oai_dec = sanguine.llm.OpenAiStreamDecoder.new()
-    let resp_dec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
-    let text_acc = std.bytes.Bytes.new()
-    let think_acc = std.bytes.Bytes.new()
-    let think_sig = std.bytes.Bytes.new()
-    let redacted_thinking: Vec<str> = []
-    let tools: Vec<PendingTool> = []
-    let usage = sanguine.core.TokenUsage {}
-    let stop_reason = sanguine.core.StopReason.EndTurn
-    let saw_done = false
-    let err_msg: Option<str> = .None
-    let transport_err: Option<sanguine.llm.TransportError> = .None
-
-    scope {
-        let producer = fork {
-            defer std.sync.Sink.close(chunk_sink)
-            sanguine.llm.LlmTransport.stream_into(sreq, cancel, chunk_sink)?
-        }
-        while (try chunk_ch.recv()) is .Ok(raw_chunk) {
-            let sse_events = parser.feed(raw_chunk.view_of())
-            for sev in move sse_events {
-                let decoded = match kind {
-                    .Anthropic => ant_dec.feed(sev)
-                    .OpenAiResponses => resp_dec.feed(sev)
-                    _ => oai_dec.feed(sev)
-                }
-                apply_stream_events(
-                    move decoded,
-                    mut text_acc,
-                    mut think_acc,
-                    mut think_sig,
-                    mut redacted_thinking,
-                    mut tools,
-                    mut usage,
-                    mut stop_reason,
-                    mut saw_done,
-                    mut err_msg,
-                    out_events,
-                )
-            }
-        }
-        let trailing = parser.finish()
-        for sev in move trailing {
-            let decoded = match kind {
-                .Anthropic => ant_dec.feed(sev)
-                .OpenAiResponses => resp_dec.feed(sev)
-                _ => oai_dec.feed(sev)
-            }
-            apply_stream_events(
-                move decoded,
-                mut text_acc,
-                mut think_acc,
-                mut think_sig,
-                mut redacted_thinking,
-                mut tools,
-                mut usage,
-                mut stop_reason,
-                mut saw_done,
-                mut err_msg,
-                out_events,
-            )
-        }
-        match std.tasks.Task.join(move producer) {
-            .Ok(_) => {}
-            .Err(te) => transport_err = .Some(te)
-        }
-    }
-
-    if cancel.is_cancelled() || (transport_err is .Some(.Cancelled)) {
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage,
-            stop_reason: .Cancelled,
-            error_message: .None,
-            cancelled: true,
-        }
-    }
-    if transport_err is .Some(te) {
-        let msg = redact_secret(std.text.show(te), sess.api_key)
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage,
-            stop_reason: .Error,
-            error_message: .Some(msg),
-            cancelled: false,
-        }
-    }
-    if err_msg is .Some(em) {
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage,
-            stop_reason: .Error,
-            error_message: .Some(redact_secret(em, sess.api_key)),
-            cancelled: false,
-        }
-    }
-    if !saw_done {
-        return ModelStepResult {
-            blocks: [],
-            tool_uses: [],
-            usage,
-            stop_reason: .Error,
-            error_message: .Some("incomplete response stream (EOF before terminal event)"),
-            cancelled: false,
-        }
-    }
-
-    let blocks: Vec<sanguine.core.ContentBlock> = []
-    if think_acc.len() > 0 {
-        let sig_str = think_sig.to_str() ?? ""
-        let sig_opt: Option<str> = if sig_str.is_empty() { .None } else { .Some(sig_str) }
-        blocks.push(.Thinking { text: think_acc.to_str() ?? "", signature: sig_opt })
-    }
-    for rd in move redacted_thinking {
-        blocks.push(.RedactedThinking { data: rd })
-    }
-    if text_acc.len() > 0 {
-        blocks.push(.Text { text: text_acc.to_str() ?? "" })
-    }
-    let tool_uses: Vec<(str, str, str)> = []
-    for pt in move tools {
-        let args_str = pt.args.to_str() ?? "{}"
-        let final_args = sanguine.llm.sanitize_json_object(args_str)
-        blocks.push(.ToolUse { id: pt.id.clone(), name: pt.name.clone(), args_json: final_args.clone() })
-        tool_uses.push((pt.id, pt.name, final_args))
-    }
-
-    ModelStepResult {
-        blocks: move blocks,
-        tool_uses: move tool_uses,
-        usage,
-        stop_reason,
-        error_message: .None,
-        cancelled: false,
-    }
-}
-
-priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut followups: Vec<str>) -> Vec<str> {
-    let steers: Vec<str> = []
+/// Empties the inbox: steers are returned, follow-ups are added to `followups`.
+priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut followups: Vec<QueuedPrompt>) -> Vec<QueuedPrompt> {
+    let steers: Vec<QueuedPrompt> = []
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
-            .UserSteer { text } => steers.push(text)
-            .UserFollowUp { text } => followups.push(text)
-            .PeerMessage { from_session, text, .. } => steers.push("[peer:$from_session] $text")
-            .ExtensionTrigger { ext, payload } => steers.push("[ext:$ext] $payload")
-            .ChildEvent { child_id, payload } => steers.push("[child:$child_id] $payload")
+            .UserSteer { text, typed } => steers.push(QueuedPrompt { text, typed })
+            .UserFollowUp { text, typed } => followups.push(QueuedPrompt { text, typed })
+            .PeerMessage { from_session, text, .. } => steers.push(QueuedPrompt { text: "[peer:$from_session] $text", typed: false })
+            .ExtensionTrigger { ext, payload } => steers.push(QueuedPrompt { text: "[ext:$ext] $payload", typed: false })
+            .ChildEvent { child_id, payload } => steers.push(QueuedPrompt { text: "[child:$child_id] $payload", typed: false })
         }
     }
     steers
 }
 
-priv fn tool_output_preview(out: sanguine.core.ToolOutput) -> str {
-    if out.diff_preview is .Some(dp) && !dp.trim().is_empty() {
-        let cut = utf8_floor_boundary(dp, 360)
-        return dp[0..cut].clone()
-    }
-    let raw = out.first_text()
-    if !raw.is_empty() {
-        let cut = utf8_floor_boundary(raw, 360)
-        return raw[0..cut].clone()
-    }
-    for b in out.blocks {
-        match b {
-            .Image { media_type, width, height, .. } => {
-                return "[image ${media_type.mime()} ${width}x${height}]"
-            }
-            .ArtifactRef { byte_len, preview, .. } => {
-                let cut = utf8_floor_boundary(preview, 240)
-                return "[${byte_len} bytes offloaded] ${preview[0..cut]}"
-            }
-            _ => {}
-        }
-    }
-    ""
+/// Empties the inbox when no step is running, steers first.
+pub fn take_inbox(inbox: std.sync.Channel<sanguine.core.InboxEvent>) -> Vec<QueuedPrompt> {
+    let later: Vec<QueuedPrompt> = []
+    let out = drain_steers(inbox, mut later)
+    out.append_move(move later)
+    out
 }
 
-priv fn current_live_mode(live_mode: std.sync.Shared<std.sync.Atomic<u8>>) -> sanguine.core.ExecutionMode {
-    let code = std.sync.Shared.with(live_mode) { a =>
-        std.sync.Atomic.load(a, .SeqCst)
+/// Applies what extensions queued during hooks and tool calls: saved state goes on the session
+/// branch, steers and follow-ups go to the inbox. After a cancel the prompts are dropped instead: the
+/// user has already emptied the inbox and would see them start another turn.
+priv fn drain_hook_signals(
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    let asked = sess.apply_signals(sanguine.core.HookBus.drain_signals(), sanguine.core.wall_ms())
+    if !cancel.is_cancelled() {
+        for p in move asked.prompts {
+            let _ = inbox.send(move p)
+        }
     }
-    sanguine.core.ExecutionMode.from_u8(code)
+    if asked.saved {
+        persist_and_sync_tree(mut sess, out_events)
+    }
+}
+
+/// Fires `session_end` and keeps the state extensions save in response. Call it once, after the
+/// last turn and while the session can still be written.
+pub fn finish_session(
+    mut sess: AgentSession,
+    payload_json: str,
+) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock } {
+    let _ = sanguine.core.HookBus.fire(.SessionEnd, payload_json, .None)
+    if sess.apply_signals(sanguine.core.HookBus.drain_signals(), sanguine.core.wall_ms()).saved {
+        let _ = sess.persist()
+    }
+}
+
+/// Reports the end of a turn to the UI and then to extensions, which hear about it however it ended.
+priv fn end_turn(
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    reason: sanguine.core.StopReason,
+    label: str,
+) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    emit(out_events, .TurnDone { reason })
+    let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"${label}\"}", .Some(cancel))
+    drain_hook_signals(mut sess, inbox, out_events, cancel)
+}
+
+priv fn fail_turn(
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    message: str,
+    label: str,
+    unrun: [QueuedPrompt],
+) -> TurnOutcome needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    emit(out_events, .Error { message: message.clone() })
+    end_turn(mut sess, inbox, out_events, cancel, .Error, label)
+    // `Esc` during that hook is for the prompts after this one.
+    if cancel.is_cancelled() { return drop_unrun(out_events, unrun) }
+    // The caller runs or reports the prompts this turn never reached.
+    for p in unrun {
+        let _ = inbox.send(.UserFollowUp { text: p.text.clone(), typed: p.typed })
+    }
+    .Failed { message: message.clone() }
+}
+
+/// Ends a cancelled turn, which takes the prompts behind it along. The user gets back what they wrote.
+priv fn drop_unrun(out_events: std.sync.Sink<sanguine.core.AgentEvent>, unrun: [QueuedPrompt]) -> TurnOutcome {
+    for p in unrun {
+        if p.typed { emit(out_events, .PromptUnsent { text: p.text.clone() }) }
+    }
+    .Cancelled
+}
+
+priv fn append_message(
+    mut sess: AgentSession,
+    move msg: sanguine.core.Message,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    append_entry(mut sess, sanguine.core.wall_ms(), .Message { msg: move msg })
+    persist_and_sync_tree(mut sess, out_events)
+}
+
+/// Takes over the mode the user last chose. Called before every step and tool call, so that
+/// `/mode manual` applies to the very next one.
+priv fn follow_live_mode(
+    mut sess: AgentSession,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) needs { std.sys.Clock } {
+    let code = std.sync.Shared.with(live_mode) { a => std.sync.Atomic.load(a, .SeqCst) }
+    sess.set_mode(sanguine.core.ExecutionMode.from_u8(code), sanguine.core.wall_ms())
 }
 
 /// Runs a complete user turn with a live atomic execution-mode handle so `/mode manual`
-/// takes effect immediately before the next tool call.
+/// takes effect immediately before the next tool call. Follow-ups queued during the turn run after
+/// it. If a step fails they go back in `inbox`; a cancel drops them, with a `PromptUnsent` for each
+/// that the user wrote.
 pub fn run_turn_live(
     mut sess: AgentSession,
     user_text: str,
@@ -683,66 +169,36 @@ pub fn run_turn_live(
     std.sys.Clock,
     std.tasks.Tasks,
 } {
-    let pending_prompts: Vec<str> = [user_text.clone()]
+    let pending_prompts: Vec<QueuedPrompt> = [QueuedPrompt { text: user_text.clone(), typed: true }]
     let prompt_idx: u64 = 0
 
     while prompt_idx < pending_prompts.len() {
-        let prompt = pending_prompts[prompt_idx].clone()
+        let prompt = pending_prompts[prompt_idx].text.clone()
         prompt_idx += 1
 
-        let mode_now = current_live_mode(live_mode)
-        if mode_now != sess.mode {
-            sess.set_mode(mode_now, now_ms())
-        }
-
-        let _ = sanguine.core.HookBus.fire(.TurnStart, "{\"mode\":${std.json.encode(sess.mode.label())}}")
+        follow_live_mode(mut sess, live_mode)
+        let _ = sanguine.core.HookBus.fire(.TurnStart, "{\"mode\":${std.json.encode(sess.mode.label())}}", .Some(cancel))
         emit(out_events, .TurnStart { model: sess.pinned_selector(), mode: sess.mode })
 
-        let user_id = sess.tree.append(
-            sess.active_leaf.clone(),
-            now_ms(),
-            .Message { msg: sanguine.core.Message.user_text(prompt) },
-        )
-        sess.active_leaf = .Some(user_id)
-        persist_and_sync_tree(sess, out_events)
+        // Context changes go in before the prompt, so the user's words are the last thing the model reads.
+        let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
+        append_message(mut sess, sanguine.core.Message.user_text(prompt), out_events)
 
-        let max_steps = if sess.max_steps_per_turn > 0 { sess.max_steps_per_turn } else { DEFAULT_MAX_STEPS_PER_TURN }
         let step_num: u64 = 0
         loop {
-            if step_num >= max_steps {
-                let msg = "exceeded maximum tool steps (${max_steps}) in one turn"
-                emit(out_events, .Error { message: msg.clone() })
-                emit(out_events, .TurnDone { reason: .Error })
-                let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"max_steps\"}")
-                return .Failed { message: msg }
+            if step_num >= sess.max_steps_per_turn {
+                let msg = "exceeded maximum tool steps (${sess.max_steps_per_turn}) in one turn"
+                return fail_turn(mut sess, inbox, out_events, cancel, msg, "max_steps", pending_prompts[prompt_idx..pending_prompts.len()])
             }
             step_num += 1
 
-            let live_m = current_live_mode(live_mode)
-            if live_m != sess.mode {
-                sess.set_mode(live_m, now_ms())
+            follow_live_mode(mut sess, live_mode)
+            let _ = sanguine.core.HookBus.fire(.ContextBuild, "{}", .Some(cancel))
+            drain_hook_signals(mut sess, inbox, out_events, cancel)
+            if sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms()) {
+                persist_and_sync_tree(mut sess, out_events)
             }
-
-            let _ = sanguine.core.HookBus.fire(.ContextBuild, "{}")
-            drain_hook_signals(mut sess, inbox, out_events)
-            let branch = match sess.active_leaf {
-                .Some(lid) => (try sess.tree.branch_path(lid)).ok() ?? []
-                .None => []
-            }
-            let specs = sanguine.core.ToolRunner.specs()
-            let (chat_req, budget) = build_prompt_with_extras(
-                default_base_prompt(),
-                sess.agents_md,
-                PromptExtras {
-                    lazy_skill_index: sess.lazy_skill_index.clone(),
-                    lazy_mcp_index: sess.lazy_mcp_index.clone(),
-                    loaded_skills: sess.loaded_skills.clone(),
-                },
-                specs.view_of(),
-                branch.view_of(),
-                sess.mode,
-                sess.model_spec.n_ctx,
-            )
+            let (chat_req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
             sess.last_budget = budget
             emit(out_events, .BudgetUpdate {
                 budget: sanguine.core.ContextBudgetSnapshot {
@@ -754,162 +210,58 @@ pub fn run_turn_live(
                 },
             })
 
-            let step_res = run_model_step(sess, chat_req, budget.remaining(), out_events, cancel)
-            drain_hook_signals(mut sess, inbox, out_events)
-            if step_res.usage.input_tokens > 0 || step_res.usage.output_tokens > 0 || step_res.usage.cache_read_tokens > 0 {
-                sess.last_usage = step_res.usage
-            }
-            if step_res.cancelled {
-                persist_and_sync_tree(sess, out_events)
-                emit(out_events, .TurnDone { reason: .Cancelled })
-                let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"cancelled\"}")
-                return .Cancelled
-            }
-            if step_res.error_message is .Some(em) {
-                persist_and_sync_tree(sess, out_events)
-                emit(out_events, .Error { message: em.clone() })
-                emit(out_events, .TurnDone { reason: .Error })
-                let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"error\"}")
-                return .Failed { message: em }
+            let step = run_model_step(sess, chat_req, out_events, cancel)
+            drain_hook_signals(mut sess, inbox, out_events, cancel)
+            let (blocks, tool_requests, stop_reason) = match move step {
+                .Finished { blocks, tool_requests, stop_reason } => (move blocks, move tool_requests, stop_reason)
+                .Cancelled => {
+                    end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
+                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                }
+                .Failed { message } => {
+                    if cancel.is_cancelled() {
+                        end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
+                        return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                    }
+                    return fail_turn(mut sess, inbox, out_events, cancel, message, "error", pending_prompts[prompt_idx..pending_prompts.len()])
+                }
             }
 
-            if !step_res.blocks.is_empty() {
-                let asst_msg = sanguine.core.Message { role: .Assistant, blocks: move step_res.blocks }
-                let aid = sess.tree.append(sess.active_leaf.clone(), now_ms(), .Message { msg: move asst_msg })
-                sess.active_leaf = .Some(aid)
-                persist_and_sync_tree(sess, out_events)
+            if !blocks.is_empty() {
+                append_message(mut sess, sanguine.core.Message { role: .Assistant, blocks: move blocks }, out_events)
             }
 
-            if step_res.tool_uses.is_empty() {
-                let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"end_turn\"}")
-                drain_hook_signals(mut sess, inbox, out_events)
-                emit(out_events, .TurnDone { reason: step_res.stop_reason })
-                // Drain any queued steers/follow-ups before exiting (steers before follow-ups)
-                let extra_followups: Vec<str> = []
-                let extra_steers = drain_steers(inbox, mut extra_followups)
-                for s_txt in move extra_steers {
-                    pending_prompts.push(s_txt)
+            if tool_requests.is_empty() {
+                end_turn(mut sess, inbox, out_events, cancel, stop_reason, "end_turn")
+                // `Esc` during that hook is for the prompts after this one.
+                if cancel.is_cancelled() {
+                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
                 }
-                for f_txt in move extra_followups {
-                    pending_prompts.push(f_txt)
-                }
+                pending_prompts.append_move(take_inbox(inbox))
                 break
             }
 
-            // Execute tool calls cleanly; if cancelled mid-batch, still record synthetic cancelled results
-            // so the session tree never ends with a dangling ToolUse.
+            // A cancel mid-batch still records a result for every call. If the process dies here
+            // instead, `build_request` fills in the missing ones.
             let result_blocks: Vec<sanguine.core.ContentBlock> = []
-            let was_cancelled = false
-            for tc in move step_res.tool_uses {
-                let tid = tc.0
-                let tname = tc.1
-                let targs = tc.2
+            for req in move tool_requests {
                 if cancel.is_cancelled() {
-                    was_cancelled = true
-                    result_blocks.push(.ToolResult {
-                        tool_use_id: tid,
-                        content: [.Text { text: "tool skipped: cancelled by user" }],
-                        is_error: true,
-                    })
+                    result_blocks.push(tool_result(req.id, CANCELLED_CALL, true))
                     continue
                 }
-
-                // Re-read live atomic mode immediately before each tool call
-                let tool_mode = current_live_mode(live_mode)
-                if tool_mode != sess.mode {
-                    sess.set_mode(tool_mode, now_ms())
-                }
-
-                let safe_args = sanguine.llm.sanitize_json_object(targs)
-                let hook_dec = sanguine.core.HookBus.fire(
-                    .ToolCall,
-                    "{\"name\":${std.json.encode(tname)},\"args\":${safe_args}}",
-                )
-                let (effective_args, denied_reason): (str, Option<str>) = match move hook_dec {
-                    .Continue => (safe_args, .None)
-                    .RewriteArgs { args_json } => (sanguine.llm.sanitize_json_object(args_json), .None)
-                    .Deny { reason } => (safe_args, .Some(reason))
-                }
-                emit(out_events, .ToolCallStart {
-                    id: tid.clone(),
-                    name: tname.clone(),
-                    args_json: effective_args.clone(),
-                })
-                if denied_reason is .Some(reason) {
-                    emit(out_events, .ToolOutputDelta { id: tid.clone(), chunk: "denied by hook: $reason" })
-                    emit(out_events, .ToolCallEnd { id: tid.clone(), name: tname.clone(), is_error: true, diff_preview: .None })
-                    result_blocks.push(.ToolResult {
-                        tool_use_id: tid,
-                        content: [.Text { text: "tool denied by hook: $reason" }],
-                        is_error: true,
-                    })
-                    continue
-                }
-                let mutating = sanguine.core.ToolRunner.is_mutating(tname)
-                if sess.mode == .Manual && mutating && !sess.session_approved_tools.contains(tname) {
-                    let gate = sanguine.core.ApprovalGate.check(sess.mode, tname, effective_args, mutating)
-                    match move gate {
-                        .AllowOnce => {}
-                        .AllowSession => {
-                            let _ = sess.session_approved_tools.insert(tname.clone())
-                        }
-                        .Deny { reason } => {
-                            emit(out_events, .ToolOutputDelta { id: tid.clone(), chunk: reason.clone() })
-                            emit(out_events, .ToolCallEnd { id: tid.clone(), name: tname.clone(), is_error: true, diff_preview: .None })
-                            result_blocks.push(.ToolResult {
-                                tool_use_id: tid,
-                                content: [.Text { text: reason }],
-                                is_error: true,
-                            })
-                            continue
-                        }
-                    }
-                }
-                let exec_res = try sanguine.core.ToolRunner.execute(tname, effective_args, sess.cwd, sess.id, cancel)
-                let tool_out = match move exec_res {
-                    .Ok(o) => move o
-                    .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
-                }
-                let _ = sanguine.core.HookBus.fire(.ToolResult, "{\"name\":${std.json.encode(tname)}}")
-                drain_hook_signals(mut sess, inbox, out_events)
-                let preview = tool_output_preview(tool_out)
-                if !preview.is_empty() {
-                    emit(out_events, .ToolOutputDelta { id: tid.clone(), chunk: preview })
-                }
-                emit(out_events, .ToolCallEnd {
-                    id: tid.clone(),
-                    name: tname.clone(),
-                    is_error: tool_out.is_error,
-                    diff_preview: tool_out.diff_preview.clone(),
-                })
-                result_blocks.push(.ToolResult {
-                    tool_use_id: tid,
-                    content: move tool_out.blocks,
-                    is_error: tool_out.is_error,
-                })
+                result_blocks.push(run_tool_call(mut sess, move req, inbox, out_events, cancel, live_mode))
             }
+            append_message(mut sess, sanguine.core.Message { role: .Tool, blocks: move result_blocks }, out_events)
 
-            let tr_msg = sanguine.core.Message { role: .Tool, blocks: move result_blocks }
-            let tr_id = sess.tree.append(sess.active_leaf.clone(), now_ms(), .Message { msg: move tr_msg })
-            sess.active_leaf = .Some(tr_id)
-            persist_and_sync_tree(sess, out_events)
-
-            if was_cancelled || cancel.is_cancelled() {
-                emit(out_events, .TurnDone { reason: .Cancelled })
-                let _ = sanguine.core.HookBus.fire(.TurnEnd, "{\"reason\":\"cancelled\"}")
-                return .Cancelled
+            if cancel.is_cancelled() {
+                end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
+                return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
             }
 
             // Inject any queued mid-turn steering right before the next model step!
             let steers = drain_steers(inbox, mut pending_prompts)
-            for s_txt in move steers {
-                let sid = sess.tree.append(
-                    sess.active_leaf.clone(),
-                    now_ms(),
-                    .Message { msg: sanguine.core.Message.user_text(s_txt) },
-                )
-                sess.active_leaf = .Some(sid)
-                persist_and_sync_tree(sess, out_events)
+            for steer in move steers {
+                append_message(mut sess, sanguine.core.Message.user_text(steer.text), out_events)
             }
         }
     }
@@ -917,32 +269,6 @@ pub fn run_turn_live(
 }
 
 /// Runs a complete user turn using the session's current execution mode.
-priv fn drain_hook_signals(
-    mut sess: AgentSession,
-    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
-    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
-) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock } {
-    let sigs = sanguine.core.HookBus.drain_signals()
-    let dirty = false
-    for sig in move sigs {
-        match move sig {
-            .AppendState { ext, state_json } => {
-                sess.append_extension_state(ext, state_json, now_ms())
-                dirty = true
-            }
-            .Steer { text } => {
-                let _ = inbox.send(.UserSteer { text })
-            }
-            .FollowUp { text } => {
-                let _ = inbox.send(.UserFollowUp { text })
-            }
-        }
-    }
-    if dirty {
-        persist_and_sync_tree(sess, out_events)
-    }
-}
-
 pub fn run_turn(
     mut sess: AgentSession,
     user_text: str,

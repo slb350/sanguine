@@ -21,7 +21,9 @@ pub struct InspectOnlyRule {
 pub struct InteropInventory {
     pub models: Vec<sanguine.llm.ModelSpec>
     pub mcp_servers: Vec<sanguine.core.McpServerSpec>
-    pub skill_dirs: Vec<(str, str)>
+    pub skill_dirs: Vec<sanguine.core.SkillDir>
+    /// Variables that hold MCP tokens, those of servers that are switched off included.
+    pub secret_env: Vec<str>
     pub roles: Vec<RoleDef>
     pub inspect_only_rules: Vec<InspectOnlyRule>
     pub warnings: Vec<str>
@@ -32,6 +34,7 @@ pub fn InteropInventory.empty() -> InteropInventory {
         models: [],
         mcp_servers: [],
         skill_dirs: [],
+        secret_env: [],
         roles: [],
         inspect_only_rules: [],
         warnings: [],
@@ -53,30 +56,11 @@ pub fn InteropMountConfig.from_config(c: sanguine.llm.InteropConfig) -> InteropM
     }
 }
 
-priv fn dedup_mcp_servers(move raw: Vec<sanguine.core.McpServerSpec>) -> Vec<sanguine.core.McpServerSpec> {
-    let out: Vec<sanguine.core.McpServerSpec> = []
-    for srv in move raw {
-        let seen = for existing in out {
-            if existing.name == srv.name { break true }
-        } else {
-            false
-        }
-        if !seen {
-            out.push(move srv)
-        }
-    }
-    out
-}
-
 priv fn dedup_models(move raw: Vec<sanguine.llm.ModelSpec>) -> Vec<sanguine.llm.ModelSpec> {
     let out: Vec<sanguine.llm.ModelSpec> = []
     for m in move raw {
         let key = m.qualified()
-        let seen = for existing in out {
-            if existing.qualified() == key { break true }
-        } else {
-            false
-        }
+        let seen = out.any({ existing => existing.qualified() == key })
         if !seen {
             out.push(move m)
         }
@@ -96,13 +80,13 @@ pub fn discover_all_with_trust(
 
     // 1. Sanguine repo-local MCP (only when repo is trusted) + user-level MCP
     if repo_trusted && !repo_root.is_empty() {
-        parse_mcp_json_file(std.path.join(repo_root, ".sanguine/mcp.json"), "sanguine-repo", mut inv.mcp_servers, mut inv.warnings)
+        parse_mcp_json_file(std.path.join(repo_root, ".sanguine/mcp.json"), "sanguine-repo", mut inv)
     }
-    parse_mcp_json_file(std.path.join(home, ".sanguine/mcp.json"), "sanguine", mut inv.mcp_servers, mut inv.warnings)
+    parse_mcp_json_file(std.path.join(home, ".sanguine/mcp.json"), "sanguine", mut inv)
 
     // 2. Opt-in external harnesses in precedence order: Antigravity -> pi -> Codex
     if mounts.antigravity {
-        discover_antigravity_with_repo(home, repo_root, repo_trusted, mut inv)
+        discover_antigravity(home, repo_root, repo_trusted, mut inv)
     }
     if mounts.pi {
         discover_pi(home, repo_root, repo_trusted, mut inv)
@@ -111,7 +95,6 @@ pub fn discover_all_with_trust(
         discover_codex(home, repo_root, repo_trusted, mut inv)
     }
 
-    inv.mcp_servers = dedup_mcp_servers(move inv.mcp_servers)
     inv.models = dedup_models(move inv.models)
     inv
 }
@@ -144,7 +127,7 @@ pub fn format_inspect_report(inv: InteropInventory) -> str {
     }
     out.push_str("  Skill directories (${inv.skill_dirs.len()}):\n")
     for d in inv.skill_dirs {
-        out.push_str("    - ${d.0} [${d.1}]\n")
+        out.push_str("    - ${d.path} [${d.source}]\n")
     }
     out.push_str("  Agent roles (${inv.roles.len()}):\n")
     for r in inv.roles {

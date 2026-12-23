@@ -1,149 +1,50 @@
 namespace sanguine.cli
 
-pub fn auth_store_path() -> str needs { std.sys.Env } {
-    std.path.join(sanguine_root(), "auth.json")
+priv fn short_hash(h: str) -> str {
+    if h.len() > 12 && std.text.is_char_boundary(h, 12) { "${h[0..12]}..." } else { h.clone() }
 }
 
-pub fn trust_store_path() -> str needs { std.sys.Env } {
-    std.path.join(sanguine_root(), "trusted-repos.json")
-}
-
-/// Checks repo-local executable trust in headless (`-p`) mode:
-/// - Clean repos without local executables return `true`.
-/// - Already-trusted matching SHA-256 repos return `true`.
-/// - Untrusted or modified repos record trust if `flag_trust_repo == true`, otherwise FAIL CLOSED.
+/// Whether the repository's own extensions and MCP servers may run in headless (`-p`) mode, where
+/// nobody can be asked. With `--trust-repo` that counts as approval and is saved.
 pub fn check_headless_repo_trust(
     trust_file: str,
     repo_root: str,
     flag_trust_repo: bool,
 ) -> bool needs { std.sys.Fs } fails { ArgError } {
-    let st = sanguine.ext.check_repo_trust(trust_file, repo_root)
-    match move st {
-        .Trusted => true
-        .Untrusted { reason } => {
-            if flag_trust_repo {
-                let hash = sanguine.ext.compute_repo_exec_hash(repo_root)
-                if (try sanguine.ext.record_repo_trust(trust_file, repo_root, hash)) is .Err(_) {
-                    fail ArgError { message: "failed to persist repository trust approval" }
-                }
-                return true
-            }
-            fail ArgError {
-                message: "refusing untrusted repo-local executables ($reason); re-run with `--trust-repo` after inspecting `.sanguine/`, `.pi/`, and `.codex/`",
-            }
+    let .NeedsApproval { hash, old_hash } = sanguine.ext.check_repo_trust(trust_file, repo_root) else {
+        return true
+    }
+    if !flag_trust_repo {
+        let was = match old_hash {
+            .Some(h) => ", was ${short_hash(h)}"
+            .None => ""
         }
-        .Modified { old_hash, new_hash } => {
-            if flag_trust_repo {
-                if (try sanguine.ext.record_repo_trust(trust_file, repo_root, new_hash)) is .Err(_) {
-                    fail ArgError { message: "failed to update repository trust approval" }
-                }
-                return true
-            }
-            fail ArgError {
-                message: "repo-local executables changed since trust approval (old=${old_hash[0..12]}..., new=${new_hash[0..12]}...); inspect changes and re-run with `--trust-repo`",
-            }
+        fail ArgError {
+            message: "${sanguine.ext.trust_question(old_hash)} (${short_hash(hash)}$was); look through `.sanguine/`, `.pi/`, and `.codex/`, then re-run with `--trust-repo`",
         }
     }
+    if (try sanguine.ext.record_repo_trust(trust_file, repo_root, hash)) is .Err(_) {
+        fail ArgError { message: "failed to save the repository trust approval" }
+    }
+    true
 }
 
-pub fn build_skill_dirs(
-    home: str,
-    repo_root: str,
-    inv: sanguine.interop.InteropInventory,
-    repo_trusted: bool,
-) -> Vec<(str, str)> {
-    let dirs: Vec<(str, str)> = []
-    if repo_trusted && !repo_root.is_empty() {
-        dirs.push((std.path.join(repo_root, ".sanguine/skills"), "repo"))
-        dirs.push((std.path.join(repo_root, "skills"), "repo"))
-    }
-    dirs.push((std.path.join(home, ".sanguine/skills"), "user"))
-    for pair in inv.skill_dirs {
-        dirs.push((pair.0.clone(), pair.1.clone()))
-    }
-    dirs
-}
-
-pub fn build_extension_dirs(home: str, repo_root: str, repo_trusted: bool) -> Vec<str> {
-    let dirs: Vec<str> = []
-    if repo_trusted && !repo_root.is_empty() {
-        dirs.push(std.path.join(repo_root, ".sanguine/extensions"))
-    }
-    dirs.push(std.path.join(home, ".sanguine/extensions"))
-    dirs
-}
-
-/// Bundled self-awareness documentation printed by `sanguine docs [topic]`.
+/// The documentation in this binary, for `sanguine docs [topic]`.
 pub fn bundled_docs_text(topic: str) -> str {
-    let out = std.bytes.Bytes.new()
-    if topic == "extension-protocol" {
-        out.push_str("# Sanguine Extension Protocol (Tier A JSON-RPC 2.0)\n\n")
-        out.push_str("Extensions live in `~/.sanguine/extensions/<name>/` or `<repo>/.sanguine/extensions/<name>/` with an `extension.toml` manifest:\n")
-        out.push_str("```toml\nname = \"my-ext\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\nscope = \"user\" # or \"infra\" (stays active under --no-extensions)\ncommands = [\"/mycmd\"]\ntimeout_ms = 5000\n\n[hooks]\ntool_call = \"fail_closed\" # or \"fail_open\"\n```\n\n")
-        out.push_str("## Framing\nNewline-delimited JSON-RPC 2.0 over stdin/stdout (stderr is drained non-blockingly into a 4 KiB diagnostic tail).\n\n")
-        out.push_str("## Host -> Extension Requests\n")
-        out.push_str("- `initialize`: returns `{tools: [{name, description, schema, mutating}], commands: [\"/cmd\"]}`\n")
-        out.push_str("- `hook.fire`: `{hook, payload}` -> `{action: \"continue\" | \"deny\" | \"rewrite_args\", reason?, args_json?}`\n")
-        out.push_str("- `tool.call`: `{name, args}` -> `{text, is_error?}` (exposed as `ext__<ext>__<tool>`)\n")
-        out.push_str("- `command.run`: `{command, args}` -> `{text}`\n")
-        out.push_str("- `ui.event`: `{id, kind, value}` when a user interacts with a declarative widget\n")
-        out.push_str("- `state.restore`: `{state_json}` replayed on `/tree` branch switches and `/reload`\n\n")
-        out.push_str("## Extension -> Host Notifications / Callbacks\n")
-        out.push_str("- `ui.set_widget`: `{slot: \"status_item\"|\"above_input\"|\"below_transcript\"|\"modal\", node: WidgetNode|null}`\n")
-        out.push_str("- `ui.toast`: `{text}`\n")
-        out.push_str("- `session.append_state`: `{state_json}`\n")
-        out.push_str("- `host.steer` / `host.follow_up`: `{text}`\n")
-    } else if topic == "architecture" {
-        out.push_str("# Sanguine Workspace Architecture (Blood 0.0.19)\n\n")
-        out.push_str("- `sanguine.core` (`caps: []`): multimodal messages, `.jsonl` session trees, `ArtifactStore`, `HookBus`, `ExecutionMode`, pure MCP specs\n")
-        out.push_str("- `sanguine.auth`: env/cmd credential resolver, file-locked `0600` `~/.sanguine/auth.json`, RFC 7636 PKCE OAuth 2.0/2.1\n")
-        out.push_str("- `sanguine.llm` (`caps: []`): fail-closed `ModelRegistry`, TOML config, WHATWG SSE parser, Anthropic & OpenAI/OpenRouter/Local codecs\n")
-        out.push_str("- `sanguine.curl`: audited system `libcurl` C11 FFI shim (streaming + header capture)\n")
-        out.push_str("- `sanguine.ext`: SHA-256 repo trust gate, lazy `SKILL.md` index, full-duplex `pkg/jsonrpc` + `IoChild` extension host, declarative widget AST, lazy CUA-ready MCP client\n")
-        out.push_str("- `sanguine.interop` (`caps: [.Fs, .Env]`): strictly read-only Antigravity, `pi`, and Codex discovery\n")
-        out.push_str("- `sanguine.tools`: `read` (text+images), `write`, `edit`, `bash` (`pkg/pty`), `grep`, `find`, lazy discovery specs\n")
-        out.push_str("- `sanguine.agent`: cache-stable `PromptAssembler` + cancellable/steerable `AgentLoop`\n")
-        out.push_str("- `sanguine.tui`: inline-first + fullscreen `pkg/tui` app, declarative widget renderer, `/reload`, `/skill`, `/interop`\n")
-        out.push_str("- `sanguine.cli`: unified `sanguine` native binary\n")
-    } else if topic == "skill" {
-        out.push_str("# Authoring & Reloading Sanguine Extensions, Skills, and MCP Servers\n\n")
-        out.push_str("1. **Skills:** Create `~/.sanguine/skills/<name>/SKILL.md` (or `<repo>/.sanguine/skills/<name>/SKILL.md`) with YAML frontmatter `name:` and `description:`. Load on demand via `load_skill` or `/skill:<name>`.\n")
-        out.push_str("2. **Extensions:** Create `~/.sanguine/extensions/<name>/extension.toml` + script (see `extensions/examples/hello-widget-python/`). Run `/reload` inside Sanguine to hot-restart extensions and replay `session.append_state`.\n")
-        out.push_str("3. **MCP Servers:** Add entries under `mcpServers` in `~/.sanguine/mcp.json` (or enable read-only external harness mounts under `[interop]` in `~/.sanguine/config.toml`). Servers stay lazy until `mcp_search` + `mcp_enable`.\n")
-        out.push_str("4. **Docs:** Run `sanguine docs extension-protocol` or `sanguine docs architecture` anytime.\n")
-    } else {
-        out.push_str("# Sanguine Documentation (v0.2.0-m2)\n\n")
-        out.push_str("Available topics (run `sanguine docs <topic>`):\n")
-        out.push_str("  - `extension-protocol`  Tier A JSON-RPC 2.0 methods, hooks, failure policies, widget AST\n")
-        out.push_str("  - `architecture`        Acyclic Blood 0.0.19 package DAG & capability boundaries\n")
-        out.push_str("  - `skill`               Self-awareness guide for authoring extensions, skills, and MCP configs\n\n")
-        out.push_str("Full specification & protocol docs in repository:\n")
-        out.push_str("  - `docs/extension-protocol.md`\n")
-        out.push_str("  - `docs/architecture.md`\n")
-        out.push_str("  - `skills/sanguine/SKILL.md`\n")
+    match topic {
+        "extension-protocol" => EXTENSION_PROTOCOL_MD
+        "architecture" => ARCHITECTURE_MD
+        "skill" => bundled_skill_body()
+        _ => "# Sanguine Documentation (v${sanguine.core.VERSION})\n\nAvailable topics (run `sanguine docs <topic>`):\n  - `extension-protocol`  JSON-RPC methods, hooks, failure policies, and widgets for extensions\n  - `architecture`        packages, capabilities, the model context, and trust\n  - `skill`               how to write extensions, skills, and MCP configs\n"
     }
-    out.to_str() ?? ""
 }
 
-pub fn embedded_sanguine_skill_body() -> str {
-    "# Sanguine Self-Awareness Skill\n\nUse this guide when authoring, debugging, or reloading Sanguine extensions, skills, MCP servers, or read-only interop mounts.\n\n## Inspect Built-In Docs\n- `sanguine docs extension-protocol` — Tier A JSON-RPC 2.0 wire spec, hooks, and widget AST\n- `sanguine docs architecture` — Blood 0.0.19 10-package DAG & capability boundaries\n- `sanguine interop inspect` — strictly read-only summary of Antigravity, pi, and Codex configs\n- `sanguine auth status` — redacted OAuth login status (`~/.sanguine/auth.json`, mode `0600`)\n\n## Authoring Extensions (Tier A JSON-RPC)\nCreate `~/.sanguine/extensions/<name>/extension.toml` (or `<repo>/.sanguine/extensions/<name>/extension.toml`, requires SHA-256 trust approval) with a newline-delimited JSON-RPC 2.0 script on stdin/stdout (logs to stderr). Run `/reload` inside Sanguine to hot-restart extensions and replay `session.append_state`.\n\n## Authoring Lazy Markdown Skills\nCreate `~/.sanguine/skills/<name>/SKILL.md` with YAML frontmatter (`name:` and `description:`). Load on demand via `load_skill` or `/skill:<name>`.\n\n## Adding Lazy MCP Servers\nAdd entries under `mcpServers` in `~/.sanguine/mcp.json` (stdio or Streamable HTTP with `url`, `headers`, `bearerEnv`, `oauthProvider`). Servers stay lazy until `mcp_search` + `mcp_enable` (unless `eager: true`).\n"
-}
-
-/// Discovers Markdown skills across `dirs` and registers the embedded `"sanguine"` fallback skill
-/// when `include_bundled == true` so Sanguine is self-aware from any working directory.
-pub fn discover_skills_with_bundled(
-    dirs: [(str, str)],
-    include_bundled: bool,
-) -> sanguine.ext.SkillIndex needs { std.sys.Fs } {
-    let idx = sanguine.ext.discover_skills(dirs)
-    if include_bundled {
-        idx.add_embedded(
-            "sanguine",
-            "Self-awareness guide for extending Sanguine with JSON-RPC extensions, declarative TUI widgets, Markdown skills, lazy MCP servers, and read-only external harness interop.",
-            embedded_sanguine_skill_body(),
-        )
+/// The built-in `sanguine` skill without its frontmatter.
+pub fn bundled_skill_body() -> str {
+    match (try std.text.find_from(SANGUINE_SKILL_MD, "\n---\n", 0u64)) {
+        .Ok(at) => SANGUINE_SKILL_MD[at + 5..SANGUINE_SKILL_MD.len()].trim()
+        .Err(_) => SANGUINE_SKILL_MD
     }
-    idx
 }
 
 /// Runs PKCE OAuth 2.0/2.1 loopback login and saves the token under exclusive lock to `~/.sanguine/auth.json` (`0600`).
@@ -160,23 +61,13 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let cfg_opt: Option<sanguine.auth.OAuthProviderConfig> = if provider == "openai-codex" || provider == "codex" {
         .Some(sanguine.auth.codex_oauth_profile())
     } else {
-        let root = sanguine_root()
-        let cfg_path = std.path.join(root, "config.toml")
-        let custom_opt: Option<sanguine.auth.OAuthProviderConfig> = .None
-        if (try std.sys.Fs.exists(cfg_path)).ok() ?? false {
-            let raw_opt: Option<str> = try std.sys.Fs.read_text(cfg_path)
-            if raw_opt is .Some(raw) {
-                if (try sanguine.llm.SanguineConfig.parse_toml(raw)) is .Ok(scfg) {
-                    for oc in sanguine.ext.oauth_configs_from_sanguine_config(scfg) {
-                        if oc.name == provider {
-                            custom_opt = .Some(oc.clone())
-                            break
-                        }
-                    }
-                }
+        match (try read_config()) {
+            .Ok(scfg) => sanguine.ext.find_oauth_cfg(sanguine.ext.oauth_configs_from_sanguine_config(scfg).view_of(), provider)
+            .Err(e) => {
+                write_stderr("sanguine auth login: ${e.message}")
+                return 2u8
             }
         }
-        custom_opt
     }
     let .Some(cfg) = move cfg_opt else {
         write_stderr("sanguine auth login: unsupported OAuth provider `$provider` (supported: `openai-codex` or `[oauth.$provider]` in ~/.sanguine/config.toml)")
@@ -212,24 +103,13 @@ pub fn run_auth_login(provider: str) -> u8 needs {
         }
     }
     let form = sanguine.auth.build_token_exchange_form(cfg, code, redirect_uri, pkce.verifier)
-    let resp_res = try sanguine.curl.post_json_response(
-        cfg.token_url,
-        [sanguine.llm.HttpHeader { name: "Content-Type", value: "application/x-www-form-urlencoded" }],
-        form,
-        30_000u64,
-    )
-    let .Ok(resp) = move resp_res else {
-        write_stderr("sanguine auth login: token exchange HTTP request failed")
-        return 1u8
-    }
-    if resp.status < 200u16 || resp.status >= 300u16 {
-        write_stderr("sanguine auth login: token exchange failed with HTTP ${resp.status}")
-        return 1u8
-    }
-    let tok_res = try sanguine.auth.parse_token_response_json(resp.body, sanguine.agent.wall_now_ms())
-    let .Ok(tok) = move tok_res else {
-        write_stderr("sanguine auth login: provider returned invalid token JSON")
-        return 1u8
+    let tok_res = try sanguine.ext.request_oauth_token(cfg.token_url, form, 30_000u64)
+    let tok = match move tok_res {
+        .Ok(t) => move t
+        .Err(e) => {
+            write_stderr("sanguine auth login: token exchange failed: ${std.text.show(e)}")
+            return 1u8
+        }
     }
     let store = auth_store_path()
     if (try sanguine.auth.AuthStore.save_token_locked(store, cfg.name, move tok)) is .Err(_) {
@@ -287,7 +167,6 @@ pub struct CompositeToolFlags {
 /// Composite `ToolRunner` unifying built-in tools, lazy skill/MCP discovery, enabled MCP tools,
 /// and Tier A JSON-RPC extension tools under one service layer.
 pub layer CompositeTools(
-    sanitized_env: Vec<(str, str)>,
     skills: std.sync.Shared<std.sync.Mutex<sanguine.ext.SkillIndex>>,
     mcp: std.sync.Shared<std.sync.Mutex<sanguine.ext.McpManager>>,
     ext: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
@@ -351,10 +230,10 @@ pub layer CompositeTools(
             if sname.is_empty() {
                 return sanguine.core.ToolOutput.error("load_skill: missing required field `name`")
             }
-            let body_opt: Option<str> = std.sync.Shared.with_mutex(skills) { sk => try sk.load_body(sname) }
-            match move body_opt {
-                .Some(body) => return sanguine.core.ToolOutput.text(body)
-                .None => return sanguine.core.ToolOutput.error("load_skill: skill `$sname` not found")
+            let loaded = std.sync.Shared.with_mutex(skills) { sk => sk.load_body(sname) }
+            return match move loaded {
+                .Ok(body) => sanguine.core.ToolOutput.text(body)
+                .Err(why) => sanguine.core.ToolOutput.error("load_skill: $why")
             }
         }
         if name == "mcp_search" {
@@ -375,7 +254,10 @@ pub layer CompositeTools(
             if srv.is_empty() {
                 return sanguine.core.ToolOutput.error("mcp_enable: missing required field `server`")
             }
-            let en_res = std.sync.Shared.with_mutex(mcp) { mut m => try m.enable(srv) }
+            let (en_res, notes) = std.sync.Shared.with_mutex(mcp) { mut m =>
+                let res = try m.enable(srv, cancel)
+                (move res, m.take_warnings())
+            }
             match move en_res {
                 .Ok(tools) => {
                     let out = std.bytes.Bytes.new()
@@ -383,29 +265,26 @@ pub layer CompositeTools(
                     for t in tools {
                         out.push_str("- ${t.name}: ${t.description}\n")
                     }
+                    for n in notes {
+                        out.push_str("warning: $n\n")
+                    }
                     return sanguine.core.ToolOutput.text(out.to_str() ?? "")
                 }
-                .Err(e) => return sanguine.core.ToolOutput.error("mcp_enable failed: ${std.text.show(e)}")
+                .Err(e) => return sanguine.core.ToolOutput.error("mcp_enable failed: ${e.text()}")
             }
         }
         if name.starts_with("mcp__") {
             return std.sync.Shared.with_mutex(mcp) { mut m =>
-                m.call_tool_cancellable(session_id, name, args_json, cancel)
+                m.call_tool(session_id, name, args_json, cancel)
             }
         }
         if name.starts_with("ext__") {
             return std.sync.Shared.with_mutex(ext) { mut h =>
-                h.call_tool(name, args_json)
+                h.call_tool(name, args_json, cancel)
             }
         }
-        match name {
-            "read" => sanguine.tools.run_read(cwd, session_id, args_json)
-            "write" => sanguine.tools.run_write(cwd, args_json)
-            "edit" => sanguine.tools.run_edit(cwd, args_json)
-            "bash" => sanguine.tools.run_bash_with_env(cwd, session_id, args_json, cancel, sanitized_env, 5_000u64)
-            "grep" => sanguine.tools.run_grep(cwd, args_json, cancel)
-            "find" => sanguine.tools.run_find(cwd, args_json, cancel)
-            _ => sanguine.core.ToolOutput.error("unknown tool: `$name`")
-        }
+        // `/reload` can bring in MCP servers with secrets of their own, so this is asked each time.
+        let env = std.sync.Shared.with_mutex(mcp) { m => m.child_env() }
+        sanguine.tools.run_builtin(name, args_json, sanguine.tools.ToolPlace { cwd: cwd.clone(), session_id: session_id.clone() }, env, cancel)
     }
 }

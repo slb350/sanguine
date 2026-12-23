@@ -51,7 +51,7 @@ test "format_wall_session_id clamps negative timestamps and preserves sub-millis
     assert sanguine.core.is_safe_session_id(early) && sanguine.core.is_safe_session_id(late)
 }
 
-test "load_config_and_registry merges cached local_openai models before config overrides and skips unsafe provider names" {
+test "build_registry merges cached local_openai models before config overrides and skips unsafe provider names" {
     provide { std.sys.Env.Test, std.sys.MemFs } {
         std.sys.Env.TestControl.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.sanguine/cache")?
@@ -61,7 +61,7 @@ test "load_config_and_registry merges cached local_openai models before config o
         std.sys.write_text("/home/tester/.sanguine/cache/local-homelab.json", local_json)?
         std.sys.write_text("/home/tester/.sanguine/local-escape.json", "{\"data\":[{\"id\":\"bad\"}]}")?
 
-        let (_, reg) = sanguine.cli.load_config_and_registry()?
+        let reg = sanguine.cli.build_registry(sanguine.cli.read_config()?, [])
         let (llama, _) = reg.resolve("homelab/llama-4")?
         assert llama.kind == .LocalOpenAi
         assert llama.base_url == "http://127.0.0.1:8080/v1"
@@ -163,8 +163,8 @@ test "doctor redacts API keys, lists GEMINI_API_KEY, and local refresh redacts s
         assert report.contains("ANTHROPIC_API_KEY") && report.contains("configured")
         assert report.contains("GEMINI_API_KEY")
     }
-    assert sanguine.cli.redact_url_userinfo("http://admin:superpass@127.0.0.1:8080/v1/models") == "http://***@127.0.0.1:8080/v1/models"
-    assert sanguine.cli.redact_url_userinfo("http://127.0.0.1:8080/v1/models") == "http://127.0.0.1:8080/v1/models"
+    assert sanguine.core.redact_url_secrets("http://admin:superpass@127.0.0.1:8080/v1/models") == "http://127.0.0.1:8080/v1/models"
+    assert sanguine.core.redact_url_secrets("http://127.0.0.1:8080/v1/models") == "http://127.0.0.1:8080/v1/models"
     let huge_body = std.bytes.Bytes.new()
     huge_body.push_str("unauthorized token sk-local-secret-999 ")
     for _ in 0..400u64 { huge_body.push_byte('x') }
@@ -264,7 +264,7 @@ test "malformed config.toml fails closed and doctor reports invalid config" {
         std.sys.Env.TestControl.set("HOME", "/home/tester")
         std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
         std.sys.write_text("/home/tester/.sanguine/config.toml", "mode = \"manual\"\nbroken = [unclosed\n")?
-        assert (try sanguine.cli.load_config_and_registry()) is .Err
+        assert (try sanguine.cli.read_config()) is .Err
         let rep = sanguine.cli.build_doctor_report()
         assert rep.contains("INVALID")
     }
@@ -279,12 +279,11 @@ test "session resume preserves history and replays mode, --continue finds latest
         std.sys.write_text("/sessions/proj/s_old.jsonl", t.to_jsonl())?
 
         let reg = sanguine.llm.ModelRegistry.with_builtins()
-        let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+        let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
         let (resumed, _) = sanguine.cli.open_or_resume_session(
             "/sessions/proj",
             "/w",
             .Some("s_old"),
-            false,
             move spec,
             lvl,
             .None,
@@ -295,12 +294,11 @@ test "session resume preserves history and replays mode, --continue finds latest
         assert resumed.tree.len() == 2 && resumed.mode == .Manual && resumed.active_leaf is .Some(_) && resumed.max_steps_per_turn == 12u64
 
         // --continue picks existing session in project directory
-        let (spec2, lvl2) = reg.resolve("openai/gpt-5.6-luna:high")?
+        let (spec2, lvl2) = reg.resolve("zai/glm-5.4:high")?
         let (cont, _) = sanguine.cli.open_or_resume_session(
             "/sessions/proj",
             "/w",
             .None,
-            true,
             move spec2,
             lvl2,
             .None,
@@ -311,12 +309,11 @@ test "session resume preserves history and replays mode, --continue finds latest
         assert cont.id == "s_old" && cont.tree.len() == 2
 
         // Path traversal session_id fails closed
-        let (spec3, lvl3) = reg.resolve("openai/gpt-5.6-luna:high")?
+        let (spec3, lvl3) = reg.resolve("zai/glm-5.4:high")?
         assert (try sanguine.cli.open_or_resume_session(
             "/sessions/proj",
             "/w",
             .Some("../../etc/evil"),
-            false,
             move spec3,
             lvl3,
             .None,
@@ -357,7 +354,7 @@ test "run_print_session streams >300 SSE events without truncation and sanitizes
     ]))
     defer std.sync.Shared.release_mutex(move stub)
     let reg = sanguine.llm.ModelRegistry.with_builtins()
-    let (spec, lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
     provide {
         std.sys.MemFs,
         std.sys.Clock.Fixed,
@@ -427,19 +424,26 @@ test "headless repo trust fails closed without --trust-repo and records trust wi
     }
 }
 
-test "bundled docs cover extension protocol, architecture, and self-awareness skill" {
-    assert sanguine.cli.bundled_docs_text("overview").contains("Sanguine")
-    assert sanguine.cli.bundled_docs_text("extension-protocol").contains("ui.set_widget")
-    assert sanguine.cli.bundled_docs_text("architecture").contains("sanguine.ext")
-    assert sanguine.cli.bundled_docs_text("skill").contains("/reload")
+test "the docs in the binary are the ones in the repository" {
+    provide { std.sys.Host } {
+        // When this fails, run `python3 scripts/bundle_docs.py`.
+        assert sanguine.cli.bundled_docs_text("extension-protocol") == std.sys.Fs.read_text("docs/extension-protocol.md")?
+        assert sanguine.cli.bundled_docs_text("architecture") == std.sys.Fs.read_text("docs/architecture.md")?
+        let skill = sanguine.cli.bundled_docs_text("skill")
+        let index = sanguine.ext.discover_skills_with_guide([], skill).format_prompt_index()
+        let file = std.sys.Fs.read_text("skills/sanguine/SKILL.md")?
+        let line = std.slice.find_index(file.split("\n").view_of(), { l => l.starts_with("description: ") })
+        assert line is .Some(at) && index.contains(file.split("\n")[at][13..file.split("\n")[at].len()])
+        assert skill.starts_with("# Sanguine") && std.sys.Fs.read_text("skills/sanguine/SKILL.md")?.trim().ends_with(skill)
+    }
+    assert sanguine.cli.bundled_docs_text("overview").contains("extension-protocol")
 }
 
 test "embedded self-awareness skill resolves from any working directory and interop models yield to user overrides" {
     provide { std.sys.MemFs } {
-        let idx = sanguine.cli.discover_skills_with_bundled([], true)
+        let idx = sanguine.ext.discover_skills_with_guide([], sanguine.cli.bundled_skill_body())
         assert idx.format_prompt_index().contains("sanguine")
-        let body = idx.load_body("sanguine")?
-        assert body.contains("/reload") && body.contains("extension.toml")
+        assert idx.load_body("sanguine") is .Ok(body) && body.contains("/reload") && body.contains("extension.toml")
     }
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let cfg = sanguine.llm.SanguineConfig.parse_toml("[models.\"local/demo\"]\nn_ctx = 64000\n")?

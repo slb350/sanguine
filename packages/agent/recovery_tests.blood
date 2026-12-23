@@ -1,0 +1,161 @@
+namespace sanguine.agent.tests
+
+priv fn opus() -> (sanguine.llm.ModelSpec, sanguine.llm.ThinkingLevel) fails { sanguine.llm.ModelError } {
+    sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+}
+
+priv fn wire_of(sess: sanguine.agent.AgentSession) -> str {
+    let (req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 100_000)
+    sanguine.llm.anthropic_encode_request(sess.model_spec, sess.thinking, req)
+}
+
+priv fn add(mut sess: sanguine.agent.AgentSession, role: sanguine.core.Role, move blocks: Vec<sanguine.core.ContentBlock>) {
+    let id = sess.tree.append(sess.active_leaf.clone(), 1u64, .Message { msg: sanguine.core.Message { role, blocks: move blocks } })
+    let _ = sess.switch_branch(id)
+}
+
+test "tool calls left open by a killed process are answered in place" {
+    let (spec, lvl) = opus()?
+    let sess = sanguine.agent.AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+    let _ = sess.sync_context([], 1u64)
+    add(mut sess, .User, [.Text { text: "go" }])
+    add(mut sess, .Assistant, [.ToolUse { id: "tu_1", name: "bash", args_json: "{}" }, .ToolUse { id: "tu_2", name: "bash", args_json: "{}" }])
+    add(mut sess, .User, [.Text { text: "NEXT_PROMPT" }])
+    let (req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 100_000)
+    assert req.messages.len() == 4 && req.messages[2].role == .Tool && req.messages[2].blocks.len() == 2
+    assert req.messages[2].blocks[1] is .ToolResult { tool_use_id: "tu_2", is_error: true, .. }
+
+    // A partial answer is completed rather than duplicated.
+    let half = sanguine.agent.AgentSession.new("s2", "/w", "", sess.model_spec.clone(), lvl, .Auto, "")
+    add(mut half, .Assistant, [.ToolUse { id: "a", name: "bash", args_json: "{}" }, .ToolUse { id: "b", name: "bash", args_json: "{}" }])
+    add(mut half, .Tool, [.ToolResult { tool_use_id: "a", content: [.Text { text: "ok" }], is_error: false }])
+    let (half_req, _) = sanguine.agent.build_request(half.active_branch().view_of(), 100_000)
+    assert half_req.messages.len() == 2 && half_req.messages[1].blocks.len() == 2
+}
+
+test "the prefix can be corrected until the model has answered, and starts over for another provider" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = opus()?
+    let sess = sanguine.agent.AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+    let tool = sanguine.core.ToolSpec { name: "ext__e__t", description: "d", schema_json: "{\"type\":\"object\"}", mutating: false }
+    assert sess.sync_context([tool.clone()], 1u64)
+    add(mut sess, .User, [.Text { text: "go" }])
+    assert sess.sync_context([], 2u64)
+    assert !wire_of(sess).contains("ext__e__t")
+    assert !sess.sync_context([], 3u64)
+
+    add(mut sess, .Assistant, [.Thinking { text: "t", signature: .Some("SIG_OPUS") }, .Text { text: "answer" }])
+    assert sess.sync_context([tool.clone()], 4u64)
+    let after = wire_of(sess)
+    assert after.contains("<context-update>") && after.contains("SIG_OPUS")
+
+    let (gpt, gpt_lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    sess.set_model(move gpt, gpt_lvl, "", 5u64)
+    assert sess.sync_context([tool.clone()], 6u64)
+    let (back, back_lvl) = opus()?
+    sess.set_model(move back, back_lvl, "", 7u64)
+    assert sess.sync_context([tool.clone()], 8u64)
+    let last = wire_of(sess)
+    assert last.contains("answer") && !last.contains("SIG_OPUS")
+    assert !sess.sync_context([tool.clone()], 9u64)
+
+    // The tool is now in the prefix and in an older message; both have to be taken back once.
+    assert sess.sync_context([], 10u64) && !sess.sync_context([], 11u64)
+    assert wire_of(sess).contains("no longer available")
+}
+
+/// `Esc` while the `turn_end` hook runs.
+priv layer EscAtTurnEnd: sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn fire(point: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .TurnEnd && cancel is .Some(tok) { tok.cancel() }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "Esc in the turn_end hook of a failed turn drops the prompts behind it and reports the typed ones" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        EscAtTurnEnd,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s1", "/w", "/sessions/s1.jsonl", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let _ = inbox.send(.UserFollowUp { text: "typed", typed: true })
+        let _ = inbox.send(.UserFollowUp { text: "from an extension", typed: false })
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Cancelled
+        assert inbox.try_recv() is .Err(_)
+        let unsent: Vec<str> = []
+        while ev_ch.try_recv() is .Ok(ev) {
+            if ev is .PromptUnsent { text } { unsent.push(text.clone()) }
+        }
+        assert unsent == ["typed"]
+    }
+}
+
+test "a follow-up queued before a failing step goes back to the inbox" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"}}]}\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s1", "/w", "/sessions/s1.jsonl", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let _ = inbox.send(.UserFollowUp { text: "AND THEN THIS", typed: false })
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) is .Failed
+        assert inbox.try_recv() is .Ok(.UserFollowUp { text: "AND THEN THIS", typed: false })
+    }
+}
+
+test "resuming opens the branch chosen in /tree" {
+    let (spec, lvl) = opus()?
+    let sess = sanguine.agent.AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+    add(mut sess, .User, [.Text { text: "first" }])
+    let first = sess.active_leaf.clone() ?? ""
+    add(mut sess, .User, [.Text { text: "second" }])
+    assert sess.select_branch(first, 9u64)
+    let loaded = sanguine.core.SessionTree.from_jsonl(sess.tree.to_jsonl())?
+    let path = loaded.tree.branch_path(loaded.tree.last_id() ?? "")?
+    assert path.len() == 2 && path[0].id == first
+}

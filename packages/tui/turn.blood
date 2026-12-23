@@ -1,0 +1,132 @@
+namespace sanguine.tui
+
+/// A prompt that waits for its turn, with `esc_presses` from when it was asked for.
+priv struct HeldPrompt {
+    priv text: str
+    /// Whether the user wrote it, and not an extension.
+    priv typed: bool
+    priv asked_at: u64
+}
+
+/// Passes extension widgets and toasts to the UI as they arrive, on their own task: the worker and
+/// the extension host are both busy for as long as a tool or hook runs.
+priv fn forward_ext_ui(
+    ui_ch: std.sync.Channel<sanguine.ext.HostCallback>,
+    ui: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    while (try ui_ch.recv()) is .Ok(cb) {
+        match move cb {
+            .SetWidget { update } => tell_ui(ui, waker, .ExtWidgetUpdate { update })
+            .Toast { ext, text } => tell_ui(ui, waker, .ExtToast { ext, text })
+        }
+    }
+}
+
+/// Passes what happens in a turn to the UI.
+priv fn forward_events(
+    events: std.sync.Channel<sanguine.core.AgentEvent>,
+    ui: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs { terminal.TermWakeSys } {
+    while (try events.recv()) is .Ok(ev) {
+        tell_ui(ui, waker, .AgentEv { ev: move ev })
+    }
+}
+
+/// Applies what extensions sent since the last time. State they saved goes on the session; the
+/// prompts they queued are returned in order.
+pub fn WorkerCtx.take_ext_prompts(w: WorkerCtx) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } {
+    let out: Vec<str> = []
+    let sigs = std.sync.Shared.with_mutex(w.ext) { mut h => h.drain_signals() }
+    if sigs.is_empty() {
+        return out
+    }
+    let ts = sanguine.core.wall_ms()
+    let asked = std.sync.Shared.with_mutex(w.sess) { mut s =>
+        let asked = s.apply_signals(move sigs, ts)
+        if asked.saved { let _ = s.persist() }
+        asked
+    }
+    for p in move asked.prompts {
+        match move p {
+            .UserSteer { text, .. } | .UserFollowUp { text, .. } => out.push(text)
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Refreshes the session's OAuth token if it has expired. Returns what went wrong, if anything.
+priv fn WorkerCtx.refresh_oauth(w: WorkerCtx) -> Option<str> needs {
+    std.sys.Fs, std.sys.Clock, std.tasks.Tasks, sanguine.curl.CurlSys,
+} {
+    let (auth_mode, provider) = std.sync.Shared.with_mutex(w.sess) { s =>
+        (s.model_spec.auth_mode, s.model_spec.provider.clone())
+    }
+    if auth_mode != .OAuth || w.extras.auth_store_path.is_empty() {
+        return .None
+    }
+    let profile = sanguine.ext.oauth_profile_for(provider, w.cfg)
+    match (try sanguine.ext.refresh_oauth_token_if_expired(w.extras.auth_store_path, profile)) {
+        .Ok(tok) => {
+            std.sync.Shared.with_mutex(w.sess) { mut s => s.api_key = tok.access_token.clone() }
+            .None
+        }
+        .Err(e) => .Some("could not refresh the login for `$provider` (run `sanguine auth login $provider` if this keeps happening): ${std.text.show(e)}")
+    }
+}
+
+priv fn run_turn_locked(
+    w: WorkerCtx,
+    text: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
+    tok: std.tasks.CancelToken,
+) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    std.sync.Shared.with_mutex(w.sess) { mut s =>
+        let _ = sanguine.agent.run_turn_live(mut s, text, inbox, ev_sink, tok, w.live_mode)
+    }
+}
+
+pub fn WorkerCtx.run_prompt(
+    w: WorkerCtx,
+    prompt: HeldPrompt,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+) needs {
+    terminal.TermWakeSys,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+} {
+    if w.refresh_oauth() is .Some(message) {
+        w.tell(.AgentEv { ev: .Error { message } })
+        w.return_prompt(prompt)
+        return
+    }
+    let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)
+    defer std.sync.Channel.release(move ev_ch)
+    let ev_sink = ev_ch.sink()
+    defer std.sync.Sink.release(move ev_sink)
+    scope {
+        let shown = fork { forward_events(ev_ch, w.ui, w.waker) }
+        run_job(w.jobs, prompt.asked_at) { tok => run_turn_locked(w, prompt.text, inbox, ev_sink, tok) }
+        std.sync.Sink.close(ev_sink)
+        let _ = std.tasks.Task.join(move shown)
+    }
+}

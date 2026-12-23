@@ -1,0 +1,141 @@
+namespace sanguine.core
+
+/// Lowercase host of an `http` or `https` URL, without userinfo, port, or IPv6 brackets. `""` for
+/// anything else, including spellings that libcurl accepts but reads differently (`http:/host`, a
+/// missing scheme, backslashes, percent-encoded hosts, IPv4 addresses that aren't four plain decimal
+/// numbers). Callers must treat `""` as "don't connect".
+pub fn url_host(url: str) -> str {
+    let low = std.text.ascii_lower_str(url)
+    let start: u64 = if low.starts_with("https://") {
+        8
+    } else if low.starts_with("http://") {
+        7
+    } else {
+        return ""
+    }
+    if std.text.find_byte_from(low, 0, { b => b <= ' ' || b == '\\' || b == 0x7fu8 }) is .Some(_) {
+        return ""
+    }
+    let rest = low[start..low.len()]
+    let end = std.text.find_byte_from(rest, 0, { b => b == '/' || b == '?' || b == '#' }) ?? rest.len()
+    let auth = rest[0..end]
+    // Userinfo ends at the last `@`, as in libcurl.
+    let host_port = match (try std.text.rfind(auth, "@")) {
+        .Ok(at) => auth[at + 1..auth.len()].clone()
+        .Err(_) => auth.clone()
+    }
+    let is_v6 = host_port.starts_with("[")
+    let (host, port) = if is_v6 {
+        match (try host_port.find("]")) {
+            .Ok(close) => (host_port[1..close].clone(), host_port[close + 1..host_port.len()].clone())
+            .Err(_) => return ""
+        }
+    } else {
+        match (try host_port.find(":")) {
+            .Ok(colon) => (host_port[0..colon].clone(), host_port[colon..host_port.len()].clone())
+            .Err(_) => (host_port.clone(), "")
+        }
+    }
+    if !(port.is_empty() || (port.starts_with(":") && is_digits(port[1..port.len()]))) {
+        return ""
+    }
+    for i in 0..host.len() {
+        let b = host.byte(i)
+        let hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        let ok = if is_v6 { hex || b == ':' || b == '.' } else { hex || (b >= 'g' && b <= 'z') || b == '.' || b == '-' || b == '_' }
+        if !ok {
+            return ""
+        }
+    }
+    if !is_v6 && is_odd_ipv4(host) { "" } else { host }
+}
+
+priv fn is_digits(s: str) -> bool {
+    std.text.find_byte_from(s, 0, { b => b < '0' || b > '9' }) is .None
+}
+
+/// Whether libcurl would read `host` as an IPv4 address in one of the old notations, where `010` is
+/// octal and `134744072`, `0x8080808`, and `8.526344` are all 8.8.8.8.
+priv fn is_odd_ipv4(host: str) -> bool {
+    let labels = host.split(".")
+    let last = labels[labels.len() - 1]
+    if last.is_empty() && labels.len() > 1 {
+        last = labels[labels.len() - 2]
+    }
+    let numeric = !last.is_empty() && (is_digits(last) || last.starts_with("0x"))
+    numeric && (try std.sys.Ipv4Addr.parse(host)) is .Err(_)
+}
+
+pub fn is_loopback_host(host: str) -> bool {
+    if host == "localhost" || host == "::1" {
+        return true
+    }
+    match (try std.sys.Ipv4Addr.parse(host)) {
+        .Ok(ip) => ip.octets()[0] == 127
+        .Err(_) => false
+    }
+}
+
+/// Whether `url` points at this machine or the local network: loopback, private, link-local, and
+/// carrier-grade NAT (Tailscale) addresses, single-label names, and `.local` or `.lan` names. The
+/// scheme says nothing about it.
+pub fn is_local_url(url: str) -> bool {
+    let host = url_host(url)
+    if host.is_empty() {
+        return false
+    }
+    if is_loopback_host(host) {
+        return true
+    }
+    if host.contains(":") {
+        // Unique local (fc00::/7) and link-local (fe80::/10) IPv6.
+        return host.starts_with("fc") || host.starts_with("fd") || host.starts_with("fe8")
+            || host.starts_with("fe9") || host.starts_with("fea") || host.starts_with("feb")
+    }
+    match (try std.sys.Ipv4Addr.parse(host)) {
+        .Ok(ip) => {
+            let o = ip.octets()
+            o[0] == 10
+                || (o[0] == 192 && o[1] == 168)
+                || (o[0] == 172 && o[1] >= 16 && o[1] <= 31)
+                || (o[0] == 100 && o[1] >= 64 && o[1] <= 127)
+                || (o[0] == 169 && o[1] == 254)
+        }
+        .Err(_) => !host.contains(".") || host.ends_with(".local") || host.ends_with(".lan")
+    }
+}
+
+/// Removes everything in a URL that can hold a secret (userinfo, query, fragment) so it never
+/// reaches diagnostics, logs, or `Show`. Works on malformed URLs too: anything up to the last `@`
+/// before the path is dropped, and nothing but the scheme is left if there is an `@` later on, since
+/// a password may hold an unescaped `?` or `#`.
+pub fn redact_url_secrets(url: str) -> str {
+    let cut = std.text.find_byte_from(url, 0, { b => b == '?' || b == '#' }) ?? url.len()
+    let base = url[0..cut]
+    let start = match (try base.find("://")) {
+        .Ok(at) => at + 3
+        .Err(_) => 0
+    }
+    if url[cut..url.len()].contains("@") {
+        return "${base[0..start]}<redacted>"
+    }
+    let end = for i in start..base.len() {
+        if base.byte(i) == '/' && !base[i + 1..base.len()].contains("@") { break i }
+    } else {
+        base.len()
+    }
+    let clean = match (try std.text.rfind(base[start..end], "@")) {
+        .Ok(at) => "${base[0..start]}${base[start + at + 1..base.len()]}"
+        .Err(_) => base.clone()
+    }
+    if cut < url.len() && url.byte(cut) == '?' { "${clean}?<redacted>" } else { clean }
+}
+
+/// `url` without the slashes at its end, ready to have a path appended.
+pub fn trim_trailing_slash(url: str) -> str {
+    let end = url.len()
+    while end > 0 && url.byte(end - 1) == '/' {
+        end -= 1
+    }
+    url[0..end].clone()
+}

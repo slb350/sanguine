@@ -1,0 +1,99 @@
+namespace sanguine.llm.tests
+
+priv fn tool_turn(id: str) -> Vec<sanguine.core.Message> {
+    [
+        said(.User, [.Text { text: "go" }]),
+        said(.Assistant, [.Thinking { text: "hm", signature: .None }, .ToolUse { id: id.clone(), name: "read", args_json: "{}" }]),
+        said(.Tool, [.ToolResult { tool_use_id: id.clone(), content: [.Text { text: "ok" }], is_error: false }]),
+    ]
+}
+
+/// The values of every `key` in `body`, which must be strings.
+priv fn values_of(body: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let first = true
+    for part in body.split("\"${key}\":\"") {
+        if !first { out.push(part[0..(try part.find("\"")).ok() ?? 0].clone()) }
+        first = false
+    }
+    out
+}
+
+test "tool call IDs of other providers are made valid and unique for Anthropic, the same for call and result" {
+    let (opus, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+    let messages = tool_turn("functions.read:0")
+    messages.append_move(tool_turn("functions.read:1"))
+    // A local server that starts counting again every turn.
+    messages.append_move(tool_turn("call_0"))
+    messages.append_move(tool_turn("call_0"))
+    let body = sanguine.llm.anthropic_encode_request(opus, lvl, sanguine.llm.ChatRequest { system: "", messages, tools: [] })
+    let calls: Vec<str> = []
+    for part in body.split("\"type\":\"tool_use\"") {
+        if values_of(part, "id").len() > 0 { calls.push(values_of(part, "id")[0].clone()) }
+    }
+    assert calls.len() == 4
+    assert values_of(body, "tool_use_id") == calls
+    let seen: Set<str> = Set.new()
+    for id in calls {
+        assert seen.insert(id.clone())
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            assert b == '_' || b == '-' || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        }
+    }
+    assert calls[2] == "call_0"
+
+    // Two calls in one turn may share an id as well. Their results come in the same order.
+    let twins: Vec<sanguine.core.Message> = [
+        said(.User, [.Text { text: "go" }]),
+        said(.Assistant, [.ToolUse { id: "x", name: "read", args_json: "{}" }, .ToolUse { id: "x", name: "read", args_json: "{}" }]),
+        said(.Tool, [.ToolResult { tool_use_id: "x", content: [.Text { text: "1" }] }, .ToolResult { tool_use_id: "x", content: [.Text { text: "2" }] }]),
+    ]
+    let both = sanguine.llm.anthropic_encode_request(opus, lvl, sanguine.llm.ChatRequest { system: "", messages: twins, tools: [] })
+    assert values_of(both, "tool_use_id") == ["x", "x-1"]
+}
+
+test "reasoning goes back to the providers that ask for it and to no other" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let req = sanguine.llm.ChatRequest { system: "", messages: tool_turn("c1"), tools: [] }
+    let (glm, lvl) = reg.resolve("zai/glm-5.4:high")?
+    assert values_of(sanguine.llm.openai_chat_encode_request(glm, lvl, req), "reasoning_content") == ["hm"]
+    // A call made by a model that showed no reasoning still needs the field, and it must not be empty.
+    let silent = sanguine.llm.ChatRequest {
+        system: "",
+        messages: [said(.Assistant, [.ToolUse { id: "c1", name: "read", args_json: "{}" }])],
+        tools: [],
+    }
+    assert values_of(sanguine.llm.openai_chat_encode_request(glm, lvl, silent), "reasoning_content") == [" "]
+    let (luna, luna_lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    assert !sanguine.llm.openai_chat_encode_request(luna, luna_lvl, req).contains("reasoning_content")
+
+    let cfg = sanguine.llm.SanguineConfig.parse_toml("[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\nreplay_reasoning = true\n\n[models.\"lan/m\"]\nn_ctx = 1000\n")?
+    reg.merge_config(cfg)
+    let (lan, lan_lvl) = reg.resolve("lan/m:off")?
+    assert values_of(sanguine.llm.openai_chat_encode_request(lan, lan_lvl, req), "reasoning_content") == ["hm"]
+}
+
+test "what a provider attaches to a tool call goes back with that call, but not to another provider" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (glm, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let d = sanguine.llm.OpenAiStreamDecoder.new()
+    let blocks: Vec<sanguine.core.ContentBlock> = [.ToolUse { id: "c1", name: "read", args_json: "{}" }]
+    for ev in d.feed(sse("", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}},\"function\":{\"name\":\"read\",\"arguments\":\"{}\"}}]}}]}")) {
+        if ev is .OutputItem { kind, item_json } {
+            blocks.push(.ProviderItem { provider: glm.provider.clone(), kind: kind.clone(), item_json: item_json.clone() })
+        }
+    }
+    let req = sanguine.llm.ChatRequest { system: "", messages: [said(.Assistant, blocks.clone())], tools: [] }
+    assert sanguine.llm.openai_chat_encode_request(glm, lvl, req).contains("\"extra_content\":{\"google\":{\"thought_signature\":\"SIG\"}}")
+    let (luna, luna_lvl) = reg.resolve("openai/gpt-5.6-luna:high")?
+    assert !sanguine.llm.openai_chat_encode_request(luna, luna_lvl, req).contains("SIG")
+}
+
+test "a chat tool call without an ID gets one" {
+    let d = sanguine.llm.OpenAiStreamDecoder.new()
+    let started = d.feed(sse("", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"a\\\":\"}}]}}]}"))
+    let more = d.feed(sse("", "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"function\":{\"arguments\":\"1}\"}}]}}]}"))
+    assert started[0] == .ToolCallStart { id: "call_1", name: "read" }
+    assert more == [.ToolCallArgsDelta { id: "call_1", delta: "1}" }]
+}

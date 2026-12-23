@@ -1,0 +1,247 @@
+namespace sanguine.agent
+
+/// Stable tool through which the model calls anything enabled after the tool list was frozen.
+pub const DISPATCH_TOOL: str = "call_tool"
+
+/// Key under which a prefix records its provider. Only `Prefix` and `freeze_prefix` deal with it.
+priv const PROVIDER_PART: str = "provider"
+
+priv fn dispatch_spec() -> sanguine.core.ToolSpec {
+    sanguine.core.ToolSpec {
+        name: DISPATCH_TOOL,
+        description: "Call a tool that a context update announced and that is not in your tool list. `arguments` must match the schema given there.",
+        schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}",
+        mutating: true,
+    }
+}
+
+priv fn digest_of(text: str) -> str {
+    if text.trim().is_empty() {
+        return ""
+    }
+    std.enc.hex_32(std.crypto.sha256(text))[0..16].clone()
+}
+
+priv fn tool_digest(t: sanguine.core.ToolSpec) -> str {
+    digest_of("${t.description}\n${t.schema_json}")
+}
+
+priv struct ContextDoc {
+    priv key: str
+    priv value: str
+    /// What the model is told when the document changes, and when it goes away.
+    priv changed: str
+    priv gone: str
+}
+
+priv fn context_docs(s: AgentSession) -> Vec<ContextDoc> {
+    [
+        ContextDoc {
+            key: "agents_md",
+            value: s.agents_md.clone() ?? "",
+            changed: "The project instructions (AGENTS.md) changed. This version replaces the earlier one:",
+            gone: "The project instructions (AGENTS.md) were removed and no longer apply.",
+        },
+        ContextDoc {
+            key: "skill_index",
+            value: s.lazy_skill_index.clone(),
+            changed: "The available skills changed. This list replaces the earlier one:",
+            gone: "No skills are available any more.",
+        },
+        ContextDoc {
+            key: "mcp_index",
+            value: s.lazy_mcp_index.clone(),
+            changed: "The available MCP servers changed. This list replaces the earlier one:",
+            gone: "No MCP servers are available any more.",
+        },
+        ContextDoc {
+            key: "mode",
+            value: if s.mode == .Sdd { sdd_mode_addendum() } else { "" },
+            changed: "SDD mode is on.",
+            gone: "SDD mode is off. The spec-driven instructions no longer apply.",
+        },
+    ]
+}
+
+/// What the session should be telling the model now: a digest for each document and tool.
+priv fn current_parts(s: AgentSession, tools: [sanguine.core.ToolSpec]) -> Vec<sanguine.core.ContextPart> {
+    let parts: Vec<sanguine.core.ContextPart> = []
+    for d in context_docs(s) {
+        parts.push(sanguine.core.ContextPart { key: d.key.clone(), digest: digest_of(d.value) })
+    }
+    for t in tools {
+        parts.push(sanguine.core.ContextPart { key: "tool:${t.name}", digest: tool_digest(t) })
+    }
+    parts
+}
+
+/// The prefix a branch currently sends.
+priv struct Prefix {
+    priv provider: str
+    priv parts: Vec<sanguine.core.ContextPart>
+    /// Whether the model has replied to it, after which it must not change.
+    priv answered: bool
+}
+
+priv fn latest_prefix(branch: [sanguine.core.SessionEntry]) -> Option<Prefix> {
+    let at = branch.len()
+    let answered = false
+    while at > 0 {
+        at -= 1
+        match branch[at].kind {
+            .PromptPrefix { parts, .. } => {
+                let provider = ""
+                let content: Vec<sanguine.core.ContextPart> = []
+                for p in parts {
+                    if p.key == PROVIDER_PART { provider = p.digest.clone() } else { content.push(p.clone()) }
+                }
+                return .Some(Prefix { provider, parts: move content, answered })
+            }
+            .Message { msg } => if msg.role == .Assistant { answered = true }
+            _ => {}
+        }
+    }
+    .None
+}
+
+/// The digest the model was last given for each part, by the prefix or by a message.
+priv fn known_digests(branch: [sanguine.core.SessionEntry]) -> Map<str, str> {
+    let known: Map<str, str> = Map.new()
+    if latest_prefix(branch) is .Some(prefix) {
+        for p in prefix.parts {
+            known.insert(p.key.clone(), p.digest.clone())
+        }
+    }
+    // Messages from before the prefix count too: they are still sent, after it.
+    for e in branch {
+        if e.kind is .ContextUpdate { parts, .. } {
+            for p in parts {
+                known.insert(p.key.clone(), p.digest.clone())
+            }
+        }
+    }
+    known
+}
+
+/// Wraps `body` so that text from skills or MCP servers inside it can't end the block early.
+priv fn update_text(body: str) -> str {
+    let safe = std.text.replace(body.trim(), "context-update>", "context-update&gt;")
+    "<context-update>\n${safe}\n</context-update>"
+}
+
+priv fn freeze_prefix(s: AgentSession, tools: [sanguine.core.ToolSpec]) -> sanguine.core.EntryKind {
+    let parts = current_parts(s, tools)
+    parts.push(sanguine.core.ContextPart { key: PROVIDER_PART, digest: s.model_spec.provider.clone() })
+    let specs = tools.to_vec()
+    specs.push(dispatch_spec())
+    .PromptPrefix { system: render_system(s), tools: move specs, parts: move parts }
+}
+
+/// Describes every difference between what the model was told and what holds now.
+priv fn context_changes(
+    s: AgentSession,
+    tools: [sanguine.core.ToolSpec],
+    known: Map<str, str>,
+) -> (str, Vec<sanguine.core.ContextPart>) {
+    let parts: Vec<sanguine.core.ContextPart> = []
+    let text = std.bytes.Bytes.new()
+
+    for d in context_docs(s) {
+        let digest = digest_of(d.value)
+        if (known.get_cloned(d.key) ?? "") == digest { continue }
+        if digest.is_empty() {
+            text.push_str("${d.gone}\n\n")
+        } else {
+            text.push_str("${d.changed}\n${d.value.trim()}\n\n")
+        }
+        parts.push(sanguine.core.ContextPart { key: d.key.clone(), digest })
+    }
+
+    let offered: Set<str> = Set.new()
+    let added = std.bytes.Bytes.new()
+    for t in tools {
+        let key = "tool:${t.name}"
+        let _ = offered.insert(key.clone())
+        let digest = tool_digest(t)
+        if (known.get_cloned(key) ?? "") == digest { continue }
+        added.push_str("- ${t.name}: ${t.description}\n  arguments schema: ${t.schema_json}\n")
+        parts.push(sanguine.core.ContextPart { key, digest })
+    }
+    if !added.is_empty() {
+        text.push_str("These tools are now available. Call them with `${DISPATCH_TOOL}`:\n${added.to_str() ?? ""}\n")
+    }
+
+    let gone: Vec<str> = []
+    for key in known.keys_view() {
+        if key.starts_with("tool:") && !offered.contains(key) && !(known.get_cloned(key) ?? "").is_empty() {
+            gone.push(key.clone())
+        }
+    }
+    gone.sort()
+    if !gone.is_empty() {
+        text.push_str("These tools are no longer available:\n")
+        for key in gone {
+            text.push_str("- ${key[5..key.len()]}\n")
+            parts.push(sanguine.core.ContextPart { key: key.clone(), digest: "" })
+        }
+    }
+    (text.to_str() ?? "", move parts)
+}
+
+/// Brings the model's view of the session up to date without touching anything already sent.
+///
+/// The first call on a branch freezes `system` and `tools`. Every later difference (a reloaded
+/// AGENTS.md, SDD mode, newly enabled or removed tools) is appended as a message. Providers bind
+/// signed reasoning to the exact prefix it was produced after, so editing that prefix makes
+/// Anthropic reject the request and OpenAI discard the reasoning; it also misses the prompt cache.
+///
+/// Two cases freeze a new prefix. Until the model has answered there is nothing to protect, so a
+/// tool definition the provider refuses can still be corrected. And another provider can't verify
+/// reasoning it didn't produce, so switching providers starts over without it. Messages already on
+/// the branch may contradict the new prefix, so they are compared either way.
+/// Returns whether an entry was added.
+pub fn AgentSession.sync_context(mut s: AgentSession, tools: [sanguine.core.ToolSpec], ts_ms: u64) -> bool {
+    let branch = s.active_branch()
+    let refreeze = match latest_prefix(branch.view_of()) {
+        .None => true
+        .Some(p) => (!p.provider.is_empty() && p.provider != s.model_spec.provider)
+            || (!p.answered && p.parts != current_parts(s, tools))
+    }
+    if refreeze {
+        append_entry(mut s, ts_ms, freeze_prefix(s, tools))
+        branch = s.active_branch()
+    }
+    let (text, parts) = context_changes(s, tools, known_digests(branch.view_of()))
+    if parts.is_empty() {
+        return refreeze
+    }
+    append_entry(mut s, ts_ms, .ContextUpdate { text: update_text(text), parts: move parts })
+    true
+}
+
+/// Names of the skills the user loaded on the active branch.
+pub fn AgentSession.loaded_skills(s: AgentSession) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in known_digests(s.active_branch().view_of()).keys_view() {
+        if key.starts_with("skill:") {
+            out.push(key[6..key.len()].clone())
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Adds a skill the user loaded with `/skill:<name>` to the active branch, where it stays across
+/// resumes. Returns `false` when the branch already holds this version.
+pub fn AgentSession.add_loaded_skill(mut s: AgentSession, name: str, body: str, ts_ms: u64) -> bool {
+    let key = "skill:${name}"
+    let digest = digest_of(body)
+    if (known_digests(s.active_branch().view_of()).get_cloned(key) ?? "") == digest {
+        return false
+    }
+    append_entry(mut s, ts_ms, .ContextUpdate {
+        text: update_text("The user loaded the skill `${name}`. Follow it where it applies:\n${body.trim()}"),
+        parts: [sanguine.core.ContextPart { key, digest }],
+    })
+    true
+}

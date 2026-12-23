@@ -2,6 +2,7 @@ Package {
     name: "sanguine.curl"
     src: "."
     deps: [
+        Dep { name: "sanguine.core" }
         Dep { name: "sanguine.llm" }
     ]
     caps: [.Net, .Clock, .Scheduler]

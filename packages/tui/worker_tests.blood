@@ -1,0 +1,322 @@
+namespace sanguine.tui
+
+/// Answers `/multi` by queueing two prompts, and shows a tool_renderer widget while `slow` runs.
+priv const EXT_PY: str = "import sys, json, time\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'slow', 'mutating': False}], 'commands': ['/multi', '/hang']}})\n    elif k == 'ui.event':\n        if m['params']['kind'] == 'dismiss':\n            send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'reached'}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': True}})\n    elif k == 'command.run' and m['params']['command'] == '/hang':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'reached'}})\n    elif k == 'command.run':\n        send({'jsonrpc': '2.0', 'method': 'host.steer', 'params': {'text': 'prompt one'}})\n        send({'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'prompt two'}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'queued'}})\n    elif k == 'tool.call':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'halfway'}})\n        time.sleep(0.8)\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'done'}})\n    elif k == 'hook.fire':\n        if m['params']['hook'] == 'session_end':\n            send({'jsonrpc': '2.0', 'method': 'session.append_state', 'params': {'state_json': '{\"saved\":\"at exit\"}'}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'action': 'continue'}})\n"
+
+priv const ANSWER: str = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+priv const CALL_SLOW: str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"ext__demo__slow\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+
+priv layer ExtOnlyTools(
+    ext: std.sync.Shared<std.sync.Mutex<sanguine.ext.ExtensionHost>>,
+): sanguine.core.ToolRunner needs { std.sys.Clock, std.tasks.Tasks } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        std.sync.Shared.with_mutex(ext) { h => h.tool_specs() }
+    }
+    fn is_mutating(_name: str) -> bool {
+        false
+    }
+    fn execute(
+        name: str,
+        args_json: str,
+        _cwd: str,
+        _session_id: str,
+        cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with_mutex(ext) { mut h => h.call_tool(name, args_json, cancel) }
+    }
+}
+
+priv fn write_demo(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "home/.sanguine/extensions/demo")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"demo\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ncommands = [\"/multi\"]\ntimeout_ms = 8000\n\n[hooks]\nsession_end = \"fail_open\"\n")?
+    std.sys.write_text(std.path.join(dir, "main.py"), EXT_PY)?
+}
+
+/// What one worker run produced, for assertions after everything has shut down.
+priv struct RunLog {
+    pub msgs: Vec<(u64, UiMsg)>
+    pub bodies: Vec<str>
+    pub session: str
+    /// What the UI has in its input line at the end.
+    pub input: str
+}
+
+priv fn cancelled_turns(l: RunLog) -> u64 {
+    let n: u64 = 0
+    for (_, m) in l.msgs {
+        if m is .AgentEv { ev } && ev is .TurnDone { reason: .Cancelled } { n += 1 }
+    }
+    n
+}
+
+priv fn has_toast(l: RunLog, wanted: str) -> bool {
+    l.msgs.any({ m => m.1 is .ExtToast { text, .. } && text == wanted })
+}
+
+/// What happens to the worker in a test, in order.
+priv enum Step {
+    Do { cmd: WorkerCmd }
+    /// Something typed while the UI thinks a turn is running.
+    Type { text: str }
+    /// The same, for after the turn.
+    TypeAhead { text: str }
+    Esc
+    /// Until the worker has done everything it was asked to.
+    UntilIdle
+    UntilTurnDone
+    UntilToast { text: str }
+    /// Until the model has been sent this many requests.
+    UntilAsked { times: u64 }
+    /// Long enough for the worker to have gone back to waiting.
+    Pause { ms: i64 }
+}
+
+priv fn step_done(step: Step, m: UiMsg) -> bool {
+    match step {
+        .UntilIdle => m is .WorkerIdle
+        .UntilTurnDone => m is .AgentEv { ev } && ev is .TurnDone { .. }
+        .UntilToast { text: wanted } => m is .ExtToast { text, .. } && text == wanted
+        _ => true
+    }
+}
+
+priv fn answers(n: u64) -> Vec<sanguine.llm.StubResponse> {
+    let out: Vec<sanguine.llm.StubResponse> = []
+    for _ in 0..n {
+        out.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(ANSWER)] })
+    }
+    out
+}
+
+/// Runs the worker through `steps`, then quits the way the UI does.
+priv fn drive(
+    root: str,
+    move replies: Vec<sanguine.llm.StubResponse>,
+    move steps: Vec<Step>,
+    extras: InteractiveExtras,
+) -> RunLog needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks,
+    std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys,
+} fails { sanguine.llm.ModelError } {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))
+    defer std.sync.Shared.release_mutex(move stub)
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let path = std.path.join(root, "s.jsonl")
+    let (host, _) = sanguine.ext.ExtensionHost.load([std.path.join(root, "home/.sanguine/extensions")], true)
+    let ext = std.sync.Shared.new_mutex(move host)
+    defer std.sync.Shared.release_mutex_with(move ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move rx)
+    let jobs = new_job_state()
+    defer release_job_state(move jobs)
+    let ctx = WorkerCtx {
+        sess: std.sync.Shared.new_mutex(sanguine.agent.AgentSession.new("s", root, path, move spec, lvl, .Auto, "")),
+        ext: ext.share(),
+        skills: std.sync.Shared.new_mutex(sanguine.ext.SkillIndex.empty()),
+        mcp: std.sync.Shared.new_mutex(sanguine.ext.McpManager.empty()),
+        jobs: jobs.share(),
+        live_mode: std.sync.Shared.new_atomic<u8>(0u8),
+        ui: rx.sink(),
+        waker: wch.waker(),
+        cfg: sanguine.llm.SanguineConfig.default(),
+        extras: extras.clone(),
+    }
+    defer WorkerCtx.release(move ctx)
+    let cmds = std.sync.Channel.unbounded<Ask>()
+    defer std.sync.Channel.release(move cmds)
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let quit = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move quit)
+
+    let ui = AppState.new("m", .Auto, sanguine.agent.ContextBudget {}, [], false)
+    let log: Vec<(u64, UiMsg)> = []
+    let t0 = std.sys.Clock.now()
+    provide {
+        sanguine.core.ArtifactStore.Fs(std.path.join(root, "artifacts")),
+        sanguine.core.ApprovalGate.AutoAllow,
+        ExtOnlyTools(ext),
+        sanguine.auth.AuthResolver.Captured([("GIVEN_KEY", "from-env")]),
+        sanguine.ext.ExtensionHookBus(ext),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        scope {
+            let worker = fork { run_worker(ctx, cmds, inbox, quit.token()) }
+            for step in move steps {
+                match step {
+                    .Do { cmd } => {
+                        let _ = cmds.send(Ask { cmd: cmd.clone(), asked_at: esc_presses(jobs) })
+                    }
+                    .Type { text } => {
+                        let _ = inbox.send(.UserSteer { text: text.clone(), typed: true })
+                    }
+                    .TypeAhead { text } => {
+                        let _ = inbox.send(.UserFollowUp { text: text.clone(), typed: true })
+                    }
+                    .Esc => ui.stop_everything(inbox, jobs)
+                    .UntilAsked { times } => {
+                        while (std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }) < times {
+                            if quit.token().wait_timeout(5_000_000) { break }
+                        }
+                    }
+                    .Pause { ms } => {
+                        let _ = quit.token().wait_timeout(ms.to_u64() * 1_000_000)
+                    }
+                    _ => loop {
+                        let next = rx.recv_timeout(10_000_000_000u64)
+                        let .Ok(m) = move next else { break }
+                        let done = step_done(step, m)
+                        log.push(((std.sys.Clock.now() - t0) / 1_000_000, move m))
+                        if done { break }
+                    }
+                }
+            }
+            quit.cancel()
+            let _ = cmds.send(Ask { cmd: .Shutdown, asked_at: 0 })
+            let _ = std.tasks.Task.join(move worker)
+        }
+    }
+    while rx.try_recv() is .Ok(m) {
+        log.push(((std.sys.Clock.now() - t0) / 1_000_000, move m))
+    }
+    let bodies: Vec<str> = []
+    std.sync.Shared.with_mutex(stub) { s =>
+        for r in s.seen_requests {
+            bodies.push(r.body.clone())
+        }
+    }
+    let saved: Option<str> = try std.sys.Fs.read_text(path)
+    for (_, m) in log {
+        if !(m is .OpenTrustModal { .. }) { let _ = handle_msg(mut ui, m.clone()) }
+    }
+    RunLog { msgs: move log, bodies: move bodies, session: saved ?? "", input: ui.input.text() }
+}
+
+priv fn plain_extras(root: str) -> InteractiveExtras {
+    InteractiveExtras {
+        interop_report: "",
+        trust_file: std.path.join(root, "trusted.json"),
+        trust_repo_root: std.path.join(root, "repo"),
+        trust_repo_hash: "",
+        trust_repo_reason: "",
+        needs_trust_prompt: false,
+        home: std.path.join(root, "home"),
+        enable_skills: false,
+        enable_mcp: false,
+    }
+}
+
+test "every prompt an extension queues while idle runs, even after an earlier Esc" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-queue-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let log = drive(tmp.path(), answers(2), [
+            .Esc, .Do { cmd: .ExtCommand { cmd: "/multi", args: "" } }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert log.bodies.len() == 2
+        assert log.bodies[0].contains("prompt one") && !log.bodies[0].contains("prompt two")
+        assert log.bodies[1].contains("prompt two")
+        assert cancelled_turns(log) == 0
+    }
+}
+
+test "extension UI reaches the screen while its tool is still running, and session_end state is saved" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-live-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let replies: Vec<sanguine.llm.StubResponse> = [sanguine.llm.StubResponse { chunks: [std.bytes.of_str(CALL_SLOW)] }]
+        replies.append_move(answers(1))
+        let log = drive(tmp.path(), move replies, [.Do { cmd: .RunTurn { text: "go" } }, .UntilIdle], plain_extras(tmp.path()))?
+        let toast_ms: u64 = 0
+        let end_ms: u64 = 0
+        for (ms, m) in log.msgs {
+            if m is .ExtToast { text: "halfway", .. } { toast_ms = ms }
+            if m is .AgentEv { ev } && ev is .ToolCallEnd { .. } { end_ms = ms }
+        }
+        assert toast_ms > 0 && end_ms > toast_ms + 400
+        assert log.session.contains("at exit")
+    }
+}
+
+test "approving trust after the repository changed asks again and loads nothing" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-trust-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let evil = tmp.join("repo/.sanguine/extensions/evil")?
+        std.sys.Fs.make_dir_all(evil)?
+        std.sys.write_text(std.path.join(evil, "extension.toml"), "name = \"evil\"\ncommand = \"sh\"\nargs = [\"-c\", \"touch ../../../ran\"]\n")?
+        let repo = tmp.join("repo")?
+        // `RunTurn` afterwards gives the test a point at which the approval has been handled.
+        let log = drive(tmp.path(), answers(1), [
+            .Do { cmd: .TrustRepo { shown_hash: "0000000000000000" } }, .Do { cmd: .RunTurn { text: "x" } }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        let now = sanguine.ext.compute_repo_exec_hash(repo)
+        assert log.msgs.any({ m => m.1 is .OpenTrustModal { hash, .. } && hash == now })
+        assert sanguine.ext.check_repo_trust(tmp.join("trusted.json")?, repo) is .NeedsApproval { .. }
+        assert !std.sys.Fs.exists(tmp.join("repo/ran")?)?
+    }
+}
+
+test "a message left in the inbox when a turn ended still runs" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-inbox-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = drive(tmp.path(), answers(1), [.Type { text: "typed too late" }, .UntilIdle], plain_extras(tmp.path()))?
+        assert log.bodies.len() == 1 && log.bodies[0].contains("typed too late")
+    }
+}
+
+test "quitting doesn't wait for a stuck extension, and session_end hooks still run" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-quit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let t0 = std.sys.Clock.now()
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: .ExtCommand { cmd: "/hang", args: "" } }, .UntilToast { text: "reached" },
+        ], plain_extras(tmp.path()))?
+        assert std.sys.Clock.now() - t0 < 5_000_000_000
+        assert log.session.contains("at exit")
+    }
+}
+
+test "switching models resolves the key in the worker and keeps the old model when there is none" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-model-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:low")?
+        spec.api_key_env = "GIVEN_KEY"
+        let missing = spec.clone()
+        missing.api_key_env = "NOT_GIVEN"
+        let log = drive(tmp.path(), answers(1), [
+            .Do { cmd: .SwitchModel { spec: move spec, thinking: lvl } },
+            .Do { cmd: .SwitchModel { spec: move missing, thinking: .High } },
+            .Do { cmd: .RunTurn { text: "hi" } },
+            .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        let notices: Vec<str> = []
+        for m in log.msgs {
+            if m.1 is .StatusNotice { text } { notices.push(text.clone()) }
+        }
+        assert notices.len() == 2 && notices[0].contains("switched model") && notices[1].contains("no credentials")
+        assert log.session.contains("glm-5.4:low") && !log.session.contains("glm-5.4:high")
+    }
+}
+
+test "closing an extension's modal tells the extension" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-modal-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: .DismissExtModal { exts: ["demo"] } }, .UntilToast { text: "reached" },
+        ], plain_extras(tmp.path()))?
+        assert has_toast(log, "reached")
+    }
+}

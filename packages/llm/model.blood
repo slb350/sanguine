@@ -75,6 +75,9 @@ pub struct ModelSpec {
     pub extra_body_json: str = ""
     pub api_key_env: str = ""
     pub auth_mode: AuthMode = .ApiKey
+    /// Chat Completions only: send `reasoning_content` back with the turns it came from. Providers
+    /// with preserved thinking need it, and Kimi rejects a tool call without it.
+    pub replay_reasoning: bool = false
 }
 
 pub fn ModelSpec.qualified(s: ModelSpec) -> str {
@@ -82,12 +85,7 @@ pub fn ModelSpec.qualified(s: ModelSpec) -> str {
 }
 
 pub fn ModelSpec.supports_thinking(s: ModelSpec, lvl: ThinkingLevel) -> bool {
-    for t in s.thinking_levels {
-        if t == lvl {
-            return true
-        }
-    }
-    false
+    s.thinking_levels.contains(lvl)
 }
 
 @derive(Eq, Show)
@@ -106,6 +104,22 @@ priv fn all_thinking() -> Vec<ThinkingLevel> {
     [.Off, .Minimal, .Low, .Medium, .High, .XHigh, .Max]
 }
 
+/// Levels an OpenRouter model takes as far as its id tells: `off` is refused for Claude models that
+/// can't stop thinking.
+priv fn openrouter_thinking(id: str) -> Vec<ThinkingLevel> {
+    if !id.starts_with("anthropic/") {
+        return all_thinking()
+    }
+    // OpenRouter writes the version with a dot.
+    let bare = std.text.replace(id, ".", "-")[10..id.len()]
+    if is_adaptive_anthropic_model(bare) && !accepts_disabled_thinking(bare) { always_thinking() } else { all_thinking() }
+}
+
+/// Levels for models that reject turning reasoning off.
+priv fn always_thinking() -> Vec<ThinkingLevel> {
+    [.Low, .Medium, .High, .XHigh, .Max]
+}
+
 pub fn ModelRegistry.new() -> ModelRegistry {
     ModelRegistry { models: Map.new() }
 }
@@ -121,10 +135,6 @@ pub fn ModelRegistry.register_if_absent(mut r: ModelRegistry, move spec: ModelSp
     if r.models.get_cloned(key) is .None {
         r.models.insert(key, move spec)
     }
-}
-
-pub fn ModelRegistry.len(r: ModelRegistry) -> u64 {
-    r.models.len()
 }
 
 pub fn ModelRegistry.list_keys(r: ModelRegistry) -> Vec<str> {
@@ -146,7 +156,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: always_thinking(),
         api_key_env: "ANTHROPIC_API_KEY",
     })
     r.register(ModelSpec {
@@ -157,7 +167,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: always_thinking(),
         api_key_env: "ANTHROPIC_API_KEY",
     })
     r.register(ModelSpec {
@@ -166,16 +176,17 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         kind: .Anthropic,
         base_url: "https://api.anthropic.com",
         n_ctx: 1_000_000,
-        max_output_tokens: 64_000,
+        max_output_tokens: 128_000,
         supports_images: true,
         thinking_levels: all_thinking(),
         api_key_env: "ANTHROPIC_API_KEY",
     })
-    // OpenAI frontier models
+    // OpenAI frontier models. They refuse function tools together with a reasoning effort on Chat
+    // Completions, so they use the Responses API.
     r.register(ModelSpec {
         provider: "openai",
         id: "gpt-5.6-luna",
-        kind: .OpenAiChat,
+        kind: .OpenAiResponses,
         base_url: "https://api.openai.com/v1",
         n_ctx: 272_000,
         max_output_tokens: 128_000,
@@ -186,7 +197,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
     r.register(ModelSpec {
         provider: "openai",
         id: "gpt-5.6-sol",
-        kind: .OpenAiChat,
+        kind: .OpenAiResponses,
         base_url: "https://api.openai.com/v1",
         n_ctx: 272_000,
         max_output_tokens: 128_000,
@@ -197,7 +208,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
     r.register(ModelSpec {
         provider: "openai",
         id: "gpt-6-astra",
-        kind: .OpenAiChat,
+        kind: .OpenAiResponses,
         base_url: "https://api.openai.com/v1",
         n_ctx: 272_000,
         max_output_tokens: 128_000,
@@ -214,7 +225,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         n_ctx: 1_000_000,
         max_output_tokens: 128_000,
         supports_images: true,
-        thinking_levels: all_thinking(),
+        thinking_levels: always_thinking(),
         api_key_env: "OPENROUTER_API_KEY",
     })
     r.register(ModelSpec {
@@ -273,6 +284,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         supports_images: true,
         thinking_levels: [.Low, .High, .Max],
         api_key_env: "KIMI_API_KEY",
+        replay_reasoning: true,
     })
     r.register(ModelSpec {
         provider: "kimi-coding",
@@ -284,6 +296,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         supports_images: true,
         thinking_levels: [.Low, .High, .Max],
         api_key_env: "KIMI_API_KEY",
+        replay_reasoning: true,
     })
     r.register(ModelSpec {
         provider: "zai",
@@ -295,6 +308,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         supports_images: true,
         thinking_levels: [.Low, .High, .Max],
         api_key_env: "ZAI_API_KEY",
+        replay_reasoning: true,
     })
     r.register(ModelSpec {
         provider: "zai",
@@ -306,6 +320,7 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         supports_images: true,
         thinking_levels: [.Low, .High, .Max],
         api_key_env: "ZAI_API_KEY",
+        replay_reasoning: true,
     })
     r.register(ModelSpec {
         provider: "minimax",
@@ -318,43 +333,28 @@ pub fn ModelRegistry.with_builtins() -> ModelRegistry {
         thinking_levels: [.Off, .Low, .Medium, .High],
         api_key_env: "MINIMAX_API_KEY",
     })
-    // ChatGPT / Codex subscription OAuth profiles (PKCE via `sanguine auth login openai-codex`, Responses API)
-    r.register(ModelSpec {
-        provider: "openai-codex",
-        id: "gpt-5.3-codex",
-        kind: .OpenAiResponses,
-        base_url: "https://chatgpt.com/backend-api/codex",
-        n_ctx: 272_000,
-        max_output_tokens: 128_000,
-        supports_images: true,
-        thinking_levels: [.Low, .Medium, .High, .XHigh],
-        api_key_env: "",
-        auth_mode: .OAuth,
-    })
-    r.register(ModelSpec {
-        provider: "openai-codex",
-        id: "gpt-5.4",
-        kind: .OpenAiResponses,
-        base_url: "https://chatgpt.com/backend-api/codex",
-        n_ctx: 272_000,
-        max_output_tokens: 128_000,
-        supports_images: true,
-        thinking_levels: [.Low, .Medium, .High, .XHigh],
-        api_key_env: "",
-        auth_mode: .OAuth,
-    })
-    r
-}
-
-priv fn find_last_byte(s: str, target: u8) -> Option<u64> {
-    let i = s.len()
-    while i > 0 {
-        i -= 1
-        if s.byte(i) == target {
-            return .Some(i)
-        }
+    // ChatGPT sign-in models (PKCE via `sanguine auth login openai-codex`, Responses API).
+    // Context windows are Codex's defaults for ChatGPT accounts, which are below the API's.
+    for (id, n_ctx) in [
+        ("gpt-6.2-sol", 500_000u64),
+        ("gpt-6.3-astra", 272_000u64),
+        ("gpt-6.2-astra", 272_000u64),
+        ("gpt-6.1-terra", 500_000u64),
+    ] {
+        r.register(ModelSpec {
+            provider: "openai-codex",
+            id: id.clone(),
+            kind: .OpenAiResponses,
+            base_url: "https://chatgpt.com/backend-api/codex",
+            n_ctx,
+            max_output_tokens: 128_000,
+            supports_images: true,
+            thinking_levels: always_thinking(),
+            api_key_env: "",
+            auth_mode: .OAuth,
+        })
     }
-    .None
+    r
 }
 
 /// Fail-closed selector resolution: checks exact `provider/model` match first
@@ -380,7 +380,7 @@ pub fn ModelRegistry.resolve(r: ModelRegistry, raw: str) -> (ModelSpec, Thinking
         return (move spec, def_lvl)
     }
     // 2. Peel trailing `:thinking`
-    let .Some(colon_idx) = find_last_byte(trimmed, ':') else {
+    let .Ok(colon_idx) = (try std.text.rfind(trimmed, ":")) else {
         fail ModelError.UnknownModel { selector: trimmed }
     }
     let base: str = trimmed[0..colon_idx].clone()
@@ -397,6 +397,14 @@ pub fn ModelRegistry.resolve(r: ModelRegistry, raw: str) -> (ModelSpec, Thinking
     (move spec, lvl)
 }
 
+/// Applies what `[providers.<name>]` sets to one of its models.
+priv fn ProviderConfig.apply_to(pc: ProviderConfig, mut spec: ModelSpec) {
+    if pc.kind is .Some(kind) { spec.kind = kind }
+    if !pc.base_url.is_empty() { spec.base_url = pc.base_url.clone() }
+    if !pc.api_key_env.is_empty() { spec.api_key_env = pc.api_key_env.clone() }
+    if pc.replay_reasoning is .Some(replay) { spec.replay_reasoning = replay }
+}
+
 pub fn ModelRegistry.merge_config(mut r: ModelRegistry, cfg: SanguineConfig) {
     let prov_map: Map<str, ProviderConfig> = Map.new()
     for p in cfg.providers {
@@ -406,103 +414,55 @@ pub fn ModelRegistry.merge_config(mut r: ModelRegistry, cfg: SanguineConfig) {
     let keys = r.list_keys()
     for k in keys {
         let .Some(ex) = r.models.get_cloned(k) else { continue }
-        if prov_map.get_cloned(ex.provider) is .Some(pc) {
-            let updated = ex
-            if pc.kind is .Some(pk) {
-                updated.kind = pk
-            }
-            if !pc.base_url.is_empty() {
-                updated.base_url = pc.base_url.clone()
-            }
-            if !pc.api_key_env.is_empty() {
-                updated.api_key_env = pc.api_key_env.clone()
-            }
-            r.register(move updated)
+        if prov_map.get_view(ex.provider) is .Some(pc) {
+            pc.apply_to(mut ex)
+            r.register(move ex)
         }
     }
-    // 2. Apply [models.<selector>] overrides, inheriting existing built-in defaults where omitted
+    // 2. Apply [models.<selector>] overrides on top of the existing model or its provider's defaults
     for m in cfg.models {
         let slash = try m.selector.find("/")
         let .Ok(slash_idx) = slash else { continue }
         let prov_name: str = m.selector[0..slash_idx].clone()
-        let model_id: str = m.selector[slash_idx + 1..m.selector.len()].clone()
-        let existing = r.models.get_cloned(m.selector)
-        let prov_cfg = prov_map.get_cloned(prov_name)
-        let kind = match prov_cfg {
-            .Some(pc) => match pc.kind {
-                .Some(pk) => pk
-                .None => match existing {
-                    .Some(ex) => ex.kind
-                    .None => ProviderKind.LocalOpenAi
-                }
-            }
-            .None => match existing {
-                .Some(ex) => ex.kind
-                .None => ProviderKind.LocalOpenAi
-            }
+        let spec = match r.models.get_cloned(m.selector) {
+            .Some(ex) => ex
+            .None => r.new_model_defaults(prov_name)
         }
-        let base_url = match prov_cfg {
-            .Some(pc) => if !pc.base_url.is_empty() {
-                pc.base_url.clone()
-            } else {
-                match existing {
-                    .Some(ex) => ex.base_url.clone()
-                    .None => "http://127.0.0.1:8080/v1"
-                }
-            }
-            .None => match existing {
-                .Some(ex) => ex.base_url.clone()
-                .None => "http://127.0.0.1:8080/v1"
-            }
+        spec.provider = prov_name.clone()
+        spec.id = m.selector[slash_idx + 1..m.selector.len()].clone()
+        if prov_map.get_view(prov_name) is .Some(pc) {
+            pc.apply_to(mut spec)
         }
-        let api_key_env = match prov_cfg {
-            .Some(pc) => if !pc.api_key_env.is_empty() {
-                pc.api_key_env.clone()
-            } else {
-                match existing {
-                    .Some(ex) => ex.api_key_env.clone()
-                    .None => ""
-                }
-            }
-            .None => match existing {
-                .Some(ex) => ex.api_key_env.clone()
-                .None => ""
-            }
+        if m.n_ctx > 0 { spec.n_ctx = m.n_ctx }
+        if m.max_output_tokens > 0 { spec.max_output_tokens = m.max_output_tokens }
+        if m.supports_images is .Some(b) { spec.supports_images = b }
+        if !m.extra_body_json.is_empty() { spec.extra_body_json = m.extra_body_json.clone() }
+        r.register(move spec)
+    }
+}
+
+/// Starting point for a configured model the registry has never seen: a copy of a model from the
+/// same provider (transport, auth, thinking levels, limits), or a local OpenAI-compatible server
+/// when the provider itself is unknown.
+priv fn ModelRegistry.new_model_defaults(r: ModelRegistry, provider: str) -> ModelSpec {
+    let keys = r.list_keys()
+    keys.sort()
+    for k in keys {
+        if r.models.get_cloned(k) is .Some(sibling) && sibling.provider == provider {
+            sibling.extra_body_json = ""
+            return sibling
         }
-        let n_ctx = if m.n_ctx > 0 { m.n_ctx } else {
-            match existing { .Some(ex) => ex.n_ctx, .None => 128_000 }
-        }
-        let max_out = if m.max_output_tokens > 0 { m.max_output_tokens } else {
-            match existing { .Some(ex) => ex.max_output_tokens, .None => 32_768 }
-        }
-        let supports_images = match m.supports_images {
-            .Some(b) => b
-            .None => match existing { .Some(ex) => ex.supports_images, .None => true }
-        }
-        let extra = if !m.extra_body_json.is_empty() { m.extra_body_json.clone() } else {
-            match existing { .Some(ex) => ex.extra_body_json.clone(), .None => "" }
-        }
-        let thinking_levels = match existing {
-            .Some(ex) => ex.thinking_levels.clone()
-            .None => all_thinking()
-        }
-        let auth_mode = match existing {
-            .Some(ex) => ex.auth_mode
-            .None => AuthMode.ApiKey
-        }
-        r.register(ModelSpec {
-            provider: prov_name,
-            id: model_id,
-            kind,
-            base_url,
-            n_ctx,
-            max_output_tokens: max_out,
-            supports_images,
-            thinking_levels,
-            extra_body_json: extra,
-            api_key_env,
-            auth_mode,
-        })
+    }
+    ModelSpec {
+        provider: provider.clone(),
+        id: "",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:8080/v1",
+        n_ctx: 128_000,
+        max_output_tokens: 32_768,
+        supports_images: true,
+        thinking_levels: all_thinking(),
+        api_key_env: "",
     }
 }
 
@@ -514,35 +474,22 @@ pub fn ModelRegistry.merge_openrouter_catalog(mut r: ModelRegistry, raw_json: st
     while data.next_elem()? is .Some(item) {
         let id = item.field("id")?.as_str()?
         let key = "openrouter/${id}"
-        let existing = r.models.get_cloned(key)
-        let n_ctx = (try { item.field("context_length")?.as_u64()? }).ok() ?? (match existing {
-            .Some(ex) => ex.n_ctx
-            .None => 128_000
-        })
-        let top_max = (try { item.field("top_provider")?.field("max_completion_tokens")?.as_u64()? }).ok() ?? 0
-        let max_output = if top_max > 0 {
-            top_max
-        } else {
-            match existing {
-                .Some(ex) => ex.max_output_tokens
-                .None => 32_768
-            }
-        }
-        let supports_images = match existing {
-            .Some(ex) => ex.supports_images
-            .None => true
-        }
-        r.register(ModelSpec {
+        // What the catalog doesn't say, or says wrongly for a model Sanguine knows, stays as it was.
+        let spec = r.models.get_cloned(key) ?? ModelSpec {
             provider: "openrouter",
-            id,
+            id: id.clone(),
             kind: .OpenRouter,
-            base_url: match existing { .Some(ex) => ex.base_url.clone(), .None => "https://openrouter.ai/api/v1" },
-            n_ctx,
-            max_output_tokens: max_output,
-            supports_images,
-            thinking_levels: all_thinking(),
-            api_key_env: match existing { .Some(ex) => ex.api_key_env.clone(), .None => "OPENROUTER_API_KEY" },
-        })
+            base_url: "https://openrouter.ai/api/v1",
+            n_ctx: 128_000,
+            max_output_tokens: 32_768,
+            supports_images: true,
+            thinking_levels: openrouter_thinking(id),
+            api_key_env: "OPENROUTER_API_KEY",
+        }
+        if (try { item.field("context_length")?.as_u64()? }) is .Ok(n_ctx) { spec.n_ctx = n_ctx }
+        let top_max = (try { item.field("top_provider")?.field("max_completion_tokens")?.as_u64()? }).ok() ?? 0
+        if top_max > 0 { spec.max_output_tokens = top_max }
+        r.register(move spec)
         added += 1
     }
     added

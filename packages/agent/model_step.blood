@@ -1,0 +1,365 @@
+namespace sanguine.agent
+
+priv fn fire_post_request_quiet(selector: str, cancel: std.tasks.CancelToken) needs { sanguine.core.HookBus } {
+    let _ = sanguine.core.HookBus.fire(.PostRequest, "{\"model\":${std.json.encode(selector)}}", .Some(cancel))
+}
+
+priv fn collect_block_images(
+    session_id: str,
+    block: sanguine.core.ContentBlock,
+    mut images: Map<str, Vec<u8>>,
+) needs { sanguine.core.ArtifactStore } {
+    match block {
+        .Image { artifact_id, .. } => {
+            if !images.contains(artifact_id) {
+                let bytes_opt: Option<Vec<u8>> = try sanguine.core.ArtifactStore.get_bytes(session_id, artifact_id)
+                if bytes_opt is .Some(raw) {
+                    images.insert(artifact_id.clone(), move raw)
+                }
+            }
+        }
+        .ToolResult { content, .. } => {
+            for cb in content {
+                collect_block_images(session_id, cb, mut images)
+            }
+        }
+        _ => {}
+    }
+}
+
+priv fn hydrate_request_images(
+    session_id: str,
+    req: sanguine.llm.ChatRequest,
+) -> Map<str, Vec<u8>> needs { sanguine.core.ArtifactStore } {
+    let images: Map<str, Vec<u8>> = Map.new()
+    for m in req.messages {
+        for b in m.blocks {
+            collect_block_images(session_id, b, mut images)
+        }
+    }
+    images
+}
+
+priv fn build_stream_request(
+    sess: AgentSession,
+    req: sanguine.llm.ChatRequest,
+    images: Map<str, Vec<u8>>,
+) -> sanguine.llm.StreamRequest {
+    let headers: Vec<sanguine.llm.HttpHeader> = [
+        sanguine.llm.HttpHeader { name: "Content-Type", value: "application/json" },
+        sanguine.llm.HttpHeader { name: "Accept", value: "text/event-stream" },
+    ]
+    let base = sanguine.core.trim_trailing_slash(sess.model_spec.base_url)
+    match sess.model_spec.kind {
+        .Anthropic => {
+            if !sess.api_key.is_empty() {
+                headers.push(sanguine.llm.HttpHeader { name: "x-api-key", value: sess.api_key.clone() })
+            }
+            headers.push(sanguine.llm.HttpHeader { name: "anthropic-version", value: "2023-06-01" })
+            let url = if base.ends_with("/v1") { "${base}/messages" } else { "${base}/v1/messages" }
+            let body = sanguine.llm.anthropic_encode_request_with_images(
+                sess.model_spec,
+                sess.thinking,
+                req,
+                images,
+            )
+            sanguine.llm.StreamRequest { url, headers: move headers, body }
+        }
+        .OpenAiResponses => {
+            if !sess.api_key.is_empty() {
+                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
+                if sanguine.llm.extract_jwt_chatgpt_account_id(sess.api_key) is .Some(acct_id) {
+                    headers.push(sanguine.llm.HttpHeader { name: "chatgpt-account-id", value: acct_id })
+                }
+            }
+            headers.push(sanguine.llm.HttpHeader { name: "originator", value: "sanguine" })
+            let url = "${base}/responses"
+            let body = sanguine.llm.openai_responses_encode_request_with_images(
+                sess.model_spec,
+                sess.thinking,
+                req,
+                images,
+            )
+            sanguine.llm.StreamRequest { url, headers: move headers, body }
+        }
+        _ => {
+            if !sess.api_key.is_empty() {
+                headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer ${sess.api_key}" })
+            }
+            if sess.model_spec.kind == .OpenRouter {
+                headers.push(sanguine.llm.HttpHeader { name: "HTTP-Referer", value: "https://github.com/slb350/sanguine" })
+                headers.push(sanguine.llm.HttpHeader { name: "X-Title", value: "Sanguine" })
+            }
+            let url = "${base}/chat/completions"
+            let body = sanguine.llm.openai_chat_encode_request_with_images(
+                sess.model_spec,
+                sess.thinking,
+                req,
+                images,
+            )
+            sanguine.llm.StreamRequest { url, headers: move headers, body }
+        }
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DraftKind {
+    Text
+    Thinking
+    Redacted
+    Item
+    Tool
+}
+
+/// One content block being streamed. `body` holds text, thinking, redacted data, a provider item's
+/// JSON, or tool arguments; `sig` a thinking signature; `name` a tool name or provider item kind.
+priv struct DraftBlock {
+    priv kind: DraftKind
+    priv id: str
+    priv name: str
+    priv body: std.bytes.Bytes
+    priv sig: std.bytes.Bytes
+}
+
+/// A tool call ready to run. `problem` is set when it must be reported back instead.
+priv struct ToolRequest {
+    priv id: str
+    priv name: str
+    priv args_json: str
+    priv problem: Option<str>
+}
+
+/// Everything one response has produced so far, with blocks in the order they were streamed.
+priv struct StepDraft {
+    priv blocks: Vec<DraftBlock>
+    /// Whether the last block still accepts deltas.
+    priv open: bool
+    priv stop_reason: sanguine.core.StopReason
+    priv saw_done: bool
+    priv err_msg: Option<str>
+}
+
+priv enum StepResult {
+    Finished { blocks: Vec<sanguine.core.ContentBlock>, tool_requests: Vec<ToolRequest>, stop_reason: sanguine.core.StopReason }
+    Cancelled
+    Failed { message: str }
+}
+
+priv fn push_draft(mut d: StepDraft, kind: DraftKind, id: str, name: str, body: str) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(body)
+    d.blocks.push(DraftBlock { kind, id: id.clone(), name: name.clone(), body: move buf, sig: std.bytes.Bytes.new() })
+}
+
+/// Index of the open block of `kind`, starting a new one if the last block is something else.
+priv fn open_draft(mut d: StepDraft, kind: DraftKind) -> u64 {
+    if !d.open || d.blocks[d.blocks.len() - 1].kind != kind {
+        push_draft(mut d, kind, "", "", "")
+        d.open = true
+    }
+    d.blocks.len() - 1
+}
+
+priv fn apply_stream_event(
+    mut d: StepDraft,
+    move ev: sanguine.llm.StreamEvent,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) {
+    match move ev {
+        .TextDelta { text } => {
+            let i = open_draft(mut d, .Text)
+            d.blocks[i].body.push_str(text)
+            emit(out_events, .TextDelta { text })
+        }
+        .ThinkingDelta { text } => {
+            let i = open_draft(mut d, .Thinking)
+            d.blocks[i].body.push_str(text)
+            emit(out_events, .ThinkingDelta { text })
+        }
+        .ThinkingSignatureDelta { delta } => {
+            let i = open_draft(mut d, .Thinking)
+            d.blocks[i].sig.push_str(delta)
+        }
+        .RedactedThinking { data } => {
+            push_draft(mut d, .Redacted, "", "", data)
+        }
+        .OutputItem { kind, item_json } => {
+            push_draft(mut d, .Item, "", kind, item_json)
+        }
+        .BlockEnd => d.open = false
+        .ToolCallStart { id, name } => {
+            push_draft(mut d, .Tool, id, name, "")
+        }
+        .ToolCallArgsDelta { id, delta } => {
+            let at = d.blocks.len()
+            while at > 0 {
+                at -= 1
+                if d.blocks[at].kind == .Tool && (id.is_empty() || d.blocks[at].id == id) {
+                    d.blocks[at].body.push_str(delta)
+                    break
+                }
+            }
+        }
+        .Usage { usage } => {
+            emit(out_events, .TurnUsage { usage })
+        }
+        .Done { reason } => {
+            d.saw_done = true
+            d.stop_reason = reason
+        }
+        .Error { kind, message } => {
+            d.err_msg = .Some("${kind}: ${message}")
+        }
+    }
+}
+
+/// Turns streamed arguments into a runnable request, or one that explains why it can't run.
+priv fn tool_request(id: str, name: str, raw_args: str, cut_off: bool) -> ToolRequest {
+    let raw = raw_args.trim()
+    let parsed = try std.json.Value.parse(raw)
+    let is_object = match parsed {
+        .Ok(v) => v.is_object()
+        .Err(_) => raw.is_empty() && !cut_off
+    }
+    let problem: Option<str> = if is_object {
+        .None
+    } else if cut_off {
+        .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")
+    } else {
+        .Some("`$name` was not run: its arguments were not a JSON object.")
+    }
+    ToolRequest {
+        id: id.clone(),
+        name: name.clone(),
+        args_json: if is_object && !raw.is_empty() { raw.clone() } else { "{}" },
+        problem,
+    }
+}
+
+priv fn finish_step(move d: StepDraft, provider: str) -> StepResult {
+    let StepDraft { blocks: drafts, stop_reason, .. } = move d
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    let tool_requests: Vec<ToolRequest> = []
+    // What comes after the last call, such as a signature that belongs to it, doesn't complete it.
+    let last_call: u64 = 0
+    for i in 0..drafts.len() {
+        if drafts[i].kind is .Tool { last_call = i }
+    }
+    for i in 0..drafts.len() {
+        let b = drafts[i]
+        let body = b.body.to_str() ?? ""
+        match b.kind {
+            .Text => if !body.trim().is_empty() {
+                blocks.push(.Text { text: body })
+            }
+            .Thinking => {
+                let sig = b.sig.to_str() ?? ""
+                if !body.is_empty() || !sig.is_empty() {
+                    blocks.push(.Thinking { text: body, signature: if sig.is_empty() { .None } else { .Some(sig) } })
+                }
+            }
+            .Redacted => blocks.push(.RedactedThinking { data: body })
+            .Item => blocks.push(.ProviderItem { provider: provider.clone(), kind: b.name.clone(), item_json: body })
+            .Tool => {
+                let req = tool_request(b.id, b.name, body, stop_reason == .MaxTokens && i == last_call)
+                blocks.push(.ToolUse { id: req.id.clone(), name: req.name.clone(), args_json: req.args_json.clone() })
+                tool_requests.push(move req)
+            }
+        }
+    }
+    .Finished { blocks: move blocks, tool_requests: move tool_requests, stop_reason }
+}
+
+priv fn run_model_step(
+    sess: AgentSession,
+    req: sanguine.llm.ChatRequest,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> StepResult needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.tasks.Tasks,
+} {
+    let selector = sess.pinned_selector()
+    let pre = sanguine.core.HookBus.fire(.PreRequest, "{\"model\":${std.json.encode(selector)}}", .Some(cancel))
+    // PostRequest ALWAYS fires once PreRequest was invoked, including on deny, error, or cancel.
+    defer fire_post_request_quiet(selector, cancel)
+
+    // First, because a guard that was cut off denies the request.
+    if cancel.is_cancelled() {
+        return .Cancelled
+    }
+    if pre is .Deny { reason } {
+        return .Failed { message: "pre_request denied: $reason" }
+    }
+
+    // The images are in the encoded request now. Let go of them before the reply streams in.
+    let sreq = {
+        let images = if sess.model_spec.supports_images { hydrate_request_images(sess.id, req) } else { Map.new() }
+        build_stream_request(sess, req, images)
+    }
+    let kind = sess.model_spec.kind
+    let chunk_ch = std.sync.Channel.new<Vec<u8>>(64)
+    defer std.sync.Channel.release(move chunk_ch)
+    let chunk_sink = chunk_ch.sink()
+    defer std.sync.Sink.release(move chunk_sink)
+
+    let parser = sanguine.llm.SseParser.new()
+    let ant_dec = sanguine.llm.AnthropicStreamDecoder.new()
+    let oai_dec = sanguine.llm.OpenAiStreamDecoder.new()
+    let resp_dec = sanguine.llm.OpenAiResponsesStreamDecoder.new()
+    let draft = StepDraft {
+        blocks: [],
+        open: false,
+        stop_reason: .EndTurn,
+        saw_done: false,
+        err_msg: .None,
+    }
+    let transport_err: Option<sanguine.llm.TransportError> = .None
+
+    scope {
+        let producer = fork {
+            defer std.sync.Sink.close(chunk_sink)
+            sanguine.llm.LlmTransport.stream_into(sreq, cancel, chunk_sink)?
+        }
+        let more = true
+        while more {
+            let sse_events = match (try chunk_ch.recv()) {
+                .Ok(raw_chunk) => parser.feed(raw_chunk.view_of())
+                .Err(_) => {
+                    more = false
+                    parser.finish()
+                }
+            }
+            for sev in move sse_events {
+                let decoded = match kind {
+                    .Anthropic => ant_dec.feed(sev)
+                    .OpenAiResponses => resp_dec.feed(sev)
+                    _ => oai_dec.feed(sev)
+                }
+                for ev in move decoded {
+                    apply_stream_event(mut draft, move ev, out_events)
+                }
+            }
+        }
+        match std.tasks.Task.join(move producer) {
+            .Ok(_) => {}
+            .Err(te) => transport_err = .Some(te)
+        }
+    }
+
+    if cancel.is_cancelled() || (transport_err is .Some(.Cancelled)) {
+        return .Cancelled
+    }
+    if transport_err is .Some(te) {
+        return .Failed { message: redact_secret(std.text.show(te), sess.api_key) }
+    }
+    if draft.err_msg is .Some(em) {
+        return .Failed { message: redact_secret(em, sess.api_key) }
+    }
+    if !draft.saw_done {
+        return .Failed { message: "incomplete response stream (EOF before terminal event)" }
+    }
+    finish_step(move draft, sess.model_spec.provider)
+}

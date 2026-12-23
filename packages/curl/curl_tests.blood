@@ -213,7 +213,7 @@ test "curl Live rejects non-http protocols like file://" {
     }
 }
 
-test "curl post_json_response captures response headers including Mcp-Session-Id" {
+test "curl post captures response headers including Mcp-Session-Id" {
     provide { std.sys.Net.Live, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
         let listener = std.sys.Net.listen(loopback_addr(), std.sys.ListenOptions {})?
         defer close_fd_quiet(move listener)
@@ -227,11 +227,12 @@ test "curl post_json_response captures response headers including Mcp-Session-Id
                 let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-xyz-99\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
                 std.sys.Net.send(conn, resp)?
             }
-            let r_res = try sanguine.curl.post_json_response(
+            let r_res = try sanguine.curl.post(
                 "http://127.0.0.1:${port}/mcp",
                 [sanguine.llm.HttpHeader { name: "Accept", value: "application/json, text/event-stream" }],
                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}",
                 5_000,
+                .None,
             )
             let _ = std.tasks.Task.join(move srv)
             let r = match move r_res {

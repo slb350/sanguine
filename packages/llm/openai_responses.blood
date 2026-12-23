@@ -1,40 +1,95 @@
 namespace sanguine.llm
 
-/// Pure helper extracting `chatgpt_account_id` from an OpenAI OAuth JWT payload.
-pub fn extract_jwt_chatgpt_account_id(jwt: str) -> Option<str> {
-    let parts = jwt.split(".")
-    if parts.len() < 2 {
-        return .None
-    }
-    let raw_seg = std.bytes.of_str(parts[1])
-    let decoded = match (try std.enc.base64_decode_vec(raw_seg.view_of(), .UrlNoPad)).ok() {
-        .Some(b) => b
-        .None => match (try std.enc.base64_decode_vec(raw_seg.view_of(), .Url)).ok() {
-            .Some(b) => b
-            .None => return .None
-        }
-    }
-    let json = std.text.from_utf8_lossy(decoded.view_of())
-    let cur = std.json.Cursor.new(json)
-    if (try { cur.field("https://api.openai.com/auth")?.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
-        if !aid.is_empty() {
-            return .Some(aid)
-        }
-    }
-    if (try { cur.field("chatgpt_account_id")?.as_str()? }).ok() is .Some(aid) {
-        if !aid.is_empty() {
-            return .Some(aid)
-        }
-    }
-    .None
+priv fn push_input_text(mut out: std.bytes.Bytes, text: str) {
+    out.push_str("{\"type\":\"input_text\",\"text\":")
+    out.push_str(std.json.encode(text))
+    out.push_byte('}')
 }
 
-priv fn responses_media_mime(mt: sanguine.core.ImageMediaType) -> str {
-    match mt {
-        .Png => "image/png"
-        .Jpeg => "image/jpeg"
-        .Webp => "image/webp"
+/// Pushes user or tool-result content as Responses input parts: text, hydrated images, and a text
+/// placeholder for images whose bytes are not available.
+priv fn push_input_parts(
+    mut out: std.bytes.Bytes,
+    blocks: [sanguine.core.ContentBlock],
+    images: Map<str, Vec<u8>>,
+) {
+    let first = true
+    for b in blocks {
+        if b is .Image { media_type, artifact_id, .. } && images.get_view(artifact_id) is .Some(raw) {
+            begin_item(mut out, mut first)
+            out.push_str("{\"type\":\"input_image\",\"image_url\":")
+            out.push_str(std.json.encode(image_data_url(media_type, raw.view_of())))
+            out.push_byte('}')
+        } else if block_text(b) is .Some(text) {
+            begin_item(mut out, mut first)
+            push_input_text(mut out, text)
+        }
     }
+}
+
+priv fn replays_to(b: sanguine.core.ContentBlock, spec: ModelSpec, want_kind: str) -> bool {
+    match b {
+        .ProviderItem { provider, kind, .. } => provider == spec.provider && kind == want_kind
+        _ => false
+    }
+}
+
+/// Whether anything the model said or called follows from `from` on. A turn that was cut off can end
+/// in reasoning, and the API refuses a reasoning item without the item it led to.
+priv fn leads_somewhere(blocks: [sanguine.core.ContentBlock], from: u64, spec: ModelSpec) -> bool {
+    for i in from..blocks.len() {
+        let counts = match blocks[i] {
+            .Text { text } => !text.is_empty()
+            .ToolUse { .. } => true
+            .ProviderItem { provider, kind, .. } => provider == spec.provider && kind != "reasoning"
+            _ => false
+        }
+        if counts { break true }
+    } else {
+        false
+    }
+}
+
+/// Emits an assistant turn in its original block order. Items this provider produced go back
+/// verbatim; a text block directly followed by its own `message` item is sent only once.
+priv fn push_assistant_items(
+    mut out: std.bytes.Bytes,
+    mut first: bool,
+    blocks: [sanguine.core.ContentBlock],
+    spec: ModelSpec,
+) {
+    for i in 0..blocks.len() {
+        match blocks[i] {
+            .Text { text } => {
+                let has_item = i + 1 < blocks.len() && replays_to(blocks[i + 1], spec, "message")
+                if text.is_empty() || has_item { continue }
+                begin_item(mut out, mut first)
+                out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
+                out.push_str(std.json.encode(text))
+                out.push_str("}]}")
+            }
+            .ProviderItem { provider, kind, item_json } => {
+                if provider != spec.provider || (kind == "reasoning" && !leads_somewhere(blocks, i + 1, spec)) { continue }
+                begin_item(mut out, mut first)
+                out.push_str(item_json)
+            }
+            .ToolUse { id, name, args_json } => {
+                begin_item(mut out, mut first)
+                out.push_str("{\"type\":\"function_call\",\"call_id\":")
+                out.push_str(std.json.encode(id))
+                out.push_str(",\"name\":")
+                out.push_str(std.json.encode(name))
+                out.push_str(",\"arguments\":")
+                out.push_str(std.json.encode(sanitize_json_object(args_json)))
+                out.push_byte('}')
+            }
+            _ => {}
+        }
+    }
+}
+
+priv fn has_image(blocks: [sanguine.core.ContentBlock]) -> bool {
+    blocks.any({ b => b is .Image { .. } })
 }
 
 /// Encodes a `ChatRequest` into the OpenAI / ChatGPT Codex Responses wire JSON format
@@ -48,116 +103,48 @@ pub fn openai_responses_encode_request_with_images(
     let out = std.bytes.Bytes.new()
     out.push_str("{\"model\":")
     out.push_str(std.json.encode(spec.id))
-    out.push_str(",\"store\":false,\"stream\":true")
+    // Nothing is stored server-side, so reasoning has to come back encrypted and be replayed.
+    out.push_str(",\"store\":false,\"stream\":true,\"include\":[\"reasoning.encrypted_content\"]")
+    let extra = extra_body_members(spec)
+    if !extra.is_empty() {
+        out.push_byte(',')
+        out.push_str(extra)
+    }
     if !req.system.is_empty() {
         out.push_str(",\"instructions\":")
         out.push_str(std.json.encode(req.system))
     }
-    if thinking != .Off {
-        let eff = match thinking {
-            .Minimal | .Low => "low"
-            .Medium => "medium"
-            .High => "high"
-            .XHigh | .Max => "xhigh"
-            .Off => ""
-        }
-        if !eff.is_empty() {
-            out.push_str(",\"reasoning\":{\"effort\":")
-            out.push_str(std.json.encode(eff))
-            out.push_str(",\"summary\":\"auto\"}")
-        }
+    if adaptive_effort_str(thinking) is .Some(eff) && !extra.contains("\"reasoning\"") {
+        out.push_str(",\"reasoning\":{\"effort\":")
+        out.push_str(std.json.encode(eff))
+        out.push_str(",\"summary\":\"auto\"}")
     }
     out.push_str(",\"input\":[")
-    let first_item = true
+    let first = true
     for m in req.messages {
         match m.role {
             .System => continue
             .User => {
-                if !first_item { out.push_byte(',') }
-                first_item = false
+                begin_item(mut out, mut first)
                 out.push_str("{\"type\":\"message\",\"role\":\"user\",\"content\":[")
-                let first_c = true
-                for b in m.blocks {
-                    match b {
-                        .Text { text } => {
-                            if !first_c { out.push_byte(',') }
-                            first_c = false
-                            out.push_str("{\"type\":\"input_text\",\"text\":")
-                            out.push_str(std.json.encode(text))
-                            out.push_byte('}')
-                        }
-                        .Image { media_type, artifact_id, .. } => {
-                            if image_bytes.get_cloned(artifact_id) is .Some(raw) {
-                                if !first_c { out.push_byte(',') }
-                                first_c = false
-                                let b64 = std.enc.base64_str(raw.view_of(), .Standard)
-                                let uri = "data:${responses_media_mime(media_type)};base64,${b64}"
-                                out.push_str("{\"type\":\"input_image\",\"image_url\":")
-                                out.push_str(std.json.encode(uri))
-                                out.push_byte('}')
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+                push_input_parts(mut out, m.blocks.view_of(), image_bytes)
                 out.push_str("]}")
             }
-            .Assistant => {
-                let text_acc = std.bytes.Bytes.new()
-                for b in m.blocks {
-                    if b is .Text { text } {
-                        text_acc.push_str(text)
-                    }
-                }
-                let atext = text_acc.to_str() ?? ""
-                if !atext.is_empty() {
-                    if !first_item { out.push_byte(',') }
-                    first_item = false
-                    out.push_str("{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":")
-                    out.push_str(std.json.encode(atext))
-                    out.push_str("}]}")
-                }
-                for b in m.blocks {
-                    if b is .ToolUse { id, name, args_json } {
-                        if !first_item { out.push_byte(',') }
-                        first_item = false
-                        out.push_str("{\"type\":\"function_call\",\"call_id\":")
-                        out.push_str(std.json.encode(id))
-                        out.push_str(",\"name\":")
-                        out.push_str(std.json.encode(name))
-                        out.push_str(",\"arguments\":")
-                        out.push_str(std.json.encode(sanitize_json_object(args_json)))
-                        out.push_byte('}')
-                    }
-                }
-            }
+            .Assistant => push_assistant_items(mut out, mut first, m.blocks.view_of(), spec)
             .Tool => {
                 for b in m.blocks {
                     if b is .ToolResult { tool_use_id, content, .. } {
-                        if !first_item { out.push_byte(',') }
-                        first_item = false
-                        let text_out = std.bytes.Bytes.new()
-                        for cb in content {
-                            match cb {
-                                .Text { text } => {
-                                    if !text_out.is_empty() { text_out.push_byte('\n') }
-                                    text_out.push_str(text)
-                                }
-                                .ArtifactRef { artifact_id, preview, .. } => {
-                                    if !text_out.is_empty() { text_out.push_byte('\n') }
-                                    text_out.push_str("[artifact:${artifact_id}]\n${preview}")
-                                }
-                                .Image { artifact_id, width, height, .. } => {
-                                    if !text_out.is_empty() { text_out.push_byte('\n') }
-                                    text_out.push_str("[image:${artifact_id} ${width}x${height}]")
-                                }
-                                _ => {}
-                            }
-                        }
+                        begin_item(mut out, mut first)
                         out.push_str("{\"type\":\"function_call_output\",\"call_id\":")
                         out.push_str(std.json.encode(tool_use_id))
                         out.push_str(",\"output\":")
-                        out.push_str(std.json.encode(text_out.to_str() ?? ""))
+                        if has_image(content.view_of()) {
+                            out.push_byte('[')
+                            push_input_parts(mut out, content.view_of(), image_bytes)
+                            out.push_byte(']')
+                        } else {
+                            out.push_str(std.json.encode(flat_text(content.view_of(), "\n")))
+                        }
                         out.push_byte('}')
                     }
                 }
@@ -165,21 +152,7 @@ pub fn openai_responses_encode_request_with_images(
         }
     }
     out.push_byte(']')
-    if !req.tools.is_empty() {
-        out.push_str(",\"tools\":[")
-        for i in 0..req.tools.len() {
-            if i > 0 { out.push_byte(',') }
-            let t = req.tools[i]
-            out.push_str("{\"type\":\"function\",\"name\":")
-            out.push_str(std.json.encode(t.name))
-            out.push_str(",\"description\":")
-            out.push_str(std.json.encode(t.description))
-            out.push_str(",\"parameters\":")
-            out.push_str(sanitize_json_object(t.schema_json))
-            out.push_byte('}')
-        }
-        out.push_byte(']')
-    }
+    push_tools(mut out, req.tools.view_of(), "{\"type\":\"function\",", "parameters", "}")
     out.push_byte('}')
     out.to_str() ?? "{}"
 }
@@ -191,6 +164,23 @@ pub fn openai_responses_encode_request(
 ) -> str {
     let empty: Map<str, Vec<u8>> = Map.new()
     openai_responses_encode_request_with_images(spec, thinking, req, empty)
+}
+
+priv fn has_encrypted_reasoning(cur: std.json.Cursor) -> bool {
+    let enc = (try { cur.field("item")?.field("encrypted_content")?.as_str()? }).ok() ?? ""
+    !enc.is_empty()
+}
+
+priv fn push_response_usage(cur: std.json.Cursor, mut out: Vec<StreamEvent>) {
+    let usage_res = try { cur.field("response")?.field("usage")? }
+    let .Ok(u) = usage_res else { return }
+    let in_tok = (try { u.field("input_tokens")?.as_u64()? }).ok() ?? 0u64
+    let out_tok = (try { u.field("output_tokens")?.as_u64()? }).ok() ?? 0u64
+    let cached = (try { u.field("input_tokens_details")?.field("cached_tokens")?.as_u64()? }).ok() ?? 0u64
+    if in_tok > 0 || out_tok > 0 {
+        let written = (try { u.field("input_tokens_details")?.field("cache_write_tokens")?.as_u64()? }).ok() ?? 0u64
+        out.push(.Usage { usage: split_cached_usage(in_tok, out_tok, cached, written) })
+    }
 }
 
 pub struct OpenAiResponsesStreamDecoder {
@@ -240,28 +230,23 @@ pub fn OpenAiResponsesStreamDecoder.feed(
         }
     } else if typ == "response.output_item.done" {
         let item_type = (try { cur.field("item")?.field("type")?.as_str()? }).ok() ?? ""
-        if item_type == "function_call" {
-            let cid = (try { cur.field("item")?.field("call_id")?.as_str()? }).ok() ?? d.active_call_id.clone()
-            if !cid.is_empty() {
-                out.push(.ToolCallEnd { id: cid })
-            }
+        if item_type == "message" || (item_type == "reasoning" && has_encrypted_reasoning(cur)) {
+            let raw_item = (try { std.text.from_utf8_lossy(cur.field("item")?.raw()?) }).ok() ?? ""
+            out.push(if raw_item.is_empty() { .BlockEnd } else { .OutputItem { kind: item_type, item_json: raw_item } })
+        } else {
+            out.push(.BlockEnd)
         }
     } else if typ == "response.completed" || typ == "response.done" {
-        let in_tok = (try { cur.field("response")?.field("usage")?.field("input_tokens")?.as_u64()? }).ok() ?? 0u64
-        let out_tok = (try { cur.field("response")?.field("usage")?.field("output_tokens")?.as_u64()? }).ok() ?? 0u64
-        let cached = (try { cur.field("response")?.field("usage")?.field("input_tokens_details")?.field("cached_tokens")?.as_u64()? }).ok() ?? 0u64
-        if in_tok > 0 || out_tok > 0 {
-            out.push(.Usage {
-                usage: sanguine.core.TokenUsage {
-                    input_tokens: in_tok,
-                    output_tokens: out_tok,
-                    cache_read_tokens: cached,
-                    cache_write_tokens: 0u64,
-                },
-            })
-        }
-        let reason: sanguine.core.StopReason = if d.saw_tool_call { .ToolUse } else { .EndTurn }
-        out.push(.Done { reason })
+        push_response_usage(cur, mut out)
+        out.push(.Done { reason: if d.saw_tool_call { .ToolUse } else { .EndTurn } })
+    } else if typ == "response.incomplete" {
+        push_response_usage(cur, mut out)
+        let why = (try { cur.field("response")?.field("incomplete_details")?.field("reason")?.as_str()? }).ok() ?? "unknown"
+        out.push(match why {
+            "max_output_tokens" => .Done { reason: .MaxTokens }
+            "content_filter" => .Done { reason: .Refusal }
+            _ => .Error { kind: typ, message: "the server ended the response early ($why)" }
+        })
     } else if typ == "error" || typ == "response.failed" {
         let emsg = (try { cur.field("error")?.field("message")?.as_str()? }).ok()
             ?? ((try { cur.field("response")?.field("error")?.field("message")?.as_str()? }).ok() ?? "Responses stream error")

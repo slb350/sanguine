@@ -1,0 +1,149 @@
+namespace sanguine.agent
+
+/// What the model is told about a call that the user cancelled before it ran.
+priv const CANCELLED_CALL: str = "tool skipped: cancelled by user"
+
+priv fn tool_output_preview(out: sanguine.core.ToolOutput) -> str {
+    if out.diff_preview is .Some(dp) && !dp.trim().is_empty() {
+        let cut = dp.floor_char_boundary(360)
+        return dp[0..cut].clone()
+    }
+    let raw = out.first_text()
+    if !raw.is_empty() {
+        let cut = raw.floor_char_boundary(360)
+        return raw[0..cut].clone()
+    }
+    for b in out.blocks {
+        match b {
+            .Image { media_type, width, height, .. } => {
+                return "[image ${media_type.mime()} ${width}x${height}]"
+            }
+            .ArtifactRef { byte_len, preview, .. } => {
+                let cut = preview.floor_char_boundary(240)
+                return "[${byte_len} bytes offloaded] ${preview[0..cut]}"
+            }
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Tool output for the model. Blank text is dropped before it is recorded, because providers may
+/// refuse it and nothing already recorded can be changed.
+priv fn visible_blocks(move blocks: Vec<sanguine.core.ContentBlock>) -> Vec<sanguine.core.ContentBlock> {
+    blocks.retain({ b => !(b is .Text { text } && text.trim().is_empty()) })
+    output_blocks(blocks.view_of())
+}
+
+priv fn tool_result(id: str, text: str, is_error: bool) -> sanguine.core.ContentBlock {
+    .ToolResult { tool_use_id: id.clone(), content: [.Text { text: text.clone() }], is_error }
+}
+
+/// Resolves a `call_tool` request to the tool it names, so hooks, approvals, and the UI all see
+/// the real call and the dispatcher can't be used to get around them.
+priv fn unwrap_dispatch(move req: ToolRequest) -> ToolRequest {
+    if req.name != DISPATCH_TOOL || req.problem is .Some(_) {
+        return req
+    }
+    let cur = std.json.Cursor.new(req.args_json)
+    let name = (try { cur.field("name")?.as_str()? }).ok() ?? ""
+    if name.trim().is_empty() || name == DISPATCH_TOOL {
+        req.problem = .Some("`$DISPATCH_TOOL` was not run: `name` must be the name of another tool.")
+        return req
+    }
+    // Models sometimes send the nested arguments as a string of JSON.
+    let nested = match (try { cur.field("arguments")?.as_str()? }) {
+        .Ok(s) => s
+        .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
+    }
+    tool_request(req.id, name, nested, false)
+}
+
+/// Reports a call that will not run, both to the UI and to the model.
+priv fn refuse_call(
+    req: ToolRequest,
+    shown: str,
+    told: str,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) -> sanguine.core.ContentBlock {
+    emit(out_events, .ToolOutputDelta { id: req.id.clone(), chunk: shown.clone() })
+    emit(out_events, .ToolCallEnd { id: req.id.clone(), name: req.name.clone(), is_error: true, diff_preview: .None })
+    tool_result(req.id, told, true)
+}
+
+/// Runs one tool call through hooks, approval, and execution, and returns its result block.
+priv fn run_tool_call(
+    mut sess: AgentSession,
+    move raw_req: ToolRequest,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> sanguine.core.ContentBlock needs {
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let req = unwrap_dispatch(move raw_req)
+    follow_live_mode(mut sess, live_mode)
+    // What the UI shows and what the model is told, when the call won't run.
+    let refusal: Option<(str, str)> = match req.problem {
+        .Some(why) => .Some((why.clone(), why.clone()))
+        .None => match sanguine.core.HookBus.fire(
+            .ToolCall,
+            "{\"name\":${std.json.encode(req.name)},\"args\":${req.args_json}}",
+            .Some(cancel),
+        ) {
+            .Continue => .None
+            .RewriteArgs { args_json } => {
+                req.args_json = sanguine.llm.sanitize_json_object(args_json)
+                .None
+            }
+            .Deny { reason } => .Some(("denied by hook: $reason", "tool denied by hook: $reason"))
+        }
+    }
+    emit(out_events, .ToolCallStart { id: req.id.clone(), name: req.name.clone(), args_json: req.args_json.clone() })
+    // Before the hook's answer, because a guard that was cut off denies the call.
+    if cancel.is_cancelled() {
+        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
+    }
+    if refusal is .Some((shown, told)) {
+        return refuse_call(req, shown, told, out_events)
+    }
+
+    if sess.mode == .Manual && sanguine.core.ToolRunner.is_mutating(req.name) && !sess.session_approved_tools.contains(req.name) {
+        match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
+            .AllowOnce => {}
+            .AllowSession => {
+                let _ = sess.session_approved_tools.insert(req.name.clone())
+            }
+            .Deny { reason } => return refuse_call(req, reason, reason, out_events)
+        }
+    }
+    // Approval can take a while, and `write` or `edit` would not notice the cancel.
+    if cancel.is_cancelled() {
+        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
+    }
+
+    let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
+    let tool_out = match move exec_res {
+        .Ok(o) => move o
+        .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
+    }
+    let _ = sanguine.core.HookBus.fire(.ToolResult, "{\"name\":${std.json.encode(req.name)}}", .Some(cancel))
+    drain_hook_signals(mut sess, inbox, out_events, cancel)
+    let preview = tool_output_preview(tool_out)
+    if !preview.is_empty() {
+        emit(out_events, .ToolOutputDelta { id: req.id.clone(), chunk: preview })
+    }
+    emit(out_events, .ToolCallEnd {
+        id: req.id.clone(),
+        name: req.name.clone(),
+        is_error: tool_out.is_error,
+        diff_preview: tool_out.diff_preview.clone(),
+    })
+    .ToolResult { tool_use_id: req.id.clone(), content: visible_blocks(tool_out.blocks.clone()), is_error: tool_out.is_error }
+}

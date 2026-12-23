@@ -1,5 +1,10 @@
 namespace sanguine.tui
 
+/// The keys that answer a question right now: with text in the prompt, letters go there.
+priv fn answer_keys(s: AppState, keys: str) -> str {
+    if s.input.text().is_empty() { keys.clone() } else { "(clear the prompt to answer: $keys)" }
+}
+
 pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
     match s.overlay {
         .None => {}
@@ -63,19 +68,47 @@ pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
         }
         .RepoTrust => {
             tui.kit.panel(mut v, "repo_trust", "Repository Trust Approval Required") { mut v =>
-                v.text_untrusted("Repo:   ${sanitize_display_text(s.trust_repo_root)}")
-                v.text_untrusted("SHA256: ${sanitize_display_text(s.trust_repo_hash)}")
-                v.text_untrusted("Reason: ${sanitize_display_text(s.trust_repo_reason)}")
-                v.text("Allow repo-local extensions/MCP configs? [y] Trust & Save / [n/Esc] Skip")
+                let width = panel_columns(mut v)
+                for part in ["Repo:   ${s.trust_repo_root}", "SHA256: ${s.trust_repo_hash}", "Reason: ${s.trust_repo_reason}"] {
+                    for line in wrap_lines(sanitize_display_text(part), width) { v.text_untrusted(line) }
+                }
+                v.text("Allow the extensions and MCP servers in this repository to run?")
+                v.text(answer_keys(s, "[y] Trust & Save / [n/Esc] Skip"))
+                v.text("The hash covers the files these configs name, not what those load.")
             }
         }
     }
-    if s.pending_approval_tool is .Some(tname) {
+    if s.overlay != .RepoTrust && s.approval is .Some(q) {
         tui.kit.panel(mut v, "manual_gate", "Manual Mode Approval Required") { mut v =>
-            v.text_untrusted("Allow mutating tool `${tname}`? [y] once / [a] session / [n/Esc] deny")
-            if !s.pending_approval_args.is_empty() {
-                v.text_untrusted("args: ${s.pending_approval_args}")
-            }
+            let width = panel_columns(mut v)
+            for line in wrap_lines("Allow mutating tool `${q.tool}`?", width) { v.text_untrusted(line) }
+            v.text(answer_keys(s, "[y] once / [a] session / [n/Esc] deny"))
+            for line in wrap_lines(q.args, width) { v.text_untrusted(line) }
         }
     }
+}
+
+priv const WRAPPED_LINES: u64 = 6
+
+/// How much of a line fits a panel, which keeps a column free on either side.
+priv fn panel_columns(mut v: tui.View<UiMsg>) -> u64 {
+    let columns = v.width().to_u64()
+    if columns > 18 { columns - 2 } else { 16 }
+}
+
+/// `text` broken up to fit `width` columns. No character is wider than it is long in bytes. What
+/// doesn't fit in `WRAPPED_LINES` is counted: the user must not take the part they see for all there is.
+priv fn wrap_lines(text: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() && out.len() < WRAPPED_LINES {
+        let rest = text[at..text.len()]
+        let cut = rest.floor_char_boundary(std.num.min<u64>(rest.len(), width))
+        out.push(rest[0..cut].clone())
+        at += cut
+    }
+    if at < text.len() {
+        out.push("NOT SHOWN: ${text.len() - at} more bytes")
+    }
+    out
 }

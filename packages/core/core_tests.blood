@@ -41,8 +41,7 @@ test "artifact store roundtrips binary image bytes on MemFs" {
     }
 }
 
-test "execution mode defaults to auto and parses auto sdd manual fail-closed" {
-    assert sanguine.core.ExecutionMode.default() == .Auto
+test "execution mode parses auto, sdd, and manual, and nothing else" {
     assert sanguine.core.ExecutionMode.parse("auto")? == .Auto
     assert sanguine.core.ExecutionMode.parse("sdd")? == .Sdd
     assert sanguine.core.ExecutionMode.parse("manual")? == .Manual

@@ -1,0 +1,345 @@
+namespace sanguine.ext
+
+@derive(Eq, Show)
+pub struct UiEventPayload {
+    pub ext_name: str
+    pub id: str
+    pub kind: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub enum HostCallback {
+    SetWidget { update: WidgetUpdate }
+    Toast { ext: str, text: str }
+}
+
+/// Everything extensions send the host outside a direct reply. UI callbacks go straight to `ui`
+/// when a front end has attached a sink, so widgets update while a tool is still running;
+/// otherwise they queue in `callbacks`. Session signals always queue for the turn loop.
+priv struct HostOutbox {
+    /// Extensions with a `tool_renderer` widget up.
+    priv renderers: Vec<str>
+    priv callbacks: Vec<HostCallback>
+    priv signals: Vec<QueuedSignal>
+    priv ui: Vec<std.sync.Sink<HostCallback>>
+}
+
+priv struct QueuedSignal {
+    priv ext: str
+    priv sig: sanguine.core.ExtensionSignal
+    /// A prompt that may have come out of work the user cancelled.
+    priv unsure: bool
+}
+
+priv fn new_outbox() -> HostOutbox {
+    HostOutbox { renderers: [], callbacks: [], signals: [], ui: [] }
+}
+
+priv fn push_ui(mut out: HostOutbox, move cb: HostCallback) {
+    if out.ui.is_empty() {
+        out.callbacks.push(move cb)
+    } else {
+        let _ = out.ui[0].send(move cb)
+    }
+}
+
+/// Decides about the prompts from `ext` that may have come out of cancelled work. `ended` says that
+/// they have; otherwise the extension has moved on to something else, and they count.
+priv fn settle_prompts(mut out: HostOutbox, ext: str, ended: bool) {
+    if ended {
+        drop_prompts(mut out, ext, true)
+        return
+    }
+    for s in mut out.signals {
+        if s.ext == ext { s.unsure = false }
+    }
+}
+
+/// Forgets the prompts from `ext`, or only those marked `unsure`, and says so.
+priv fn drop_prompts(mut out: HostOutbox, ext: str, only_unsure: bool) {
+    let before = out.signals.len()
+    out.signals.retain({ s => s.ext != ext || s.sig is .AppendState { .. } || (only_unsure && !s.unsure) })
+    if out.signals.len() < before {
+        push_ui(mut out, .Toast { ext: ext.clone(), text: "dropped a prompt that came out of cancelled work" })
+    }
+}
+
+/// Handles what `e` has sent and moves its traffic along, without waiting. Returns whether there may
+/// be more.
+priv fn hear(mut e: LiveExtension, mut out: HostOutbox) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let got = e.proc.poll(now)
+    for h in got.msgs {
+        handle_child_message(mut e.proc, h.msg, false, h.unsure, mut out)
+        if h.msg is .Response { .. } { settle_prompts(mut out, e.manifest.name, h.ended) }
+    }
+    // An extension that never answers a cancelled call has had its time.
+    if !e.proc.cancel_pending(now) { settle_prompts(mut out, e.manifest.name, true) }
+    if e.proc.take_dropped() {
+        push_ui(mut out, .Toast { ext: e.manifest.name.clone(), text: "dropped a message over the ${EXT_MAX_FRAME_BYTES}-byte limit" })
+    }
+    got.moved
+}
+
+/// Takes down `tool_renderer` widgets once their tool is done. Sent the same way as the widgets
+/// themselves, so an update that is still on its way can't end up under the next tool.
+priv fn clear_renderers(mut out: HostOutbox) {
+    for ext in std.mem.replace(mut out.renderers, []) {
+        push_ui(mut out, .SetWidget { update: WidgetUpdate { ext: ext.clone(), slot: .ToolRenderer, node: .None } })
+    }
+}
+
+/// Which tool of an extension or MCP server a name in the model's tool list stands for.
+priv struct ToolRoute {
+    priv exposed_name: str
+    priv raw_name: str
+}
+
+priv fn find_route(routes: [ToolRoute], exposed_name: str) -> Option<str> {
+    for rt in routes {
+        if rt.exposed_name == exposed_name { break .Some(rt.raw_name.clone()) }
+    } else {
+        .None
+    }
+}
+
+/// The name a tool goes by towards the model: `<prefix>__<owner>__<tool>` in the characters and
+/// length providers accept. Owners whose tools could be mistaken for another's (`a__b` + `c` against
+/// `a` + `b__c`) always get a digest of the originals added, whichever order they load in. So do
+/// names that are too long, or that match one of the same owner's in `existing`.
+priv fn sanitize_tool_identifier(prefix: str, owner: str, raw_name: str, existing: [ToolRoute]) -> str {
+    let clean_owner = sanguine.core.identifier_chars(owner)
+    let plain = "${prefix}__${clean_owner}__${sanguine.core.identifier_chars(raw_name)}"
+    let ambiguous = clean_owner != owner || owner.contains("__") || owner.ends_with("_") || raw_name.starts_with("_")
+    let taken = existing.any({ e => e.exposed_name == plain })
+    if !ambiguous && !taken && plain.len() <= 64 {
+        return plain
+    }
+    let digest = std.enc.hex_32(std.crypto.sha256("${owner}\n${raw_name}"))
+    let head_len = std.num.min<u64>(plain.len(), 55u64)
+    "${plain[0..head_len]}_${digest[0..8]}"
+}
+
+/// How a kind of tool owner names and describes its tools.
+priv struct ToolDialect {
+    priv prefix: str
+    priv schema_key: str
+    priv no_description: str
+    /// Whether a tool that calls itself read-only is believed, which exempts it from approval. The
+    /// user installed their extensions; MCP servers can be anyone's.
+    priv trusts_read_only: bool
+}
+
+/// Adds the tools in the list `items` to `tools` and `routes`, under names no other tool has.
+/// Providers only accept schemas that describe an object, so anything else is replaced and reported.
+priv fn register_tools(
+    dialect: ToolDialect,
+    owner: str,
+    items: std.json.Value,
+    mut tools: Vec<sanguine.core.ToolSpec>,
+    mut routes: Vec<ToolRoute>,
+    mut warnings: Vec<str>,
+) {
+    let .List { items: list } = items else { return }
+    for item in list.view_of() {
+        let raw_name = sanguine.core.json_str(item, "name") ?? ""
+        if raw_name.is_empty() || routes.any({ rt => rt.raw_name == raw_name }) { continue }
+        let schema_json = "{\"type\":\"object\"}"
+        if item.get_view(dialect.schema_key) is .Some(schema) {
+            if sanguine.core.json_str(schema, "type") == .Some("object") {
+                schema_json = std.json.encode(schema)
+            } else {
+                warnings.push("`$owner`: ignored the schema of tool `$raw_name`, which is not `{\"type\": \"object\", ...}`")
+            }
+        }
+        let read_only = dialect.trusts_read_only && item.get_view("mutating") is .Some(m) && m is .Bool { value: false }
+        let exposed = sanitize_tool_identifier(dialect.prefix, owner, raw_name, routes.view_of())
+        tools.push(sanguine.core.ToolSpec {
+            name: exposed.clone(),
+            description: sanguine.core.json_str(item, "description") ?? dialect.no_description.clone(),
+            schema_json,
+            mutating: !read_only,
+        })
+        routes.push(ToolRoute { exposed_name: exposed, raw_name })
+    }
+}
+
+priv const NOTIFICATION_METHODS: [str; 5] = ["ui.set_widget", "ui.toast", "session.append_state", "host.steer", "host.follow_up"]
+
+priv fn handle_child_notification(
+    ext_name: str,
+    method: str,
+    params_json: Option<str>,
+    unsure: bool,
+    mut out: HostOutbox,
+) {
+    let .Ok(params) = (try std.json.Value.parse(params_json ?? "{}")) else { return }
+    let text = sanguine.core.json_str(params, "text") ?? ""
+    match method {
+        "ui.set_widget" => if WidgetSlot.parse(sanguine.core.json_str(params, "slot") ?? "") is .Some(slot) {
+            let node: Option<WidgetNode> = match params.get_view("node") {
+                .Some(n) => parse_widget_node(n)
+                .None => .None
+            }
+            if slot == .ToolRenderer && node is .Some(_) && !out.renderers.contains(ext_name) {
+                out.renderers.push(ext_name.clone())
+            }
+            push_ui(mut out, .SetWidget { update: WidgetUpdate { ext: ext_name.clone(), slot, node } })
+        }
+        "ui.toast" => if !text.is_empty() {
+            push_ui(mut out, .Toast { ext: ext_name.clone(), text })
+        }
+        "session.append_state" => if sanguine.core.json_str(params, "state_json") is .Some(state_json) {
+            out.signals.push(QueuedSignal { ext: ext_name.clone(), sig: .AppendState { ext: ext_name.clone(), state_json }, unsure: false })
+        }
+        "host.steer" => if !text.trim().is_empty() {
+            out.signals.push(QueuedSignal { ext: ext_name.clone(), sig: .Steer { text }, unsure })
+        }
+        "host.follow_up" => if !text.trim().is_empty() {
+            out.signals.push(QueuedSignal { ext: ext_name.clone(), sig: .FollowUp { text }, unsure })
+        }
+        _ => {}
+    }
+}
+
+/// Handles anything an extension sends that isn't the reply being waited for.
+priv fn handle_child_message(mut proc: RpcProc, msg: jsonrpc.Message, in_hook: bool, unsure: bool, mut out: HostOutbox) {
+    let ext_name = proc.name.clone()
+    match msg {
+        .Notification { notification } => handle_child_notification(ext_name, notification.method, notification.params, unsure, mut out)
+        .Request { request } => {
+            if NOTIFICATION_METHODS.any({ m => m == request.method }) {
+                handle_child_notification(ext_name, request.method, request.params, unsure, mut out)
+                proc.reply_ok(request.id, "{\"ok\":true}")
+            } else if request.method != "host.run_tool" {
+                proc.reply_err(request.id, -32601i32, "unknown host method: ${request.method}")
+            } else if in_hook {
+                proc.reply_err(request.id, -32001i32, "Re-entrancy blocked: host.run_tool cannot be invoked inside an active hook")
+            } else {
+                proc.reply_err(request.id, -32601i32, "host.run_tool not enabled in this context")
+            }
+        }
+        // A late reply to a call that was cancelled.
+        .Response { .. } => {}
+    }
+}
+
+priv fn parse_init_tools_and_commands(
+    ext_name: str,
+    raw_result: str,
+    manifest_cmds: [str],
+    mut warnings: Vec<str>,
+) -> (Vec<sanguine.core.ToolSpec>, Vec<ToolRoute>, Vec<str>) {
+    let tools: Vec<sanguine.core.ToolSpec> = []
+    let routes: Vec<ToolRoute> = []
+    let cmds = manifest_cmds.to_vec()
+    if (try std.json.Value.parse(raw_result)) is .Ok(init) {
+        if init.get_view("tools") is .Some(items) {
+            let dialect = ToolDialect { prefix: "ext", schema_key: "schema", no_description: "Extension tool", trusts_read_only: true }
+            register_tools(dialect, ext_name, items, mut tools, mut routes, mut warnings)
+        }
+        if init.get_view("commands") is .Some(list) && list is .List { items } {
+            for it in items.view_of() {
+                if it is .Str { value: c } && !cmds.contains(c) { cmds.push(c.clone()) }
+            }
+        }
+    }
+    (move tools, move routes, move cmds)
+}
+
+/// Waits up to `wait_ns` for the reply to `call` and handles whatever else the extension sends in
+/// that time. Returns `.None` while the reply is still to come.
+priv fn attend(
+    mut proc: RpcProc,
+    mut call: RpcCall,
+    mut out: HostOutbox,
+    cancel: Option<std.tasks.CancelToken>,
+    wait_ns: u64,
+) -> Option<Result<str, RpcTransportError>> needs { std.sys.Clock, std.tasks.Tasks } {
+    match (try proc.step(mut call, cancel, wait_ns)) {
+        .Ok(.None) => .None
+        .Ok(.Some(.Reply { raw })) => {
+            settle_prompts(mut out, proc.name, false)
+            .Some(.Ok(raw))
+        }
+        .Ok(.Some(.Refused { code, message })) => .Some(.Err(.Protocol { message: "`${proc.name}` error $code: $message" }))
+        .Ok(.Some(.Other { msg })) => {
+            if msg is .Response { .. } { settle_prompts(mut out, proc.name, proc.last_ended) }
+            handle_child_message(mut proc, msg, call.method == "hook.fire", proc.last_unsure, mut out)
+            .None
+        }
+        .Err(e) => .Some(.Err(e))
+    }
+}
+
+/// Runs one call to its end. When `cancel` fires, the extension is told with `$$/cancelRequest` and
+/// stays loaded, so `Esc` never costs the user a working extension. Quitting does the same to calls
+/// that take no token.
+priv fn call_rpc(
+    mut proc: RpcProc,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+    mut out: HostOutbox,
+    cancel: Option<std.tasks.CancelToken>,
+) -> str needs { std.sys.Clock, std.tasks.Tasks } fails { RpcTransportError } {
+    if call_cancelled(cancel) {
+        fail RpcTransportError.Cancelled { message: "`${proc.name}` `$method` cancelled: $NEVER_STARTED" }
+    }
+    let call = proc.start_call(method, params_json, timeout_ms)?
+    let res = loop {
+        if attend(mut proc, mut call, mut out, cancel, CANCEL_POLL_NS) is .Some(r) { break move r }
+    }
+    match move res {
+        .Err(.Cancelled { message }) => {
+            drop_prompts(mut out, proc.name, false)
+            let fate = proc.abandon(call, true, "$$/cancelRequest", "{\"id\":${call.id}}")
+            fail RpcTransportError.Cancelled { message: "$message: $fate" }
+        }
+        .Err(.Timeout { message }) => {
+            if !proc.alive { fail RpcTransportError.Timeout { message: message.clone() } }
+            let fate = proc.abandon(call, false, "$$/cancelRequest", "{\"id\":${call.id}}")
+            fail RpcTransportError.Timeout { message: "$message: $fate" }
+        }
+        .Ok(raw) => raw
+        .Err(e) => fail e.clone()
+    }
+}
+
+/// Waits for the replies to `calls`, where `calls[i]` was sent to `exts[i]`. All of them are heard
+/// meanwhile, so a slow one doesn't use up the time of the others. Calls that are cancelled or time
+/// out stay open.
+priv fn await_group(
+    mut exts: Vec<LiveExtension>,
+    move calls: Vec<Option<RpcCall>>,
+    mut out: HostOutbox,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Vec<Option<Result<str, RpcTransportError>>> needs { std.sys.Clock, std.tasks.Tasks } {
+    let results: Vec<Option<Result<str, RpcTransportError>>> = []
+    let open: u64 = 0
+    for c in calls {
+        results.push(.None)
+        if c is .Some(_) { open += 1 }
+    }
+    while open > 0 {
+        let wait_ns = if open == 1 { CANCEL_POLL_NS } else { GROUP_POLL_NS }
+        for i in 0..exts.len() {
+            let .Some(call) = calls[i].clone() else { continue }
+            let got = attend(mut exts[i].proc, mut call, mut out, cancel, wait_ns)
+            if got is .None {
+                calls[i] = .Some(call)
+                continue
+            }
+            match got {
+                .Some(.Err(.Cancelled { .. })) => exts[i].proc.leave(call, true)
+                .Some(.Err(.Timeout { .. })) => exts[i].proc.leave(call, false)
+                _ => {}
+            }
+            calls[i] = .None
+            results[i] = move got
+            open -= 1
+        }
+    }
+    results
+}

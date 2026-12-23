@@ -123,14 +123,19 @@ static void drain_multi_info(SanguineCurlHandle *h) {
     }
 }
 
+/* Bits of `flags`, mirrored in curl.blood. */
+#define SANGUINE_POST 1
+#define SANGUINE_NO_PROXY 2
+
 uint64_t sanguine_curl_open(
     const uint8_t *url_ptr, size_t url_len,
-    uint8_t is_post,
+    uint8_t flags,
     const uint8_t *hdr_ptr, size_t hdr_len,
     const uint8_t *body_ptr, size_t body_len,
     uint64_t total_timeout_ms,
     uint64_t idle_timeout_ms
 ) {
+    int is_post = (flags & SANGUINE_POST) != 0;
     pthread_once(&g_curl_init_once, init_curl_global);
 
     if (!url_ptr || url_len == 0 || url_len > 65536) return 0;
@@ -178,6 +183,10 @@ uint64_t sanguine_curl_open(
     curl_easy_setopt(h->easy, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_2TLS);
     curl_easy_setopt(h->easy, CURLOPT_FOLLOWLOCATION, 0L);
     curl_easy_setopt(h->easy, CURLOPT_CONNECTTIMEOUT_MS, 15000L);
+    if (flags & SANGUINE_NO_PROXY) {
+        /* An empty string also overrides `http_proxy` and friends. */
+        curl_easy_setopt(h->easy, CURLOPT_PROXY, "");
+    }
     if (total_timeout_ms > 0) {
         long tms = total_timeout_ms > (uint64_t)0x7fffffff ? (long)0x7fffffff : (long)total_timeout_ms;
         curl_easy_setopt(h->easy, CURLOPT_TIMEOUT_MS, tms);

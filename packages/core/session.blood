@@ -1,5 +1,13 @@
 namespace sanguine.core
 
+/// One piece of context the model has been given (`agents_md`, `mode`, `tool:<name>`, ...) and a
+/// digest of the version it saw. An empty digest means the model was told it no longer applies.
+@derive(Eq, Show, std.Json)
+pub struct ContextPart {
+    pub key: str
+    pub digest: str
+}
+
 @derive(Eq, Show, std.Json)
 pub enum EntryKind {
     Message { msg: Message }
@@ -10,6 +18,10 @@ pub enum EntryKind {
     CompactionCheckpoint { compacted_up_to_id: str, summary: str, state_json: str }
     ExtensionState { ext: str, state_json: str }
     Meta { key: str, value: str }
+    /// The exact `system` text and `tools` sent from here on. Never edited while the branch lives.
+    PromptPrefix { system: str, tools: Vec<ToolSpec>, parts: Vec<ContextPart> }
+    /// A later change to that context, sent to the model as a message at this point.
+    ContextUpdate { text: str, parts: Vec<ContextPart> }
 }
 
 @derive(Eq, Show, std.Json)
@@ -31,22 +43,10 @@ pub struct SessionTree {
     priv next_seq: u64
 }
 
-priv fn hex_nibble(n: u64) -> u8 {
-    let d = (n & 15).to_u8()
-    if d < 10 { '0' + d } else { 'a' + (d - 10) }
-}
-
 priv fn format_id(seq: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(8)
-    b.push_byte(hex_nibble(seq >> 28))
-    b.push_byte(hex_nibble(seq >> 24))
-    b.push_byte(hex_nibble(seq >> 20))
-    b.push_byte(hex_nibble(seq >> 16))
-    b.push_byte(hex_nibble(seq >> 12))
-    b.push_byte(hex_nibble(seq >> 8))
-    b.push_byte(hex_nibble(seq >> 4))
-    b.push_byte(hex_nibble(seq))
-    b.to_str() ?? "00000000"
+    let id = ""
+    std.text.push_hex_u64(mut id, seq & 0xffff_ffff, 8)
+    id
 }
 
 pub fn SessionTree.new() -> SessionTree {
@@ -59,10 +59,6 @@ pub fn SessionTree.new() -> SessionTree {
 
 pub fn SessionTree.len(t: SessionTree) -> u64 {
     t.entries.len()
-}
-
-pub fn SessionTree.is_empty(t: SessionTree) -> bool {
-    t.entries.is_empty()
 }
 
 pub fn SessionTree.last_id(t: SessionTree) -> Option<str> {
@@ -112,48 +108,34 @@ pub fn SessionTree.insert_existing(mut t: SessionTree, move entry: SessionEntry)
     }
 }
 
+/// Entries from the root to `leaf_id`, oldest first.
 pub fn SessionTree.branch_path(t: SessionTree, leaf_id: str) -> Vec<SessionEntry> fails { NotFound } {
     if !t.index.contains(leaf_id) {
         fail NotFound {}
     }
-    let rev: Vec<SessionEntry> = []
-    let visited: Map<str, bool> = Map.new()
+    let path: Vec<SessionEntry> = []
+    let visited: Set<str> = Set.new()
     let cur: Option<str> = .Some(leaf_id.clone())
-    while cur is .Some(cid) {
-        if visited.contains(cid) {
-            break
-        }
-        visited.insert(cid.clone(), true)
-        let .Some(idx) = t.index.lookup(cid) else { break }
-        let .Some(entry) = t.entries.get_cloned(idx) else { break }
-        let next_parent = entry.parent_id.clone()
-        rev.push(move entry)
-        cur = move next_parent
+    while cur is .Some(id) {
+        // A damaged file could make an entry its own ancestor.
+        if !visited.insert(id.clone()) { break }
+        let .Some(entry) = t.get_entry(id) else { break }
+        cur = entry.parent_id.clone()
+        path.push(move entry)
     }
-    let out: Vec<SessionEntry> = Vec.with_capacity(rev.len())
-    let i = rev.len()
-    while i > 0 {
-        i -= 1
-        let .Some(item) = rev.get_cloned(i) else { break }
-        out.push(move item)
-    }
-    out
-}
-
-pub fn SessionTree.children_of(t: SessionTree, parent_id: Option<str>) -> Vec<SessionEntry> {
-    let out: Vec<SessionEntry> = []
-    for e in t.entries {
-        if e.parent_id == parent_id {
-            out.push(e.clone())
-        }
-    }
-    out
+    path.reverse()
+    path
 }
 
 pub fn SessionTree.to_jsonl(t: SessionTree) -> str {
+    t.to_jsonl_from(0)
+}
+
+/// The lines for the entries from index `first` on.
+pub fn SessionTree.to_jsonl_from(t: SessionTree, first: u64) -> str {
     let out = std.bytes.Bytes.new()
-    for e in t.entries {
-        out.push_str(std.json.encode(e))
+    for i in first..t.entries.len() {
+        out.push_str(std.json.encode(t.entries[i]))
         out.push_byte('\n')
     }
     out.to_str() ?? ""

@@ -1,0 +1,126 @@
+namespace sanguine.ext
+
+/// How much of either end of an oversized frame is looked at to tell whose reply it was.
+priv const FRAME_END_BYTES: u64 = 4_096
+
+/// The id that a frame ends with, after a result or error.
+priv fn trailing_id(tail: str) -> Option<i64> {
+    let packed = std.text.replace(std.text.replace(tail, " ", ""), "\r", "")
+    (try {
+        let body = std.text.strip_suffix(std.text.replace(packed, ",\"jsonrpc\":\"2.0\"}", "}"), "}")?
+        let at = std.text.rfind(body, ",\"id\":")?
+        std.text.parse_i64(body[at + 6..body.len()])?
+    }).ok()
+}
+
+/// The request that an oversized frame answers, judging by its two ends, or `.None` when it is a
+/// request or notification. `latest` stands in for an id that can't be made out.
+priv fn reply_id_in(head: str, tail: str, latest: i64) -> Option<i64> {
+    let id = trailing_id(tail) ?? latest
+    let at: u64 = 0
+    loop {
+        // Every key up to `result`, `error`, `method`, or `params` has a plain value.
+        let .Some(open) = std.text.find_byte_from(head, at, { b => b == '"' }) else { return .Some(id) }
+        let .Some(shut) = std.text.find_byte_from(head, open + 1, { b => b == '"' }) else { return .Some(id) }
+        let .Some(colon) = std.text.find_byte_from(head, shut + 1, { b => b != ' ' }) else { return .Some(id) }
+        match head[open + 1..shut] {
+            "result" | "error" => return .Some(id)
+            "method" | "params" => return .None
+            _ => {}
+        }
+        let .Some(value) = std.text.find_byte_from(head, colon + 1, { b => b != ' ' }) else { return .Some(id) }
+        if head.byte(value) == '"' {
+            let .Some(end) = std.text.find_byte_from(head, value + 1, { b => b == '"' }) else { return .Some(id) }
+            at = end + 1
+        } else {
+            let .Some(end) = std.text.find_byte_from(head, value, { b => b == ',' || b == '}' }) else { return .Some(id) }
+            if head[open + 1..shut] == "id" {
+                let n: Option<i64> = try std.text.parse_i64(head[value..end].trim())
+                id = n ?? id
+            }
+            at = end
+        }
+    }
+}
+
+/// Call after appending to `stdout_buf`. A frame over the limit is dropped up to its newline, over
+/// as many reads as that takes, so the stream stays in step and the child stays loaded. If it was a
+/// reply, an error takes its place, which fails the call it belongs to and no other.
+pub fn RpcProc.drop_oversized(mut p: RpcProc) {
+    let len = p.stdout_buf.len()
+    if !p.discarding && len <= p.max_frame_bytes {
+        return
+    }
+    let from = if p.discarding { 0u64 } else { std.num.min<u64>(p.scan_pos, len) }
+    let nl = std.bytes.find_byte(p.stdout_buf.view_of(), from, len, '\n')
+    if !p.discarding {
+        if nl <= p.max_frame_bytes {
+            return
+        }
+        p.discarding = true
+        p.frame_head = std.text.from_utf8_lossy(p.stdout_buf.view_of()[0..std.num.min<u64>(len, FRAME_END_BYTES)])
+        p.frame_tail.clear()
+    }
+    let tail_from = if nl > FRAME_END_BYTES { nl - FRAME_END_BYTES } else { 0u64 }
+    push_tail(mut p.frame_tail, p.stdout_buf.view_of()[tail_from..nl], FRAME_END_BYTES)
+    p.stdout_buf.consume(if nl == len { len } else { nl + 1 })
+    p.scan_pos = 0u64
+    if nl < len {
+        p.discarding = false
+        match reply_id_in(p.frame_head, std.text.from_utf8_lossy(p.frame_tail.view_of()), p.next_id - 1) {
+            .Some(id) => p.oversized.push(id)
+            .None => p.dropped = true
+        }
+    }
+}
+
+/// Whether a message was dropped for its size since the last time this was asked.
+pub fn RpcProc.take_dropped(mut p: RpcProc) -> bool {
+    std.mem.replace(mut p.dropped, false)
+}
+
+priv fn RpcProc.pop_line(mut p: RpcProc) -> Option<str> {
+    let view = p.stdout_buf.view_of()
+    let nl = std.bytes.find_byte(view, std.num.min<u64>(p.scan_pos, view.len()), view.len(), '\n')
+    if nl == view.len() {
+        p.scan_pos = nl
+        return .None
+    }
+    let line = std.text.from_utf8_lossy(view[0..nl])
+    p.stdout_buf.consume(nl + 1)
+    p.scan_pos = 0u64
+    .Some(line)
+}
+
+/// Whether the child may still be working on something the user cancelled.
+pub fn RpcProc.cancel_pending(p: RpcProc, now_ns: u64) -> bool {
+    p.cancelled.any({ c => c.1 > now_ns })
+}
+
+/// The next complete message that has been read, without waiting for one.
+pub fn RpcProc.pop_message(mut p: RpcProc, now_ns: u64) -> Option<jsonrpc.Message> {
+    p.last_unsure = p.cancel_pending(now_ns)
+    p.last_ended = false
+    let found: Option<jsonrpc.Message> = .None
+    while found is .None && p.pop_line() is .Some(line) {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        match (try jsonrpc.parse_message(trimmed)) {
+            .Ok(msg) => found = .Some(move msg)
+            // Usually a stray `print`. Skip it, and show it if a call fails for good.
+            .Err(_) => p.push_diagnostic("[stdout] $trimmed\n")
+        }
+    }
+    if found is .None && (try p.oversized.pop()) is .Ok(id) {
+        let error = jsonrpc.RpcError { code: -32000i32, message: "the reply exceeded the ${p.max_frame_bytes}-byte JSON-RPC frame limit" }
+        found = .Some(.Response { response: jsonrpc.Response { id: .Int { value: id }, outcome: .Error { error } } })
+    }
+    // Whoever answers a later request is done with the earlier ones, answered or not.
+    if found is .Some(.Response { response }) && response.id is .Int { value } {
+        p.last_ended = p.cancelled.any({ c => c.0 == value })
+        p.cancelled.retain({ c => c.0 > value })
+        p.unanswered.retain({ id => id > value })
+        p.grace_used = false
+    }
+    found
+}

@@ -1,0 +1,347 @@
+namespace sanguine.ext
+
+/// `slow` never answers in time: its reply is sent only just before the next call's.
+priv const SLOW_EXT_PY: str = "import sys, json, time\ncancelled = []\nslow = []\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'slow'}, {'name': 'report'}, {'name': 'widget'}]}})\n    elif k == '$$/cancelRequest':\n        cancelled.append(m['params']['id'])\n    elif k == 'tool.call' and m['params']['name'] == 'slow':\n        slow.append(m['id'])\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'started'}})\n    elif k == 'tool.call' and m['params']['name'] == 'widget':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'mid-call'}})\n        time.sleep(0.8)\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'done'}})\n    elif k == 'tool.call':\n        for late in slow:\n            send({'jsonrpc': '2.0', 'id': late, 'result': {'text': 'late'}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'cancelled=%d' % len(cancelled)}})\n"
+
+/// Same, reporting that `slow` has started by connecting to the port given as its argument.
+priv const SLOW_MCP_PY: str = "import sys, json, socket\ncancelled = []\nslow = []\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}}})\n    elif k == 'tools/list':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'slow'}, {'name': 'report'}]}})\n    elif k == 'notifications/cancelled':\n        cancelled.append(m['params']['requestId'])\n    elif k == 'tools/call' and m['params']['name'] == 'slow':\n        slow.append(m['id'])\n        socket.create_connection(('127.0.0.1', int(sys.argv[1]))).close()\n    elif k == 'tools/call':\n        for late in slow:\n            send({'jsonrpc': '2.0', 'id': late, 'result': {'content': [{'type': 'text', 'text': 'late'}]}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'content': [{'type': 'text', 'text': 'cancelled=%d' % len(cancelled)}]}})\n"
+
+priv fn listen_loopback() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(
+        .V4 { ip: std.sys.Ipv4Addr { addr: 0x7f00_0001u32 }, port: 0u16 },
+        std.sys.ListenOptions {},
+    )?
+}
+
+/// Blocks until something connects, which the slow servers here do once a call has reached them.
+priv fn await_connection(listener: std.os.Fd) needs { std.sys.Net } {
+    if (try std.sys.Net.accept(listener)) is .Ok(conn) {
+        if (try std.sys.Net.close(move conn)) is .Err(_) {}
+    }
+}
+
+priv fn stdio_spec(name: str, script_path: str, cwd: str) -> sanguine.core.McpServerSpec {
+    sanguine.core.McpServerSpec {
+        name: name.clone(),
+        transport: .Stdio { command: "python3", args: ["-u", script_path.clone()], env: [], cwd: cwd.clone() },
+    }
+}
+
+test "cancelling an extension tool call returns promptly, notifies the extension, and keeps it loaded" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("exts/slow")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"slow\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 8000\n")?
+        std.sys.write_text(std.path.join(dir, "main.py"), SLOW_EXT_PY)?
+        let (host, warns) = sanguine.ext.ExtensionHost.load([tmp.join("exts")?], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let ui = std.sync.Channel.unbounded<sanguine.ext.HostCallback>()
+        defer std.sync.Channel.release(move ui)
+        host.attach_ui_sink(ui.sink())
+        scope {
+            let canceller = fork {
+                let _ = ui.recv_timeout(5_000_000_000u64)
+                cs.cancel()
+            }
+            let out = host.call_tool("ext__slow__slow", "{}", cs.token())
+            assert out.is_error && out.first_text().contains("cancelled")
+            let _ = std.tasks.Task.join(move canceller)
+        }
+
+        // Still loaded; it saw the cancellation, and the late reply to `slow` is not mistaken for this one.
+        let fresh = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move fresh)
+        let after = host.call_tool("ext__slow__report", "{}", fresh.token())
+        assert !after.is_error && after.first_text() == "cancelled=1"
+    }
+}
+
+test "an attached UI sink receives widget and toast callbacks while the tool call is still running" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-live-ui-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("exts/slow")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"slow\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 8000\n")?
+        std.sys.write_text(std.path.join(dir, "main.py"), SLOW_EXT_PY)?
+        let (host, _) = sanguine.ext.ExtensionHost.load([tmp.join("exts")?], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        let ch = std.sync.Channel.unbounded<HostCallback>()
+        defer std.sync.Channel.release(move ch)
+        host.attach_ui_sink(ch.sink())
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let t0 = std.sys.Clock.now()
+        scope {
+            let watcher = fork {
+                let got = ch.recv_timeout(5_000_000_000u64)
+                assert got is .Ok(cb) && cb is .Toast { text: "mid-call", .. }
+                (std.sys.Clock.now() - t0) / 1_000_000
+            }
+            let out = host.call_tool("ext__slow__widget", "{}", cs.token())
+            assert !out.is_error
+            let call_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            let seen_ms = std.tasks.Task.join(move watcher)?
+            assert call_ms >= 750 && seen_ms + 400 < call_ms
+        }
+    }
+}
+
+test "cancelling a stdio MCP call keeps the server connected and its tools enabled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let py = tmp.join("srv.py")?
+        std.sys.write_text(py, SLOW_MCP_PY)?
+        let listener = listen_loopback()?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+        provide { sanguine.core.ArtifactStore.Fs(tmp.join("artifacts")?) } {
+            let spec = stdio_spec("slow", py, tmp.path())
+            if spec.transport is .Stdio { command, args, env, cwd } {
+                let with_port = args.clone()
+                with_port.push("$port")
+                spec.transport = .Stdio { command: command.clone(), args: move with_port, env: env.clone(), cwd: cwd.clone() }
+            }
+            let mgr = sanguine.ext.McpManager.new([spec])
+            defer sanguine.ext.McpManager.shutdown(move mgr)
+            let fresh = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move fresh)
+            assert mgr.enable("slow", fresh.token())?.len() == 2
+
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            scope {
+                let canceller = fork {
+                    await_connection(listener)
+                    cs.cancel()
+                }
+                let out = mgr.call_tool("s", "mcp__slow__slow", "{}", cs.token())
+                assert out.is_error && out.first_text().contains("cancelled")
+                let _ = std.tasks.Task.join(move canceller)
+            }
+            assert mgr.enabled_tool_specs().len() == 2
+            let after = mgr.call_tool("s", "mcp__slow__report", "{}", fresh.token())
+            assert !after.is_error && after.first_text() == "cancelled=1"
+        }
+    }
+}
+
+/// Reads one request from `conn` and returns it.
+priv fn read_request(conn: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(conn, mut got, 8192)? > 0 {
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n{") && text.ends_with("}") { break }
+    }
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+test "cancelling an HTTP MCP call returns at once, and the server is told on the side" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-http-cancel-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let listener = listen_loopback()?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+        let mgr = McpManager.new([sanguine.core.McpServerSpec {
+            name: "remote",
+            transport: .StreamableHttp { url: "http://127.0.0.1:${port}/mcp", bearer_env: "", oauth_provider: .None },
+        }])
+        defer McpManager.shutdown(move mgr)
+        mgr.servers[0].enabled = true
+        mgr.servers[0].tool_routes = [ToolRoute { exposed_name: "mcp__remote__slow", raw_name: "slow" }]
+        let notices = std.sync.Channel.unbounded<McpCancelNotice>()
+        defer std.sync.Channel.release(move notices)
+        mgr.attach_notices(notices.sink())
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        provide { sanguine.core.ArtifactStore.Fs(tmp.join("artifacts")?) } {
+            let t0 = std.sys.Clock.now()
+            scope {
+                // Takes both requests and answers neither.
+                let server = fork {
+                    let call_conn = std.sys.Net.accept(listener)?
+                    defer { if (try std.sys.Net.close(move call_conn)) is .Err(_) {} }
+                    let asked = read_request(call_conn)?
+                    cs.cancel()
+                    let notice_conn = std.sys.Net.accept(listener)?
+                    defer { if (try std.sys.Net.close(move notice_conn)) is .Err(_) {} }
+                    (asked, read_request(notice_conn)?)
+                }
+                let notifier = fork { send_cancel_notices(notices, never.token()) }
+                let out = mgr.call_tool("s", "mcp__remote__slow", "{}", cs.token())
+                let took = std.sys.Clock.now() - t0
+                let served = std.tasks.Task.join(move server)
+                mgr.detach_notices()
+                std.sync.Channel.close(notices)
+                let _ = std.tasks.Task.join(move notifier)
+                assert out.is_error && out.first_text().contains("cancelled") && took < 2_000_000_000
+                let (asked, told) = (move served)?
+                assert asked.contains("tools/call") && told.contains("notifications/cancelled")
+            }
+        }
+    }
+}
+
+test "sync_specs keeps live servers, replaces edited ones, drops removed ones, and resolves late bearer tokens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.TestControl.set("LATE_MCP_TOKEN", " late-secret ")
+            let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-sync-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let py = tmp.join("srv.py")?
+            std.sys.write_text(py, SLOW_MCP_PY)?
+            let mgr = sanguine.ext.McpManager.new([
+                stdio_spec("keep", py, tmp.path()),
+                stdio_spec("edit", py, tmp.path()),
+                stdio_spec("drop", py, tmp.path()),
+            ])
+            defer sanguine.ext.McpManager.shutdown(move mgr)
+            mgr.resolve_env_tokens()
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            for name in ["keep", "edit", "drop"] {
+                let _ = mgr.enable(name, cs.token())?
+            }
+            assert mgr.enabled_tool_specs().len() == 6
+
+            let edited = stdio_spec("edit", py, tmp.path())
+            edited.timeout_ms = 1_234u64
+            let late = sanguine.core.McpServerSpec {
+                name: "late",
+                transport: .StreamableHttp { url: "https://mcp.example.com", bearer_env: "LATE_MCP_TOKEN", oauth_provider: .None },
+            }
+            let changed = mgr.sync_specs([stdio_spec("keep", py, tmp.path()), edited, late])
+            changed.sort()
+            assert changed == ["drop", "edit", "late"]
+            // Only `keep` is still connected.
+            let live = mgr.enabled_tool_specs()
+            assert live.len() == 2 && live[0].name.starts_with("mcp__keep__")
+            assert mgr.server_count() == 3
+            assert mgr.servers[2].spec.name == "late" && mgr.servers[2].resolved_bearer == "late-secret"
+        }
+    }
+}
+
+test "quitting doesn't wait for a server that takes no cancel notices" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let listener = listen_loopback()?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+        let notices = std.sync.Channel.unbounded<McpCancelNotice>()
+        defer std.sync.Channel.release(move notices)
+        for _ in 0..3u64 {
+            let _ = notices.send(McpCancelNotice { url: "http://127.0.0.1:${port}/mcp", headers: [], body: "{}" })
+        }
+        let quit = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move quit)
+        let t0 = std.sys.Clock.now()
+        scope {
+            let notifier = fork { send_cancel_notices(notices, quit.token()) }
+            quit.cancel()
+            std.sync.Channel.close(notices)
+            let _ = std.tasks.Task.join(move notifier)
+        }
+        assert std.sys.Clock.now() - t0 < QUIT_GRACE_NS + 500_000_000
+    }
+}
+
+/// Pings its client once the handshake is over, and notes down the answer.
+priv const PING_PY: str = "import sys, json\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m.get('method')\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'protocolVersion': '2025-03-26', 'capabilities': {}}})\n    elif k == 'tools/list':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': []}})\n        send({'jsonrpc': '2.0', 'id': 'p1', 'method': 'ping'})\n    elif k is None:\n        open('pong.txt', 'w').write(json.dumps(m))\n"
+
+test "a stdio MCP server gets answers between calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-ping-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = tmp.join("ping.py")?
+        std.sys.write_text(script, PING_PY)?
+        let mgr = McpManager.new([stdio_spec("pinger", script, tmp.path())])
+        defer McpManager.shutdown(move mgr)
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let _ = mgr.enable("pinger", never.token())?
+        let answer: Option<str> = .None
+        for _ in 0..100u64 {
+            let _ = mgr.poll_unsolicited()
+            answer = try std.sys.Fs.read_text(tmp.join("pong.txt")?)
+            if answer is .Some(text) && !text.is_empty() { break }
+            let _ = never.token().wait_timeout(50_000_000)
+        }
+        assert (answer ?? "").contains("p1")
+    }
+}
+
+test "only an answer from the server shows that it is well again, not a cancelled call" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-http-suspect-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let listener = listen_loopback()?
+        defer { if (try std.sys.Net.close(move listener)) is .Err(_) {} }
+        let port = std.sys.Net.local_port(listener)?
+        let mgr = McpManager.new([sanguine.core.McpServerSpec {
+            name: "remote",
+            transport: .StreamableHttp { url: "http://127.0.0.1:${port}/mcp", bearer_env: "", oauth_provider: .None },
+        }])
+        defer McpManager.shutdown(move mgr)
+        mgr.servers[0].enabled = true
+        mgr.servers[0].tool_routes = [ToolRoute { exposed_name: "mcp__remote__ping", raw_name: "ping" }]
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        provide { sanguine.core.ArtifactStore.Fs(tmp.join("artifacts")?) } {
+            scope {
+                let server = fork {
+                    // How some servers say that a session is gone, then silence, then a proper answer.
+                    for body in ["{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32000,\"message\":\"unknown session\"}}", "", "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[]}}"] {
+                        let conn = std.sys.Net.accept(listener)?
+                        defer { if (try std.sys.Net.close(move conn)) is .Err(_) {} }
+                        let _ = read_request(conn)?
+                        if body.is_empty() {
+                            cs.cancel()
+                            continue
+                        }
+                        let status = if body.contains("error") { "400 Bad Request" } else { "200 OK" }
+                        std.sys.Net.send(conn, "HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")?
+                    }
+                }
+                assert mgr.call_tool("s", "mcp__remote__ping", "{}", never.token()).first_text().contains("unknown session")
+                assert mgr.servers[0].suspect
+                assert mgr.call_tool("s", "mcp__remote__ping", "{}", cs.token()).is_error
+                assert mgr.servers[0].suspect
+                assert !mgr.call_tool("s", "mcp__remote__ping", "{}", never.token()).is_error
+                assert !mgr.servers[0].suspect
+                let _ = std.tasks.Task.join(move server)
+            }
+        }
+    }
+}
+
+test "a stdio MCP server that has died between calls can be enabled again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-died-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let script = tmp.join("srv.py")?
+        std.sys.write_text(script, "import sys, json, threading, os\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == 'tools/list':\n        threading.Timer(0.3, lambda: os._exit(0)).start()\n    if 'id' in m:\n        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'ping'}]}}), flush=True)\n")?
+        let mgr = McpManager.new([stdio_spec("frail", script, tmp.path())])
+        defer McpManager.shutdown(move mgr)
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        assert mgr.enable("frail", never.token())?.len() == 1
+        for _ in 0..100u64 {
+            let _ = mgr.poll_unsolicited()
+            if !mgr.servers[0].enabled || never.token().wait_timeout(20_000_000) { break }
+        }
+        assert !mgr.servers[0].enabled && mgr.servers[0].procs.is_empty()
+        assert mgr.enable("frail", never.token())?.len() == 1
+    }
+}

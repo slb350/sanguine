@@ -7,6 +7,8 @@ pub struct SkillEntry {
     pub path: str
     pub source: str
     pub embedded_body: Option<str> = .None
+    /// The repository this skill came from. Its file must stay inside.
+    pub repo_root: Option<str> = .None
 }
 
 @derive(Eq, Show)
@@ -75,10 +77,27 @@ priv fn read_yaml_block_scalar(lines: [str], start_idx: u64) -> (str, u64) {
     (acc.to_str() ?? "", i)
 }
 
+/// Why a skill file must not be shown to the model. The user's own skills are often symlinks to
+/// somewhere else, so only skills that come with a repository have to stay inside it.
+priv fn skill_file_refusal(path: str, repo_root: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    match repo_root {
+        .Some(root) => sanguine.core.project_refusal(root, path)
+        .None => sanguine.core.protected_reason(path, .Read)
+    }
+}
+
 /// Reads at most the YAML frontmatter header (first 4 KiB) of a `SKILL.md` file without
 /// loading or retaining the full Markdown body in memory. Handles single-line, quoted, and
 /// YAML folded/literal (`>`, `>-`, `|`, `|-`) block-scalar descriptions.
-priv fn parse_skill_frontmatter(path: str, fallback_name: str, source: str) -> Option<SkillEntry> needs { std.sys.Fs } {
+priv fn parse_skill_frontmatter(
+    path: str,
+    fallback_name: str,
+    source: str,
+    repo_root: Option<str>,
+) -> Option<SkillEntry> needs { std.sys.Fs } {
+    if skill_file_refusal(path, repo_root) is .Some(_) {
+        return .None
+    }
     let open_res = try std.sys.Fs.open(path, .Read)
     let .Ok(fd) = move open_res else {
         return .None
@@ -135,18 +154,15 @@ priv fn parse_skill_frontmatter(path: str, fallback_name: str, source: str) -> O
         path: path.clone(),
         source: source.clone(),
         embedded_body: .None,
+        repo_root: repo_root.clone(),
     })
 }
 
 priv fn has_skill(skills: [SkillEntry], name: str) -> bool {
-    for s in skills {
-        if s.name == name { break true }
-    } else {
-        false
-    }
+    skills.any({ s => s.name == name })
 }
 
-priv fn scan_skill_dir(dir: str, source: str, mut out: Vec<SkillEntry>, depth: u64) needs { std.sys.Fs } {
+priv fn scan_skill_dir(dir: str, source: str, repo_root: Option<str>, mut out: Vec<SkillEntry>, depth: u64) needs { std.sys.Fs } {
     if depth > 2 {
         return
     }
@@ -154,49 +170,41 @@ priv fn scan_skill_dir(dir: str, source: str, mut out: Vec<SkillEntry>, depth: u
     if (try std.sys.Fs.exists(direct)).ok() ?? false {
         let parts = std.path.normalize(dir).split("/")
         let fallback = if parts.is_empty() { "skill" } else { parts[parts.len() - 1] }
-        if parse_skill_frontmatter(direct, fallback, source) is .Some(entry) {
+        if parse_skill_frontmatter(direct, fallback, source, repo_root) is .Some(entry) {
             if !has_skill(out.view_of(), entry.name) {
                 out.push(move entry)
             }
         }
         return
     }
-    let list_res = try std.sys.Fs.list(dir)
-    let .Ok(entries) = move list_res else {
-        return
-    }
-    let names: Vec<str> = []
-    for e in move entries {
-        if (e.kind is .Dir || e.kind is .Symlink) && !e.name.starts_with(".") {
-            names.push(e.name)
-        }
-    }
-    let i: u64 = 1
-    while i < names.len() {
-        let j = i
-        while j > 0 && names[j] < names[j - 1] {
-            let tmp = names[j - 1].clone()
-            names[j - 1] = names[j].clone()
-            names[j] = tmp
-            j -= 1
-        }
-        i += 1
-    }
-    for sub in move names {
-        scan_skill_dir(std.path.join(dir, sub), source, mut out, depth + 1)
+    for sub in sorted_subdirs(dir) {
+        scan_skill_dir(std.path.join(dir, sub), source, repo_root, mut out, depth + 1)
     }
 }
 
-/// Discovers Markdown skills lazily across `dirs` (list of `(directory, source_label)` in
-/// descending precedence order, e.g., repo > user > antigravity > pi > codex).
-pub fn discover_skills(dirs: [(str, str)]) -> SkillIndex needs { std.sys.Fs } {
+/// Reads the name and description of every skill in `dirs`. The first of two with one name wins.
+pub fn discover_skills(dirs: [sanguine.core.SkillDir]) -> SkillIndex needs { std.sys.Fs } {
     let out: Vec<SkillEntry> = []
-    for pair in dirs {
-        if !pair.0.is_empty() && ((try std.sys.Fs.exists(pair.0)).ok() ?? false) {
-            scan_skill_dir(pair.0, pair.1, mut out, 0)
+    for d in dirs {
+        if !d.path.is_empty() {
+            scan_skill_dir(d.path, d.source, d.repo_root, mut out, 0)
         }
     }
     SkillIndex { skills: move out }
+}
+
+/// `discover_skills` with the guide to Sanguine itself, unless there is a skill of that name.
+pub fn discover_skills_with_guide(
+    dirs: [sanguine.core.SkillDir],
+    guide_body: str,
+) -> SkillIndex needs { std.sys.Fs } {
+    let idx = discover_skills(dirs)
+    idx.add_embedded(
+        "sanguine",
+        "Self-awareness guide for extending Sanguine with JSON-RPC extensions, declarative TUI widgets, Markdown skills, lazy MCP servers, and read-only external harness interop.",
+        guide_body,
+    )
+    idx
 }
 
 /// Registers an embedded fallback skill (lowest precedence — skipped if already discovered on disk).
@@ -244,17 +252,20 @@ pub fn SkillIndex.format_prompt_index(idx: SkillIndex) -> str {
     out.to_str() ?? ""
 }
 
-/// Loads the full UTF-8 body of `name` from embedded fallback or disk on demand.
-pub fn SkillIndex.load_body(
-    idx: SkillIndex,
-    name: str,
-) -> str needs { std.sys.Fs } fails { std.NotFound, std.sys.IoError } {
+/// The full text of skill `name`, or why it can't be loaded.
+pub fn SkillIndex.load_body(idx: SkillIndex, name: str) -> Result<str, str> needs { std.sys.Fs } {
     let .Some(entry) = idx.find(name) else {
-        fail std.NotFound {}
+        return .Err("there is no skill `$name`")
     }
     if entry.embedded_body is .Some(body) {
-        return body
+        return .Ok(body)
     }
-    let raw = std.sys.Fs.read(entry.path)?
-    std.text.from_utf8_lossy(raw.view_of())
+    // Checked again here: the file may have been swapped since it was indexed.
+    if skill_file_refusal(entry.path, entry.repo_root) is .Some(why) {
+        return .Err("skill `$name` was not loaded: $why")
+    }
+    match (try std.sys.Fs.read(entry.path)) {
+        .Ok(raw) => .Ok(std.text.from_utf8_lossy(raw.view_of()))
+        .Err(_) => .Err("skill `$name` can't be read from `${entry.path}`")
+    }
 }

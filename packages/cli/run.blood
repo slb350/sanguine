@@ -1,0 +1,322 @@
+namespace sanguine.cli
+
+/// What `-p` and interactive runs have in common on the command line.
+priv struct RunOptions {
+    pub model: Option<str>
+    pub mode: Option<sanguine.core.ExecutionMode>
+    pub session_id: Option<str>
+    pub continue_last: bool
+    pub flags: RuntimeFlags
+}
+
+/// Where a run happens, and the environment without well-known API keys.
+priv struct RunPlace {
+    pub cwd: str
+    pub home: str
+    pub sessions_dir: str
+    pub clean_env: Vec<(str, str)>
+}
+
+/// A session with everything it needs to start. Holds live MCP and extension processes.
+priv struct PreparedRun {
+    pub cfg: sanguine.llm.SanguineConfig
+    pub reg: sanguine.llm.ModelRegistry
+    pub sess: sanguine.agent.AgentSession
+    pub lock: SessionLock
+    pub skills: sanguine.ext.SkillIndex
+    pub mcp: sanguine.ext.McpManager
+    pub ext: sanguine.ext.ExtensionHost
+    pub interop_report: str
+    /// Problems that don't stop the run, each prefixed with where it came from.
+    pub warnings: Vec<str>
+}
+
+/// Environment variables that the config names as holding API keys. They can be called anything, so
+/// `capture_sanitized_env` doesn't know them.
+priv fn configured_key_vars(cfg: sanguine.llm.SanguineConfig, models: [sanguine.llm.ModelSpec]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in cfg.providers {
+        if !p.api_key_env.is_empty() { out.push(p.api_key_env.clone()) }
+    }
+    for m in models {
+        if !m.api_key_env.is_empty() { out.push(m.api_key_env.clone()) }
+    }
+    out
+}
+
+priv fn read_config_or_refuse() -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { ArgError } {
+    match (try read_config()) {
+        .Ok(cfg) => cfg
+        .Err(e) => fail ArgError { message: "invalid ~/.sanguine/config.toml: ${e.message} (run `sanguine doctor`)" }
+    }
+}
+
+/// Everything that can fail comes first, so an error never leaves a child process running.
+priv fn prepare_run(
+    opts: RunOptions,
+    place: RunPlace,
+    move cfg: sanguine.llm.SanguineConfig,
+    repo_trusted: bool,
+) -> PreparedRun needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.auth.AuthResolver,
+} fails { ArgError } {
+    let mounts = sanguine.interop.InteropMountConfig.from_config(cfg.interop)
+    let inv = sanguine.interop.discover_all_with_trust(place.home, place.cwd, mounts, repo_trusted)
+    let reg = build_registry(cfg, inv.models.view_of())
+    let sel = opts.model ?? cfg.default_model.clone()
+    let resolved = try reg.resolve(sel)
+    let .Ok((spec, lvl)) = move resolved else {
+        fail ArgError { message: "invalid or unknown model selector `$sel` (fail-closed)" }
+    }
+    let key_res = try sanguine.ext.resolve_model_key(spec, cfg, auth_store_path())
+    let .Ok(api_key) = move key_res else {
+        fail ArgError { message: "missing credentials for `${spec.provider}` (check `sanguine doctor` or `sanguine auth status`)" }
+    }
+    let req_sid: Option<str> = if opts.session_id is .Some(id) {
+        .Some(id.clone())
+    } else if opts.continue_last {
+        .None
+    } else {
+        .Some(format_wall_session_id(std.time.wall_ns()))
+    }
+    let sid = session_id_for(place.sessions_dir, req_sid)
+    let lock = lock_session(place.sessions_dir, sid)?
+    let opened = try open_or_resume_session(
+        place.sessions_dir, place.cwd, .Some(sid), move spec, lvl,
+        opts.mode, cfg.mode, cfg.max_steps_per_turn, api_key,
+    )
+    let (sess, recovered) = match move opened {
+        .Ok(pair) => move pair
+        .Err(e) => {
+            SessionLock.release(move lock)
+            fail e
+        }
+    }
+    let warnings: Vec<str> = []
+    if recovered is .Some(w) {
+        warnings.push(w)
+    }
+    let skills = if opts.flags.no_skills {
+        sanguine.ext.SkillIndex.empty()
+    } else {
+        let sdirs = sanguine.interop.skill_dirs(place.home, place.cwd, inv, repo_trusted)
+        sanguine.ext.discover_skills_with_guide(sdirs.view_of(), bundled_skill_body())
+    }
+    // Also without servers, the manager knows what child processes must not inherit.
+    let mcp = sanguine.ext.McpManager.new(if opts.flags.no_mcp { [] } else { inv.mcp_servers.clone() })
+    mcp.set_base_env(place.clean_env)
+    mcp.hide_env(configured_key_vars(cfg, inv.models.view_of()).view_of())
+    mcp.hide_env(inv.secret_env.view_of())
+    mcp.set_auth_store_path(auth_store_path())
+    mcp.set_oauth_providers(sanguine.ext.oauth_configs_from_sanguine_config(cfg))
+    mcp.resolve_env_tokens()
+    let eager_warnings = scope { mcp.enable_eager(std.tasks.scope_token()) }
+    for w in eager_warnings {
+        warnings.push("mcp warning: $w")
+    }
+    sess.lazy_skill_index = skills.format_prompt_index()
+    sess.lazy_mcp_index = mcp.format_lazy_index()
+    let ext_dirs = sanguine.interop.extension_dirs(place.home, place.cwd, repo_trusted)
+    let (ext, ext_warns) = sanguine.ext.ExtensionHost.load_with_env(
+        ext_dirs.view_of(), !opts.flags.no_extensions, mcp.child_env(),
+    )
+    for w in ext_warns {
+        warnings.push("extension warning: $w")
+    }
+    PreparedRun {
+        cfg: move cfg,
+        reg: move reg,
+        sess: move sess,
+        lock: move lock,
+        skills: move skills,
+        mcp: move mcp,
+        ext: move ext,
+        interop_report: sanguine.interop.format_inspect_report(inv),
+        warnings: move warnings,
+    }
+}
+
+/// Loads the config, applies the headless trust rule, and prepares the run.
+priv fn prepare_print(opts: RunOptions, place: RunPlace) -> PreparedRun needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+    sanguine.curl.CurlSys,
+    sanguine.auth.AuthResolver,
+} fails { ArgError } {
+    let cfg = read_config_or_refuse()?
+    let trusted = check_headless_repo_trust(trust_store_path(), place.cwd, opts.flags.trust_repo)?
+    prepare_run(opts, place, move cfg, trusted)?
+}
+
+priv fn run_print(prompt: str, opts: RunOptions, place: RunPlace) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.tasks.Tasks,
+    pty.PtySys,
+    sanguine.curl.CurlSys,
+    sanguine.auth.AuthResolver,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+} {
+    let prep = try prepare_print(opts, place)
+    let ready = match move prep {
+        .Ok(r) => move r
+        .Err(e) => {
+            write_stderr("sanguine: ${e.message}")
+            return 2u8
+        }
+    }
+    let PreparedRun { sess, lock, skills, mcp, ext, warnings, .. } = move ready
+    defer SessionLock.release(move lock)
+    for w in warnings {
+        write_stderr("sanguine: $w")
+    }
+    if ext.has_failed_guards() {
+        sanguine.ext.ExtensionHost.shutdown(move ext)
+        sanguine.ext.McpManager.shutdown(move mcp)
+        write_stderr("sanguine: aborting headless run because a fail-closed extension guard failed to start")
+        return 2u8
+    }
+    let states = sess.extension_states_on_branch()
+    if !states.is_empty() {
+        ext.replay_state(states.view_of(), .None)
+    }
+    let shared_skills = std.sync.Shared.new_mutex(move skills)
+    defer std.sync.Shared.release_mutex(move shared_skills)
+    let shared_mcp = std.sync.Shared.new_mutex(move mcp)
+    defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
+    let shared_ext = std.sync.Shared.new_mutex(move ext)
+    defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    provide {
+        CompositeTools(shared_skills, shared_mcp, shared_ext, tool_flags(opts.flags)),
+        sanguine.ext.ExtensionHookBus(shared_ext),
+        sanguine.core.ApprovalGate.DenyManual,
+    } {
+        let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"print\"}", .None)
+        let (code, text) = run_print_session_existing(move sess, prompt)
+        write_stdout(text)
+        if !text.ends_with("\n") && !text.is_empty() {
+            write_stdout("\n")
+        }
+        code
+    }
+}
+
+priv fn tool_flags(flags: RuntimeFlags) -> CompositeToolFlags {
+    CompositeToolFlags { enable_skills: !flags.no_skills, enable_mcp: !flags.no_mcp }
+}
+
+/// Whether the repository's own extensions may load now, and otherwise what to ask the user.
+priv struct TrustDecision {
+    pub trusted: bool
+    pub prompt_hash: str = ""
+    pub prompt_reason: str = ""
+    pub warning: Option<str> = .None
+}
+
+priv fn decide_interactive_trust(cwd: str, trust_flag: bool) -> TrustDecision needs { std.sys.Env, std.sys.Fs } {
+    let trust_file = trust_store_path()
+    let .NeedsApproval { hash, old_hash } = sanguine.ext.check_repo_trust(trust_file, cwd) else {
+        return TrustDecision { trusted: true }
+    }
+    if !trust_flag {
+        return TrustDecision { trusted: false, prompt_hash: hash, prompt_reason: sanguine.ext.trust_question(old_hash) }
+    }
+    let warning: Option<str> = if (try sanguine.ext.record_repo_trust(trust_file, cwd, hash)) is .Err(_) {
+        .Some("could not save the trust approval; it applies to this run only")
+    } else {
+        .None
+    }
+    TrustDecision { trusted: true, warning }
+}
+
+priv fn run_interactive(fullscreen: bool, opts: RunOptions, place: RunPlace) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    std.tasks.Tasks,
+    pty.PtySys,
+    sanguine.curl.CurlSys,
+    sanguine.auth.AuthResolver,
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    std.os.ExitCleanup,
+    terminal.HostSys,
+    terminal.TermWakeCtlSys,
+    terminal.TermWakeSys,
+} {
+    let loaded = try read_config_or_refuse()
+    let start_cfg = match move loaded {
+        .Ok(c) => move c
+        .Err(e) => {
+            write_stderr("sanguine: ${e.message}")
+            return 2u8
+        }
+    }
+    let trust = decide_interactive_trust(place.cwd, opts.flags.trust_repo)
+    let prep = try prepare_run(opts, place, move start_cfg, trust.trusted)
+    let ready = match move prep {
+        .Ok(r) => move r
+        .Err(e) => {
+            write_stderr("sanguine: ${e.message}")
+            return 2u8
+        }
+    }
+    let PreparedRun { cfg, reg, sess, lock, skills, mcp, ext, interop_report, warnings } = move ready
+    defer SessionLock.release(move lock)
+    if trust.warning is .Some(w) {
+        warnings.push(w.clone())
+    }
+    let shared_skills = std.sync.Shared.new_mutex(move skills)
+    defer std.sync.Shared.release_mutex(move shared_skills)
+    let shared_mcp = std.sync.Shared.new_mutex(move mcp)
+    defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
+    let shared_ext = std.sync.Shared.new_mutex(move ext)
+    defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    provide {
+        CompositeTools(shared_skills, shared_mcp, shared_ext, tool_flags(opts.flags)),
+        sanguine.ext.ExtensionHookBus(shared_ext),
+    } {
+        // The worker fires `session_end` itself, while the session can still be saved.
+        let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"interactive\"}", .None)
+        sanguine.tui.run_interactive(
+            move sess,
+            reg,
+            cfg,
+            sanguine.tui.TuiConfig { fullscreen },
+            shared_ext,
+            shared_skills,
+            shared_mcp,
+            sanguine.tui.InteractiveExtras {
+                interop_report,
+                trust_file: trust_store_path(),
+                trust_repo_root: place.cwd.clone(),
+                trust_repo_hash: trust.prompt_hash.clone(),
+                trust_repo_reason: trust.prompt_reason.clone(),
+                needs_trust_prompt: !trust.trusted,
+                home: place.home.clone(),
+                auth_store_path: auth_store_path(),
+                enable_skills: !opts.flags.no_skills,
+                enable_mcp: !opts.flags.no_mcp,
+                bundled_skill_body: bundled_skill_body(),
+                startup_warnings: move warnings,
+            },
+        )
+    }
+}

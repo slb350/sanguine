@@ -215,122 +215,67 @@ pub fn AuthStore.remove_token_locked(
     }
 }
 
-/// Acquires an exclusive advisory lock on `<store_path>.lock`, re-reads the current token,
-/// and invokes `refresh_fn(refresh_token)` ONLY if the stored token is expired (within 60s leeway).
-/// Prevents concurrent processes from clobbering rotating refresh tokens.
+/// Refreshes `provider`'s token under an exclusive lock on `<store_path>.lock`, so concurrent
+/// processes can't both spend a rotating refresh token. With `skip_if_fresh_at`, a token still valid
+/// at that time (less a 60 s leeway) is returned as it is. Keeps the old refresh token when the
+/// server sends no new one.
+priv fn refresh_locked(
+    store_path: str,
+    provider: str,
+    skip_if_fresh_at: Option<u64>,
+    refresh_fn: |str| -> OAuthToken fails E,
+) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
+    ensure_parent_dir(store_path)?
+    let lp = lock_path_for(store_path)
+    let open_res = try std.sys.Fs.open(lp, .ReadWriteCreateNoFollow)
+    let .Ok(lock_fd) = move open_res else {
+        fail AuthError.Io { message: "failed to open auth lock file: $lp" }
+    }
+    defer std.sys.Fs.close_quiet(move lock_fd)
+    if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
+        fail AuthError.Io { message: "failed to acquire exclusive lock on $lp" }
+    }
+    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock) }
+
+    let entries = load_entries_unlocked(store_path)?
+    let at: u64 = for i in 0..entries.len() {
+        if entries[i].0 == provider { break i }
+    } else {
+        fail AuthError.OAuth { message: "no stored OAuth token for `$provider`" }
+    }
+    let cur = entries[at].1.clone()
+    if skip_if_fresh_at is .Some(now_ms) {
+        if cur.expires_at_ms == 0 || now_ms + REFRESH_LEEWAY_MS < cur.expires_at_ms {
+            return cur
+        }
+    }
+    let .Some(rt) = cur.refresh_token else {
+        fail AuthError.OAuth { message: "OAuth token for `$provider` needs refreshing but has no refresh_token; run `sanguine auth login $provider`" }
+    }
+    let next_tok = refresh_fn(rt)?
+    if next_tok.refresh_token is .None {
+        next_tok.refresh_token = .Some(rt)
+    }
+    entries[at].1 = next_tok.clone()
+    write_entries_atomic_0600(store_path, entries.view_of())?
+    next_tok
+}
+
+/// Returns the stored token, refreshing it first only if it has expired.
 pub fn AuthStore.refresh_if_expired(
     store_path: str,
     provider: str,
     now_ms: u64,
     refresh_fn: |str| -> OAuthToken fails E,
 ) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
-    ensure_parent_dir(store_path)?
-    let lp = lock_path_for(store_path)
-    let open_res = try std.sys.Fs.open(lp, .ReadWriteCreateNoFollow)
-    let .Ok(lock_fd) = move open_res else {
-        fail AuthError.Io { message: "failed to open auth lock file: $lp" }
-    }
-    defer std.sys.Fs.close_quiet(move lock_fd)
-    if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
-        fail AuthError.Io { message: "failed to acquire exclusive lock on $lp" }
-    }
-    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock) }
-
-    let entries = load_entries_unlocked(store_path)?
-    let current: Option<OAuthToken> = .None
-    for e in entries {
-        if e.0 == provider {
-            current = .Some(e.1.clone())
-            break
-        }
-    }
-    let .Some(cur) = move current else {
-        fail AuthError.OAuth { message: "no stored OAuth token for `$provider`" }
-    }
-    let fresh_cutoff = if cur.expires_at_ms > REFRESH_LEEWAY_MS {
-        cur.expires_at_ms - REFRESH_LEEWAY_MS
-    } else {
-        0u64
-    }
-    if cur.expires_at_ms == 0u64 || now_ms < fresh_cutoff {
-        return cur
-    }
-    let .Some(rt) = cur.refresh_token else {
-        fail AuthError.OAuth { message: "OAuth token for `$provider` expired and has no refresh_token" }
-    }
-    let raw_next = refresh_fn(rt)?
-    let next_tok = OAuthToken {
-        access_token: raw_next.access_token,
-        refresh_token: match move raw_next.refresh_token {
-            .Some(new_rt) => .Some(new_rt)
-            .None => .Some(rt)
-        },
-        expires_at_ms: raw_next.expires_at_ms,
-        token_type: raw_next.token_type,
-    }
-    let updated: Vec<(str, OAuthToken)> = []
-    for e in move entries {
-        if e.0 == provider {
-            updated.push((provider.clone(), next_tok.clone()))
-        } else {
-            updated.push(move e)
-        }
-    }
-    write_entries_atomic_0600(store_path, updated.view_of())?
-    next_tok
+    refresh_locked(store_path, provider, .Some(now_ms), refresh_fn)?
 }
 
-/// Forces an OAuth token refresh under the exclusive lock (for HTTP 401 retry paths),
-/// preserving the existing `refresh_token` if the server omits one.
+/// Refreshes the stored token whatever its expiry, for a server that answered 401.
 pub fn AuthStore.force_refresh(
     store_path: str,
     provider: str,
     refresh_fn: |str| -> OAuthToken fails E,
 ) -> OAuthToken needs { std.sys.Fs } fails { AuthError, E } {
-    ensure_parent_dir(store_path)?
-    let lp = lock_path_for(store_path)
-    let open_res = try std.sys.Fs.open(lp, .ReadWriteCreateNoFollow)
-    let .Ok(lock_fd) = move open_res else {
-        fail AuthError.Io { message: "failed to open auth lock file: $lp" }
-    }
-    defer std.sys.Fs.close_quiet(move lock_fd)
-    if (try std.sys.Fs.lock(lock_fd, .Exclusive)) is .Err(_) {
-        fail AuthError.Io { message: "failed to acquire exclusive lock on $lp" }
-    }
-    defer { let _ = try std.sys.Fs.lock(lock_fd, .Unlock) }
-
-    let entries = load_entries_unlocked(store_path)?
-    let current: Option<OAuthToken> = .None
-    for e in entries {
-        if e.0 == provider {
-            current = .Some(e.1.clone())
-            break
-        }
-    }
-    let .Some(cur) = move current else {
-        fail AuthError.OAuth { message: "no stored OAuth token for `$provider`" }
-    }
-    let .Some(rt) = cur.refresh_token else {
-        fail AuthError.OAuth { message: "OAuth token for `$provider` has no refresh_token" }
-    }
-    let raw_next = refresh_fn(rt)?
-    let next_tok = OAuthToken {
-        access_token: raw_next.access_token,
-        refresh_token: match move raw_next.refresh_token {
-            .Some(new_rt) => .Some(new_rt)
-            .None => .Some(rt)
-        },
-        expires_at_ms: raw_next.expires_at_ms,
-        token_type: raw_next.token_type,
-    }
-    let updated: Vec<(str, OAuthToken)> = []
-    for e in move entries {
-        if e.0 == provider {
-            updated.push((provider.clone(), next_tok.clone()))
-        } else {
-            updated.push(move e)
-        }
-    }
-    write_entries_atomic_0600(store_path, updated.view_of())?
-    next_tok
+    refresh_locked(store_path, provider, .None, refresh_fn)?
 }

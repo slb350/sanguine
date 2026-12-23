@@ -7,6 +7,7 @@ pub struct ProviderConfig {
     pub base_url: str = ""
     pub api_key_env: str = ""
     pub api_key_cmd: Vec<str> = []
+    pub replay_reasoning: Option<bool> = .None
 }
 
 @derive(Eq, Show)
@@ -59,6 +60,17 @@ pub struct SanguineConfig {
 @derive(Eq, Show)
 pub struct ConfigError {
     pub message: str
+}
+
+/// The strings in a TOML array; anything else in it is skipped.
+pub fn string_items(v: toml.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Array(items) {
+        for it in items {
+            if it is .Str(sv) { out.push(sv.clone()) }
+        }
+    }
+    out
 }
 
 pub fn SanguineConfig.default() -> SanguineConfig {
@@ -131,14 +143,9 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
                     pcfg.api_key_env = ake
                 }
                 if e.value.get("api_key_cmd") is .Some(cmd_val) {
-                    if cmd_val is .Array(items) {
-                        for it in items {
-                            if it is .Str(sv) {
-                                pcfg.api_key_cmd.push(sv.clone())
-                            }
-                        }
-                    }
+                    pcfg.api_key_cmd = string_items(cmd_val)
                 }
+                pcfg.replay_reasoning = e.value.get_bool("replay_reasoning")
                 cfg.providers.push(move pcfg)
             }
         }
@@ -176,14 +183,11 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
                         .None => 0u16
                     }
                     let cb_path = e.value.get_str("callback_path") ?? "/callback"
-                    let hosts: Vec<str> = []
-                    if e.value.get("allowed_hosts") is .Some(.Array(items)) {
-                        for it in items {
-                            if it is .Str(hv) && !hv.is_empty() {
-                                hosts.push(hv.clone())
-                            }
-                        }
+                    let hosts = match e.value.get("allowed_hosts") {
+                        .Some(v) => string_items(v)
+                        .None => []
                     }
+                    hosts.retain({ h => !h.is_empty() })
                     cfg.oauth_providers.push(OAuthConfig {
                         name: e.key.clone(),
                         auth_url,

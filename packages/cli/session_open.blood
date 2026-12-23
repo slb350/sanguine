@@ -1,0 +1,131 @@
+namespace sanguine.cli
+
+pub fn format_wall_session_id(wall_ns: i64) -> str {
+    let clamped = if wall_ns < 0i64 { 0i64 } else { wall_ns }
+    let dt = std.time.utc(std.time.Timestamp { ns: clamped })
+    let base = std.time.format_civil(dt, "%Y%m%d-%H%M%S")
+    let nanos = std.time.format_civil(dt, "%N")
+    let sub = if nanos.len() >= 9 { nanos[0..9].clone() } else { "000000000" }
+    "session-${base}-${sub}"
+}
+
+priv fn find_latest_session_id(sessions_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let list_res = try std.sys.Fs.list(sessions_dir)
+    let .Ok(entries) = move list_res else { return .None }
+    let best_id: Option<str> = .None
+    let best_mtime: i64 = -1i64
+    let best_name: str = ""
+    for e in entries {
+        if !e.name.ends_with(".jsonl") || e.name.len() <= 6 {
+            continue
+        }
+        let stem = e.name[0..e.name.len() - 6].clone()
+        if !sanguine.core.is_safe_session_id(stem) {
+            continue
+        }
+        let full = std.path.join(sessions_dir, e.name)
+        let st_res = try std.sys.Fs.stat(full)
+        let mtime = match st_res {
+            .Ok(st) => st.modified.ns
+            .Err(_) => 0i64
+        }
+        let is_newer = best_id is .None || mtime > best_mtime || (mtime == best_mtime && e.name > best_name)
+        if is_newer {
+            best_mtime = mtime
+            best_name = e.name.clone()
+            best_id = .Some(stem)
+        }
+    }
+    best_id
+}
+
+/// The session to open: `requested`, or the one used last in this project if that is `.None`.
+priv fn session_id_for(sessions_dir: str, requested: Option<str>) -> str needs { std.sys.Fs } {
+    requested.clone() ?? find_latest_session_id(sessions_dir) ?? "session-default"
+}
+
+priv fn check_session_id(id: str) fails { ArgError } {
+    if !sanguine.core.is_safe_session_id(id) {
+        fail ArgError { message: "invalid session ID `$id` (path separators and `..` are not allowed)" }
+    }
+}
+
+/// Keeps other processes out of a session. Two of them would overwrite each other's turns.
+pub struct SessionLock {
+    /// Empty where locks don't work, as on some network drives.
+    priv fds: Vec<std.os.Fd>
+}
+
+pub fn lock_session(sessions_dir: str, id: str) -> SessionLock needs { std.sys.Fs } fails { ArgError } {
+    check_session_id(id)?
+    let lock = SessionLock { fds: [] }
+    if (try std.sys.Fs.make_dir_all(sessions_dir)) is .Err(_) { return lock }
+    let opened = try std.sys.Fs.open(std.path.join(sessions_dir, "${id}.lock"), .ReadWriteCreateNoFollow)
+    let .Ok(fd) = move opened else { return lock }
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) is .Err(e) {
+        std.sys.Fs.close_quiet(move fd)
+        SessionLock.release(move lock)
+        if e.kind is .WouldBlock {
+            fail ArgError { message: "session `$id` is open in another Sanguine. Close it there, or start a new session." }
+        }
+        return SessionLock { fds: [] }
+    }
+    lock.fds.push(move fd)
+    lock
+}
+
+pub fn SessionLock.release(move l: SessionLock) needs { std.sys.Fs } {
+    let SessionLock { fds } = move l
+    for fd in move fds {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Opens session `requested_id`, or the one used last if that is `.None`, and resumes it if its file
+/// exists. An ID that could lead out of `sessions_dir` is refused.
+pub fn open_or_resume_session(
+    sessions_dir: str,
+    cwd: str,
+    requested_id: Option<str>,
+    move spec: sanguine.llm.ModelSpec,
+    thinking: sanguine.llm.ThinkingLevel,
+    cli_mode: Option<sanguine.core.ExecutionMode>,
+    default_mode: sanguine.core.ExecutionMode,
+    max_steps_per_turn: u64,
+    api_key: str,
+) -> (sanguine.agent.AgentSession, Option<str>) needs { std.sys.Fs } fails { ArgError } {
+    let sid = session_id_for(sessions_dir, requested_id)
+    check_session_id(sid)?
+    let sess_path = std.path.join(sessions_dir, "${sid}.jsonl")
+    let eff_mode = cli_mode ?? default_mode
+    let sess = sanguine.agent.AgentSession.new(sid, cwd, sess_path, move spec, thinking, eff_mode, api_key)
+    sess.max_steps_per_turn = max_steps_per_turn
+    let warn_msg = sess.load_agents_md()
+
+    let exists = (try std.sys.Fs.exists(sess_path)).ok() ?? false
+    if exists {
+        let raw_res = try std.sys.Fs.read(sess_path)
+        let .Ok(raw_bytes) = move raw_res else {
+            fail ArgError { message: "failed to read existing session file `$sess_path`" }
+        }
+        let load_res = try sanguine.core.SessionTree.from_jsonl_bytes(raw_bytes.view_of())
+        let .Ok(report) = move load_res else {
+            fail ArgError { message: "corrupted session file `$sess_path`" }
+        }
+        if report.dropped_trailing_bytes > 0 {
+            let note = "recovered `$sess_path` (dropped ${report.dropped_trailing_bytes} truncated trailing bytes)"
+            warn_msg = match warn_msg {
+                .Some(w) => .Some("$w; $note")
+                .None => .Some(note)
+            }
+        }
+        sess.resume(move report, raw_bytes.view_of())
+        // Replay recorded ModeSwitch along active branch unless explicit `--mode` CLI flag overrides it
+        if cli_mode is .None {
+            for entry in sess.active_branch() {
+                if entry.kind is .ModeSwitch { mode } { sess.mode = mode }
+            }
+        }
+    }
+    (move sess, warn_msg)
+}
