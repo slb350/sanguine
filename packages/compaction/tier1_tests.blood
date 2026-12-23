@@ -1,0 +1,377 @@
+namespace sanguine.compaction.tests
+
+priv fn bytes_of(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn oai_text_sse(text: str) -> Vec<u8> {
+    bytes_of("data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(text)}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+}
+
+priv fn make_sample_branch() -> (sanguine.core.SessionTree, str, str, str, str) {
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("fix auth login bug"))
+    let a1_call = tree.append(.Some(u1.clone()), 2u64, assistant_msg([
+        .ToolUse { id: "tu_1", name: "read", args_json: "{\"path\":\"auth.blood\"}" },
+    ]))
+    let t1 = tree.append(.Some(a1_call.clone()), 3u64, tool_msg("tu_1", [.Text { text: "fn login() {}" }]))
+    let a1 = tree.append(.Some(t1), 4u64, assistant_msg([.Text { text: "Found the login issue." }]))
+    let u2 = tree.append(.Some(a1.clone()), 5u64, user_msg("now verify tests"))
+    let a2 = tree.append(.Some(u2), 6u64, assistant_msg([.Text { text: "All tests pass." }]))
+    (move tree, u1, a1_call, a1, a2)
+}
+
+test "allocate_user_prompt_budget keeps all earlier prompts when one prompt is a 50 KB pasted log" {
+    let huge_log = std.text.repeat("LOG_LINE_0123456789\n", 2_500) // 50 KB
+    let prompts: Vec<str> = ["fix auth", "check tests", huge_log, "now ship"]
+    let kept = sanguine.compaction.allocate_user_prompt_budget(prompts.view_of(), 4_096u64)
+    assert kept.len() == 4
+    assert kept[0] == "fix auth"
+    assert kept[1] == "check tests"
+    assert kept[3] == "now ship"
+    assert kept[2].contains("...[truncated]")
+    let total_bytes: u64 = kept[0].len() + kept[1].len() + kept[2].len() + kept[3].len()
+    assert total_bytes <= 4_096u64
+}
+
+test "collect_survival_bundle carries forward user prompts attachments and loaded skills across two consecutive compactions" {
+    let tree = sanguine.core.SessionTree.new()
+    let img1 = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "uimg1.png", width: 800u32, height: 600u32 }
+    let img2 = sanguine.core.ContentBlock.Image { media_type: .Jpeg, artifact_id: "uimg2.jpg", width: 640u32, height: 480u32 }
+
+    let u1 = tree.append(.None, 1u64, .Message {
+        msg: sanguine.core.Message { role: .User, blocks: [.Text { text: "prompt one" }, img1.clone()] },
+    })
+    let a1 = tree.append(.Some(u1), 2u64, assistant_msg([.Text { text: "done one" }]))
+    let prev_state = sanguine.compaction.CompactionState {
+        extraction: sanguine.compaction.CompactionExtraction { cut_after_entry_id: a1.clone(), goal: "g1" },
+        preserved_user_prompts: ["prompt one"],
+        preserved_attachments: [img1.clone()],
+        loaded_skills: ["blood"],
+        pinned_items: ["keep invariant A"],
+    }
+    let cp1 = tree.append(.Some(a1.clone()), 3u64, .CompactionCheckpoint {
+        compacted_up_to_id: a1.clone(),
+        summary: "summary 1",
+        state_json: std.json.encode(prev_state),
+    })
+    let sk2 = tree.append(.Some(cp1), 4u64, .ContextUpdate {
+        text: "<context-update>\nloaded skill sanguine\n</context-update>",
+        parts: [sanguine.core.ContextPart { key: "skill:sanguine", digest: "abc123" }],
+    })
+    let u2 = tree.append(.Some(sk2), 5u64, .Message {
+        msg: sanguine.core.Message { role: .User, blocks: [.Text { text: "prompt two" }, img2.clone()] },
+    })
+    let a2 = tree.append(.Some(u2), 6u64, assistant_msg([.Text { text: "done two" }]))
+
+    let branch = tree.branch_path(a2)?
+    let (prompts, atts, skills) = sanguine.compaction.collect_survival_bundle(branch.view_of(), a2, 128_000u64)
+    assert prompts == ["prompt one", "prompt two"]
+    assert atts.len() == 2 && atts[0] == img1 && atts[1] == img2
+    assert skills.contains("blood") && skills.contains("sanguine")
+}
+
+test "snap_valid_cut_point never splits a ToolUse from its matching ToolResult" {
+    let (tree, u1, a1_call, _a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    // Passing the Assistant ToolUse entry ID must snap back to u1 (the clean boundary before ToolUse),
+    // never leaving t1's ToolResult orphaned after the cut!
+    let snapped = sanguine.compaction.snap_valid_cut_point(branch.view_of(), a1_call, 128_000u64)
+    assert snapped == .Some(u1)
+
+    // A branch with ONLY an uncompleted ToolUse has no clean cut point before it
+    let broken = sanguine.core.SessionTree.new()
+    let only_call = broken.append(.None, 1u64, assistant_msg([.ToolUse { id: "x1", name: "read", args_json: "{}" }]))
+    let broken_branch = broken.branch_path(only_call)?
+    assert sanguine.compaction.snap_valid_cut_point(broken_branch.view_of(), only_call, 128_000u64) is .None
+}
+
+test "the extraction request lists the cut points the model may choose" {
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let cands = sanguine.compaction.cut_candidates(branch.view_of())
+    assert cands.len() >= 3
+
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec: spec.clone(), thinking: lvl, api_key: "" }
+    let req = sanguine.llm.ChatRequest {
+        system: "FROZEN_SYS",
+        messages: [sanguine.core.Message.user_text("hi")],
+        tools: [],
+    }
+
+    // 1. Valid candidate ID returned by model is used as given
+    let good_json = "{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"fix auth\",\"active_decisions\":[\"use pkce\"],\"touched_files\":[\"auth.blood\"],\"verified_facts\":[\"repro confirmed\"],\"open_tasks\":[\"ship\"],\"failing_checks\":[],\"artifact_refs\":[],\"narrative_summary\":\"Investigated auth.\"}"
+    let stub1 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(good_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub1)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.llm.LlmTransport.Stub(stub1),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out1 = sanguine.compaction.run_tier1_extract(
+            "s_t1", "manual", branch.view_of(), req, sess_target, .None, 10_000u64, "", cs.token(),
+        )
+        assert out1 is .Extracted { cut_after_entry_id, .. } && cut_after_entry_id == a1
+        let sent_body = std.sync.Shared.with_mutex(stub1) { s => s.seen_requests[0].body.clone() }
+        for c in cands {
+            assert sent_body.contains(c.entry_id)
+        }
+    }
+
+    // 2. Unknown ID returned by model falls back to a clean cut point
+    let bad_id_json = "{\"cut_after_entry_id\":\"nonexistent_999\",\"goal\":\"fix auth\",\"narrative_summary\":\"summary\"}"
+    let stub2 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(bad_id_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub2)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.llm.LlmTransport.Stub(stub2),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out2 = sanguine.compaction.run_tier1_extract(
+            "s_t1", "manual", branch.view_of(), req, sess_target, .None, 10_000u64, "", cs.token(),
+        )
+        assert out2 is .Extracted { cut_after_entry_id, .. } && cands.any({ c => c.entry_id == cut_after_entry_id })
+    }
+}
+
+test "tier1 retries an overloaded provider" {
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec, thinking: lvl, api_key: "" }
+    let req = sanguine.llm.ChatRequest { system: "SYS", messages: [sanguine.core.Message.user_text("hi")], tools: [] }
+    let ok_json = "{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"g\",\"narrative_summary\":\"ok\"}"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse {
+            error: .Some(.HttpStatus { status: 529u16, body: "{\"error\":{\"type\":\"overloaded_error\"}}", retry_after: .Some("0") }),
+        },
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(ok_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_retry", "auto", branch.view_of(), req, sess_target, .None, 10_000u64, "", cs.token(),
+        )
+        assert out is .Extracted { .. }
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert reqs == 2
+    }
+}
+
+test "without decision_model the session's model is used" {
+    // Default config leaves decision_model empty so local sessions never route transcripts to Anthropic!
+    let cfg = sanguine.llm.SanguineConfig.default()
+    assert cfg.decision_model.is_empty()
+
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let local_spec = sanguine.llm.ModelSpec {
+        provider: "homelab",
+        id: "qwen3-coder",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:8080/v1",
+        n_ctx: 65_536u64,
+        max_output_tokens: 16_384u64,
+    }
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec: local_spec, thinking: .Off, api_key: "" }
+    let req = sanguine.llm.ChatRequest { system: "LOCAL_SYS", messages: [sanguine.core.Message.user_text("hi")], tools: [] }
+    let ok_json = "{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"local goal\",\"narrative_summary\":\"local\"}"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(ok_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_loc", "auto", branch.view_of(), req, sess_target, .None, 5_000u64, "", cs.token(),
+        )
+        assert out is .Extracted { .. }
+        let url = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].url.clone() }
+        assert url == "http://127.0.0.1:8080/v1/chat/completions"
+    }
+}
+
+test "tier1 reuses exact session PromptPrefix and tools when decision model matches session model" {
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec: spec.clone(), thinking: lvl, api_key: "" }
+    let tools: Vec<sanguine.core.ToolSpec> = [
+        sanguine.core.ToolSpec { name: "read", description: "read a file", schema_json: "{\"type\":\"object\"}" },
+    ]
+    let req = sanguine.llm.ChatRequest {
+        system: "EXACT_FROZEN_SYSTEM_PREFIX_XYZ",
+        messages: [sanguine.core.Message.user_text("fix auth login bug")],
+        tools: move tools,
+    }
+    let ok_json = "{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"g\",\"narrative_summary\":\"s\"}"
+
+    let dec_opts: Vec<Option<sanguine.compaction.DecisionModelTarget>> = [.None, .Some(sess_target.clone())]
+    for dec_opt in dec_opts {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+            sanguine.llm.StubResponse { chunks: [oai_text_sse(ok_json)] },
+        ]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs,
+            std.sys.Clock.Fixed,
+            std.sys.Random.Fixed,
+            std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"),
+            sanguine.core.HookBus.Noop,
+            sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let out = sanguine.compaction.run_tier1_extract(
+                "s_cache", "manual", branch.view_of(), req, sess_target, dec_opt, 8_000u64, "", cs.token(),
+            )
+            assert out is .Extracted { .. }
+            let body = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].body.clone() }
+            assert body.contains("EXACT_FROZEN_SYSTEM_PREFIX_XYZ")
+            assert body.contains("\"tools\":[") && body.contains("\"read\"")
+            assert body.contains("Do not call any tools")
+            assert !body.contains("\"max_tokens\"") && !body.contains("\"max_completion_tokens\"")
+        }
+    }
+}
+
+test "tier1 uses lean standalone prompt without tools when decision model differs from session model" {
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let (sess_spec, sess_lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+    let (dec_spec, dec_lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec: sess_spec, thinking: sess_lvl, api_key: "" }
+    let dec_target = sanguine.compaction.DecisionModelTarget { spec: dec_spec, thinking: dec_lvl, api_key: "" }
+    let req = sanguine.llm.ChatRequest {
+        system: "BIG_SESSION_SYSTEM_PROMPT",
+        messages: [sanguine.core.Message.user_text("hi")],
+        tools: [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" }],
+    }
+    let fenced = "```json\n{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"ship m3\",\"active_decisions\":[\"use json\"],\"narrative_summary\":\"clean\"}\n```"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(fenced)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_lean", "manual", branch.view_of(), req, sess_target, .Some(dec_target), 8_000u64, "", cs.token(),
+        )
+        assert out is .Extracted { state, .. } && state.extraction.goal == "ship m3"
+        let body = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].body.clone() }
+        assert !body.contains("BIG_SESSION_SYSTEM_PROMPT")
+        assert !body.contains("\"tools\"")
+    }
+}
+
+priv layer PreCompactSpy(decision: sanguine.core.HookDecision): sanguine.core.HookBus {
+    fn wants(point: sanguine.core.HookPoint) -> bool { point == .PreCompact }
+    fn fire(
+        point: sanguine.core.HookPoint,
+        _payload_json: str,
+        _cancel: Option<std.tasks.CancelToken>,
+    ) -> sanguine.core.HookDecision {
+        if point == .PreCompact { decision.clone() } else { .Continue }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "tier1 honors pre_compact hook veto and injects pinned_items into CompactionState" {
+    let (tree, _u1, _a1_call, a1, leaf) = make_sample_branch()
+    let branch = tree.branch_path(leaf)?
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess_target = sanguine.compaction.DecisionModelTarget { spec, thinking: lvl, api_key: "" }
+    let req = sanguine.llm.ChatRequest { system: "SYS", messages: [sanguine.core.Message.user_text("hi")], tools: [] }
+
+    // 1. Veto returns .Vetoed without calling LlmTransport
+    let stub1 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
+    defer std.sync.Shared.release_mutex(move stub1)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        PreCompactSpy(.Deny { reason: "mid-migration" }),
+        sanguine.llm.LlmTransport.Stub(stub1),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_veto", "auto", branch.view_of(), req, sess_target, .None, 8_000u64, "", cs.token(),
+        )
+        assert out == .Vetoed { reason: "mid-migration" }
+        assert (std.sync.Shared.with_mutex(stub1) { s => s.seen_requests.len() }) == 0
+    }
+
+    // 2. CompactHints carries pinned_items into CompactionState and guidance into extraction prompt
+    let ok_json = "{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"g\",\"narrative_summary\":\"ok\"}"
+    let stub2 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_sse(ok_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub2)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        PreCompactSpy(.CompactHints { pinned_items: ["never drop port 8443"], guidance: "focus on tls" }),
+        sanguine.llm.LlmTransport.Stub(stub2),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_pins", "auto", branch.view_of(), req, sess_target, .None, 8_000u64, "", cs.token(),
+        )
+        assert out is .Extracted { state, .. } && state.pinned_items == ["never drop port 8443"]
+        let body = std.sync.Shared.with_mutex(stub2) { s => s.seen_requests[0].body.clone() }
+        assert body.contains("focus on tls") && body.contains("never drop port 8443")
+    }
+}

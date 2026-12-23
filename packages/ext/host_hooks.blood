@@ -95,7 +95,7 @@ pub fn ExtensionHost.prepare_hook(
 ) -> PreparedHook {
     let hook = hook_point_name(point)
     let blocked_reason: Option<str> = .None
-    if point == .ToolCall || point == .PreRequest || point == .ToolResult {
+    if point == .ToolCall || point == .PreRequest || point == .ToolResult || point == .PreCompact {
         for fg in h.failed_guards {
             if failed_guard_blocks(fg, hook) {
                 blocked_reason = .Some("fail-closed guard `${fg.name}` did not start cleanly (${fg.reason})")
@@ -231,6 +231,8 @@ priv fn ask_prepared_hooks(
     let tr_is_error = (try { init_cur.field("is_error")?.as_bool()? }).ok() ?? false
     let payload = payload_json.clone()
     let decision = sanguine.core.HookDecision.Continue
+    let merged_pins: Vec<str> = []
+    let merged_guidance: Vec<str> = []
     for t in targets {
         let ext_name = t.ext_name.clone()
         let policy = t.policy
@@ -257,6 +259,17 @@ priv fn ask_prepared_hooks(
                     decision = .ReplaceOutput { text }
                     continue
                 }
+                .Ok(.CompactHints { pinned_items, guidance }) => {
+                    for p in pinned_items {
+                        if !merged_pins.contains(p) {
+                            merged_pins.push(p.clone())
+                        }
+                    }
+                    if !guidance.trim().is_empty() {
+                        merged_guidance.push(guidance.trim())
+                    }
+                    continue
+                }
                 .Err(why) => why
             }
             .Failed { err: .Cancelled { .. } } => {
@@ -274,6 +287,12 @@ priv fn ask_prepared_hooks(
         }
         outbox_push_ui(outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem" })
     }
+    if point == .PreCompact && (!merged_pins.is_empty() || !merged_guidance.is_empty()) {
+        return .CompactHints {
+            pinned_items: move merged_pins,
+            guidance: std.text.join(merged_guidance, "\n"),
+        }
+    }
     decision
 }
 
@@ -285,7 +304,7 @@ pub fn execute_prepared_hook(
     cancel: Option<std.tasks.CancelToken>,
 ) -> sanguine.core.HookDecision needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     defer release_prepared_hook(move plan)
-    if point == .ToolCall || point == .PreRequest || point == .ToolResult {
+    if point == .ToolCall || point == .PreRequest || point == .ToolResult || point == .PreCompact {
         let dec = ask_prepared_hooks(
             plan.blocked_reason,
             plan.targets.view_of(),

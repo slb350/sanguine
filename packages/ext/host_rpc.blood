@@ -404,13 +404,53 @@ priv fn call_rpc(
     }
 }
 
+priv fn parse_compact_hints(raw: str) -> (Vec<str>, str) {
+    let pins: Vec<str> = []
+    let guidance = ""
+    if (try std.json.Value.parse(raw)) is .Ok(v) {
+        if v.get_view("pinned_items") is .Some(arr) && arr is .List { items } {
+            for it in items.view_of() {
+                if it is .Str { value } {
+                    let t = value.trim()
+                    if !t.is_empty() && !pins.contains(t) {
+                        pins.push(t)
+                    }
+                }
+            }
+        }
+        if sanguine.core.json_str(v, "guidance") is .Some(g) {
+            guidance = g.trim()
+        }
+    }
+    (move pins, guidance)
+}
+
 /// What a reply to `hook.fire` asks for. Anything unclear is an error, not consent: a guard that
 /// answers `{}` or misspells `deny` hasn't allowed the call.
 priv fn parse_hook_reply(point: sanguine.core.HookPoint, raw: str) -> Result<sanguine.core.HookDecision, str> {
     let cur = std.json.Cursor.new(raw)
     let action = (try { cur.field("action")?.as_str()? }).ok() ?? ""
     match action {
-        "continue" => .Ok(.Continue)
+        "continue" => {
+            if point == .PreCompact {
+                let (pinned_items, guidance) = parse_compact_hints(raw)
+                if !pinned_items.is_empty() || !guidance.is_empty() {
+                    return .Ok(.CompactHints { pinned_items: move pinned_items, guidance })
+                }
+            }
+            .Ok(.Continue)
+        }
+        "pin" | "hints" => {
+            if point != .PreCompact {
+                return .Err("`$action` is only valid on `pre_compact`")
+            }
+            let (pinned_items, guidance) = parse_compact_hints(raw)
+            if pinned_items.is_empty() && guidance.is_empty() {
+                .Ok(.Continue)
+            } else {
+                .Ok(.CompactHints { pinned_items: move pinned_items, guidance })
+            }
+        }
         "deny" => .Ok(.Deny { reason: (try { cur.field("reason")?.as_str()? }).ok() ?? "" })
         "rewrite_args" => {
             if point != .ToolCall {

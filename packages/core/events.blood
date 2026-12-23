@@ -135,6 +135,7 @@ pub enum HookDecision {
     Deny { reason: str }
     RewriteArgs { args_json: str }
     ReplaceOutput { text: str }
+    CompactHints { pinned_items: Vec<str>, guidance: str }
 }
 
 @derive(Eq, Show)

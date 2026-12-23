@@ -1,0 +1,439 @@
+namespace sanguine.compaction
+
+priv const COMPACT_SYSTEM_PROMPT: str = "You are a precise coding-session compaction engine. Extract structured working state and choose a clean compaction cut point from the provided entry IDs. Output ONLY a single valid JSON object with no surrounding prose."
+
+priv fn single_line_preview(raw: str, max_bytes: u64) -> str {
+    let flat = std.text.replace(std.text.replace(raw.trim(), "\r", " "), "\n", " ")
+    if flat.len() <= max_bytes {
+        return flat
+    }
+    let cut = flat.floor_char_boundary(max_bytes)
+    "${flat[0..cut]}..."
+}
+
+priv fn candidate_label(msg: sanguine.core.Message) -> str {
+    let role = match msg.role {
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+        .System => "system"
+    }
+    let first = msg.first_text()
+    if !first.is_empty() {
+        return "${role}: ${single_line_preview(first, 80u64)}"
+    }
+    for b in msg.blocks {
+        match b {
+            .ToolUse { name, .. } => return "${role}: tool_use ${name}"
+            .ToolResult { tool_use_id, .. } => return "${role}: tool_result ${tool_use_id}"
+            .Image { media_type, width, height, .. } => return "${role}: image ${width}x${height} ${media_type.mime()}"
+            _ => {}
+        }
+    }
+    role
+}
+
+/// Lists every active entry on `branch` after which no tool call is left open, so the decision
+/// model can select a clean cut point by ID without ever splitting a `ToolUse` / `ToolResult` pair.
+pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate> {
+    let start = active_start_after_compaction(branch)
+    let open_tools: Set<str> = Set.new()
+    let out: Vec<CutCandidate> = []
+    for i in start..branch.len() {
+        let e = branch[i]
+        let .Message { msg } = e.kind else { continue }
+        if msg.role == .Assistant {
+            for b in msg.blocks {
+                if b is .ToolUse { id, .. } {
+                    let _ = open_tools.insert(id.clone())
+                }
+            }
+        } else if msg.role == .Tool {
+            for b in msg.blocks {
+                if b is .ToolResult { tool_use_id, .. } {
+                    let _ = open_tools.remove(tool_use_id)
+                }
+            }
+        }
+        if open_tools.is_empty() {
+            out.push(CutCandidate {
+                entry_id: e.id.clone(),
+                label: candidate_label(msg),
+            })
+        }
+    }
+    out
+}
+
+/// Validates and snaps `candidate_id` to a clean cut point in `branch`:
+/// - Valid candidate IDs (no open tool calls after them) are returned as-is.
+/// - An ID that exists in `branch` mid-tool-call snaps back to the latest clean candidate before it.
+/// - An unknown/empty ID becomes the latest clean candidate before the newest `TIER0_KEEP_PCT` of
+///   `n_ctx` (or the latest clean candidate if all candidates lie inside that suffix).
+/// - Returns `.None` if no valid clean cut exists.
+pub fn snap_valid_cut_point(
+    branch: [sanguine.core.SessionEntry],
+    candidate_id: str,
+    n_ctx: u64,
+) -> Option<str> {
+    let cands = cut_candidates(branch)
+    if cands.is_empty() {
+        return .None
+    }
+    let clean_cand = candidate_id.trim()
+    if !clean_cand.is_empty() {
+        for c in cands {
+            if c.entry_id == clean_cand {
+                return .Some(c.entry_id.clone())
+            }
+        }
+        // Candidate exists in branch (e.g. an Assistant ToolUse mid-step): snap back strictly before it.
+        if find_entry_index(branch, clean_cand) is .Some(cand_idx) {
+            let best: Option<str> = .None
+            for c in cands {
+                if find_entry_index(branch, c.entry_id) is .Some(ci) && ci < cand_idx {
+                    best = .Some(c.entry_id.clone())
+                }
+            }
+            return best
+        }
+    }
+    // Unknown or empty ID: prefer the last candidate before the protected newest 20% window.
+    let effective = apply_masks(branch.to_vec())
+    let active_start = active_start_after_compaction(effective.view_of())
+    let protect_from = compute_protected_start(effective.view_of(), active_start, n_ctx)
+    let before_suffix: Option<str> = .None
+    for c in cands {
+        if find_entry_index(branch, c.entry_id) is .Some(ci) && ci < protect_from {
+            before_suffix = .Some(c.entry_id.clone())
+        }
+    }
+    if before_suffix is .Some(id) {
+        return .Some(id)
+    }
+    .Some(cands[cands.len() - 1u64].entry_id.clone())
+}
+
+priv fn format_extract_instruction(
+    cands: [CutCandidate],
+    instructions: str,
+    guidance: str,
+    pinned_items: [str],
+    cache_reuse: bool,
+) -> str {
+    let out = std.bytes.Bytes.new()
+    if cache_reuse {
+        out.push_str("Do not call any tools. ")
+    }
+    out.push_str("Compact this session up to a clean cut point and respond with ONLY a single JSON object matching this exact schema:\n")
+    out.push_str("{\n")
+    out.push_str("  \"cut_after_entry_id\": \"<one entry_id from the candidate list below>\",\n")
+    out.push_str("  \"goal\": \"<current user goal>\",\n")
+    out.push_str("  \"active_decisions\": [\"...\"],\n")
+    out.push_str("  \"touched_files\": [\"...\"],\n")
+    out.push_str("  \"verified_facts\": [\"...\"],\n")
+    out.push_str("  \"open_tasks\": [\"...\"],\n")
+    out.push_str("  \"failing_checks\": [\"...\"],\n")
+    out.push_str("  \"artifact_refs\": [\"...\"],\n")
+    out.push_str("  \"narrative_summary\": \"<concise summary of pre-cut history>\"\n")
+    out.push_str("}\n\n")
+    out.push_str("Valid cut_after_entry_id candidates (oldest to newest; choose one that keeps recent active work after the cut):\n")
+    for c in cands {
+        out.push_str("- ${c.entry_id}: ${c.label}\n")
+    }
+    if !pinned_items.is_empty() {
+        out.push_str("\nPinned items that MUST be preserved:\n")
+        for p in pinned_items {
+            out.push_str("- ${p}\n")
+        }
+    }
+    if !guidance.trim().is_empty() {
+        out.push_str("\nExtension compaction guidance:\n${guidance.trim()}\n")
+    }
+    if !instructions.trim().is_empty() {
+        out.push_str("\nUser compaction focus instructions:\n${instructions.trim()}\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn serialize_branch_for_standalone(branch: [sanguine.core.SessionEntry], max_tool_bytes: u64) -> str {
+    let start = active_start_after_compaction(branch)
+    let out = std.bytes.Bytes.new()
+    out.push_str("Session transcript (with entry IDs):\n")
+    for i in start..branch.len() {
+        let e = branch[i]
+        match e.kind {
+            .Message { msg } => {
+                out.push_str("[${e.id}] ${std.text.show(msg.role)}:\n")
+                for b in msg.blocks {
+                    match b {
+                        .Text { text } => {
+                            out.push_str(text)
+                            out.push_byte('\n')
+                        }
+                        .ToolUse { id, name, args_json } => {
+                            out.push_str("  tool_use(${id}) ${name}: ${single_line_preview(args_json, 256u64)}\n")
+                        }
+                        .ToolResult { tool_use_id, content, is_error } => {
+                            let tag = if is_error { "error" } else { "ok" }
+                            out.push_str("  tool_result(${tool_use_id}, ${tag}): ")
+                            for part in content {
+                                match part {
+                                    .Text { text } => {
+                                        if text.len() > max_tool_bytes {
+                                            let cut = text.floor_char_boundary(max_tool_bytes)
+                                            out.push_str("${text[0..cut]}...[truncated ${text.len()} B]")
+                                        } else {
+                                            out.push_str(text)
+                                        }
+                                    }
+                                    .ArtifactRef { artifact_id, preview, byte_len } => {
+                                        out.push_str("[artifact:${artifact_id} ${byte_len}B] ${single_line_preview(preview, 160u64)}")
+                                    }
+                                    .Image { media_type, artifact_id, width, height } => {
+                                        out.push_str("[image ${width}x${height} ${media_type.mime()} artifact:${artifact_id}]")
+                                    }
+                                    _ => {}
+                                }
+                                out.push_byte('\n')
+                            }
+                        }
+                        .Image { media_type, artifact_id, width, height } => {
+                            out.push_str("  [user image ${width}x${height} ${media_type.mime()} artifact:${artifact_id}]\n")
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            .CompactionCheckpoint { summary, state_json, .. } => {
+                out.push_str("[${e.id}] Prior compaction summary: ${summary}\n${state_json}\n")
+            }
+            .ContextUpdate { text, .. } => {
+                out.push_str("[${e.id}] ${single_line_preview(text, 256u64)}\n")
+            }
+            _ => {}
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn estimate_chat_request_tokens(req: sanguine.llm.ChatRequest) -> u64 {
+    let total = approx_tokens(req.system)
+    for t in req.tools {
+        total += approx_tokens(t.name) + approx_tokens(t.description) + approx_tokens(t.schema_json) + 16u64
+    }
+    for m in req.messages {
+        total += estimate_message_tokens(m)
+    }
+    total
+}
+
+priv fn hydrate_compaction_images(
+    session_id: str,
+    req: sanguine.llm.ChatRequest,
+) -> Map<str, Vec<u8>> needs { sanguine.core.ArtifactStore } {
+    let images: Map<str, Vec<u8>> = Map.new()
+    for m in req.messages {
+        for b in m.blocks {
+            match b {
+                .Image { artifact_id, .. } => {
+                    if !images.contains(artifact_id) {
+                        let bytes_opt: Option<Vec<u8>> = try sanguine.core.ArtifactStore.get_bytes(session_id, artifact_id)
+                        if bytes_opt is .Some(raw) {
+                            images.insert(artifact_id.clone(), move raw)
+                        }
+                    }
+                }
+                .ToolResult { content, .. } => {
+                    for cb in content {
+                        if cb is .Image { artifact_id, .. } && !images.contains(artifact_id) {
+                            let bytes_opt: Option<Vec<u8>> = try sanguine.core.ArtifactStore.get_bytes(session_id, artifact_id)
+                            if bytes_opt is .Some(raw) {
+                                images.insert(artifact_id.clone(), move raw)
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    images
+}
+
+priv fn extract_json_object_text(raw: str) -> str {
+    let t = raw.trim()
+    if t.starts_with("```") {
+        let body = if (try t.find("\n")) is .Ok(nl) && nl + 1u64 < t.len() {
+            t[nl + 1u64..t.len()].clone()
+        } else {
+            t
+        }
+        let trimmed = body.trim()
+        if trimmed.ends_with("```") && trimmed.len() >= 3u64 {
+            t = trimmed[0..trimmed.len() - 3u64].trim()
+        } else {
+            t = trimmed
+        }
+    }
+    if t.starts_with("{") && t.ends_with("}") {
+        return t
+    }
+    if (try t.find("{")) is .Ok(start) {
+        if (try std.text.rfind(t, "}")) is .Ok(end) && end >= start {
+            return t[start..end + 1u64].clone()
+        }
+    }
+    t
+}
+
+/// Runs Tier 1 compaction: fires `pre_compact` hooks (honoring vetoes, pins, and guidance),
+/// invokes the configured `decision` model (defaulting to the session model with exact prefix
+/// cache reuse when it fits the context window), decodes `CompactionExtraction`, snaps the cut
+/// point to a clean boundary, and collects the lossless survival bundle.
+pub fn run_tier1_extract(
+    session_id: str,
+    trigger: str,
+    branch: [sanguine.core.SessionEntry],
+    request: sanguine.llm.ChatRequest,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    total_tokens: u64,
+    instructions: str,
+    cancel: std.tasks.CancelToken,
+) -> Tier1Outcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let effective = apply_masks(branch.to_vec())
+    let cands = cut_candidates(effective.view_of())
+    if cands.is_empty() {
+        return .Failed { message: "no clean compaction cut point available on branch" }
+    }
+
+    let last_cand_id = cands[cands.len() - 1u64].entry_id.clone()
+    let pre_payload = "{\"trigger\":${std.json.encode(trigger)},\"tokens_before\":${total_tokens},\"n_ctx\":${session.spec.n_ctx},\"candidate_count\":${cands.len()},\"latest_cut_id\":${std.json.encode(last_cand_id)}}"
+    let pinned_items: Vec<str> = []
+    let guidance = ""
+    match sanguine.core.HookBus.fire(.PreCompact, pre_payload, .Some(cancel)) {
+        .Deny { reason } => return .Vetoed { reason }
+        .CompactHints { pinned_items: pins, guidance: g } => {
+            pinned_items = move pins
+            guidance = g
+        }
+        _ => {}
+    }
+    if cancel.is_cancelled() {
+        return .Cancelled
+    }
+
+    let same_model = match decision {
+        .None => true
+        .Some(d) => d.spec.provider == session.spec.provider && d.spec.id == session.spec.id
+    }
+    let target = match decision {
+        .Some(d) if !same_model => d
+        _ => session.clone()
+    }
+
+    let cache_prompt = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), true)
+    let req_with_prompt_tok = estimate_chat_request_tokens(request) + approx_tokens(cache_prompt) + 32u64
+    let fits_for_cache = target.spec.n_ctx == 0u64 || req_with_prompt_tok < (target.spec.n_ctx * 92u64) / 100u64
+
+    let (chat_req, images): (sanguine.llm.ChatRequest, Map<str, Vec<u8>>) = if same_model && fits_for_cache {
+        let msgs = request.messages.clone()
+        msgs.push(sanguine.core.Message.user_text(cache_prompt))
+        let reused = sanguine.llm.ChatRequest {
+            system: request.system.clone(),
+            messages: move msgs,
+            tools: request.tools.clone(),
+        }
+        let imgs = if target.spec.supports_images {
+            hydrate_compaction_images(session_id, reused)
+        } else {
+            Map.new()
+        }
+        (move reused, move imgs)
+    } else {
+        let tool_cap = if !fits_for_cache { TIER0_PREVIEW_BYTES } else { 2_048u64 }
+        let transcript = serialize_branch_for_standalone(effective.view_of(), tool_cap)
+        let lean_inst = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), false)
+        let lean_req = sanguine.llm.ChatRequest {
+            system: COMPACT_SYSTEM_PROMPT,
+            messages: [sanguine.core.Message.user_text("${transcript}\n${lean_inst}")],
+            tools: [],
+        }
+        (move lean_req, Map.new())
+    }
+
+    let est_req_tok = estimate_chat_request_tokens(chat_req)
+    let rem_ctx = if target.spec.n_ctx > est_req_tok { target.spec.n_ctx - est_req_tok } else { 0u64 }
+    let sreq = sanguine.llm.build_stream_request(
+        target.spec,
+        target.thinking,
+        target.api_key,
+        chat_req,
+        rem_ctx,
+        images,
+    )
+
+    let raw_out = std.bytes.Bytes.new()
+    let outcome = sanguine.llm.stream_with_retry(
+        sreq,
+        target.spec.kind,
+        cancel,
+        { _notice => {} },
+        { ev => if ev is .TextDelta { text } { raw_out.push_str(text) } },
+    )
+    match outcome {
+        .Cancelled => return .Cancelled
+        .Failed { message, .. } => return .Failed { message }
+        .Completed => {}
+    }
+
+    let raw_text = raw_out.to_str() ?? ""
+    let clean_json = extract_json_object_text(raw_text)
+    let parsed_res = try std.json.decode<CompactionExtraction>(clean_json)
+    let .Ok(extraction) = move parsed_res else {
+        return .Failed { message: "decision model returned malformed compaction JSON" }
+    }
+
+    let .Some(snapped_cut) = snap_valid_cut_point(effective.view_of(), extraction.cut_after_entry_id, session.spec.n_ctx) else {
+        return .Failed { message: "no clean compaction cut point available" }
+    }
+    extraction.cut_after_entry_id = snapped_cut.clone()
+
+    let (preserved_user_prompts, preserved_attachments, loaded_skills) = collect_survival_bundle(
+        effective.view_of(),
+        snapped_cut,
+        session.spec.n_ctx,
+    )
+
+    let state = CompactionState {
+        extraction: move extraction,
+        preserved_user_prompts: move preserved_user_prompts,
+        preserved_attachments: move preserved_attachments,
+        loaded_skills: move loaded_skills,
+        pinned_items: move pinned_items,
+        tokens_before: total_tokens,
+        tokens_after: 0u64,
+    }
+    // Estimate post-compaction token footprint (compacted state + surviving post-cut entries).
+    let state_tok = approx_tokens(std.json.encode(state)) + 32u64
+    let tail_tok: u64 = 0u64
+    if find_entry_index(effective.view_of(), snapped_cut) is .Some(ci) {
+        for j in (ci + 1u64)..effective.len() {
+            tail_tok += estimate_entry_tokens(effective[j])
+        }
+    }
+    state.tokens_after = state_tok + tail_tok
+
+    .Extracted {
+        cut_after_entry_id: snapped_cut,
+        state: move state,
+    }
+}

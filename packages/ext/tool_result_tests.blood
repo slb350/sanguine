@@ -110,3 +110,39 @@ test "cancelled fail_open tool_result hook withholds unverified output and exten
         assert dec is .Deny { .. }
     }
 }
+
+test "pre_compact hook merges pinned_items and guidance across extensions and supports deny veto" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-pre-compact-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let e1 = std.path.join(ext_dir, "01-pins")
+        let e2 = std.path.join(ext_dir, "02-guide")
+        std.sys.Fs.make_dir_all(e1)?
+        std.sys.Fs.make_dir_all(e2)?
+
+        let py1 = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize': res = {'tools':[],'commands':[]}\n    elif m == 'hook.fire': res = {'action':'pin','pinned_items':['pin-a','shared'],'guidance':'keep sql'}\n    else: res = {'ok':True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        let py2 = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize': res = {'tools':[],'commands':[]}\n    elif m == 'hook.fire':\n        p = json.loads(msg['params']['payload'])\n        if p.get('trigger') == 'veto_me': res = {'action':'deny','reason':'busy deploying'}\n        else: res = {'action':'continue','pinned_items':['shared','pin-b'],'guidance':'keep ports'}\n    else: res = {'ok':True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+
+        std.sys.write_text(std.path.join(e1, "main.py"), py1)?
+        std.sys.write_text(std.path.join(e1, "extension.toml"), "name = \"01-pins\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\npre_compact = \"fail_open\"\n")?
+        std.sys.write_text(std.path.join(e2, "main.py"), py2)?
+        std.sys.write_text(std.path.join(e2, "extension.toml"), "name = \"02-guide\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\npre_compact = \"fail_closed\"\n")?
+
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+
+        let merged = host.fire_hook(.PreCompact, "{\"trigger\":\"auto\"}", .None)
+        match merged {
+            .CompactHints { pinned_items, guidance } => {
+                assert pinned_items == ["pin-a", "shared", "pin-b"]
+                assert guidance.contains("keep sql") && guidance.contains("keep ports")
+            }
+            _ => assert false
+        }
+
+        let veto = host.fire_hook(.PreCompact, "{\"trigger\":\"veto_me\"}", .None)
+        assert veto == .Deny { reason: "busy deploying" }
+    }
+}

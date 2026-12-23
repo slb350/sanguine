@@ -118,7 +118,7 @@ priv fn prepare_call_hooks(
                 .None
             }
             .Deny { reason } => .Some(("denied by hook: $reason", "tool denied by hook: $reason"))
-            .ReplaceOutput { .. } => .None
+            .ReplaceOutput { .. } | .CompactHints { .. } => .None
         }
     }
     emit(out_events, .ToolCallStart { id: req.id.clone(), name: req.name.clone(), args_json: req.args_json.clone() })

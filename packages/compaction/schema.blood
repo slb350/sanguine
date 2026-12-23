@@ -75,3 +75,228 @@ pub fn estimate_entry_tokens(entry: sanguine.core.SessionEntry) -> u64 {
         _ => 0u64
     }
 }
+
+/// Structured working-state extraction returned by the decision model during Tier 1 compaction.
+@derive(Eq, Show, std.Json)
+pub struct CompactionExtraction {
+    pub cut_after_entry_id: str
+    pub goal: str
+    pub active_decisions: Vec<str> = []
+    pub touched_files: Vec<str> = []
+    pub verified_facts: Vec<str> = []
+    pub open_tasks: Vec<str> = []
+    pub failing_checks: Vec<str> = []
+    pub artifact_refs: Vec<str> = []
+    pub narrative_summary: str = ""
+}
+
+/// Complete serialized state persisted inside `EntryKind.CompactionCheckpoint.state_json`.
+@derive(Eq, Show, std.Json)
+pub struct CompactionState {
+    pub extraction: CompactionExtraction
+    pub preserved_user_prompts: Vec<str> = []
+    pub preserved_attachments: Vec<sanguine.core.ContentBlock> = []
+    pub loaded_skills: Vec<str> = []
+    pub pinned_items: Vec<str> = []
+    pub tokens_before: u64 = 0
+    pub tokens_after: u64 = 0
+}
+
+@derive(Eq, Show)
+pub struct DecisionModelTarget {
+    pub spec: sanguine.llm.ModelSpec
+    pub thinking: sanguine.llm.ThinkingLevel
+    pub api_key: str
+}
+
+@derive(Eq, Show)
+pub struct CutCandidate {
+    pub entry_id: str
+    pub label: str
+}
+
+@derive(Eq, Show)
+pub enum Tier1Outcome {
+    Vetoed { reason: str }
+    Cancelled
+    Failed { message: str }
+    Extracted { cut_after_entry_id: str, state: CompactionState }
+}
+
+priv const TRUNC_MARKER: str = "...[truncated]"
+
+/// Water-filling proportional allocator for preserved user prompts: short prompts stay 100%
+/// verbatim while long prompts share the remaining budget equally with an explicit
+/// `...[truncated]` marker, so a single large pasted log never crowds out earlier prompts.
+pub fn allocate_user_prompt_budget(prompts: [str], total_budget_bytes: u64) -> Vec<str> {
+    let n = prompts.len()
+    if n == 0u64 {
+        return []
+    }
+    let fixed: Vec<bool> = []
+    for _ in 0..n {
+        fixed.push(false)
+    }
+    let rem_budget = total_budget_bytes
+    let rem_count = n
+    loop {
+        if rem_count == 0u64 {
+            break
+        }
+        let share = rem_budget / rem_count
+        let settled_any = false
+        for i in 0..n {
+            if !fixed[i] && prompts[i].len() <= share {
+                fixed[i] = true
+                rem_budget -= prompts[i].len()
+                rem_count -= 1u64
+                settled_any = true
+            }
+        }
+        if !settled_any {
+            break
+        }
+    }
+    let long_share = if rem_count > 0u64 { rem_budget / rem_count } else { 0u64 }
+    let out: Vec<str> = []
+    for i in 0..n {
+        if fixed[i] {
+            out.push(prompts[i].clone())
+        } else {
+            let p = prompts[i]
+            if long_share <= TRUNC_MARKER.len() {
+                let cut = p.floor_char_boundary(std.num.min<u64>(p.len(), long_share))
+                out.push(p[0..cut].clone())
+            } else {
+                let body_cap = long_share - TRUNC_MARKER.len()
+                let cut = p.floor_char_boundary(std.num.min<u64>(p.len(), body_cap))
+                out.push("${p[0..cut]}${TRUNC_MARKER}")
+            }
+        }
+    }
+    out
+}
+
+priv fn prompt_budget_bytes_for(n_ctx: u64) -> u64 {
+    let raw = n_ctx / 2u64
+    if raw < 4_096u64 {
+        4_096u64
+    } else if raw > 32_768u64 {
+        32_768u64
+    } else {
+        raw
+    }
+}
+
+priv fn image_block_id(b: sanguine.core.ContentBlock) -> Option<str> {
+    match b {
+        .Image { artifact_id, .. } => .Some(artifact_id.clone())
+        _ => .None
+    }
+}
+
+/// Collects user prompts, user-attached images, and loaded skill names that MUST survive
+/// compaction up through `cut_after_entry_id`, carrying forward everything from any prior
+/// `CompactionCheckpoint` on the branch without duplication.
+pub fn collect_survival_bundle(
+    branch: [sanguine.core.SessionEntry],
+    cut_after_entry_id: str,
+    n_ctx: u64,
+) -> (Vec<str>, Vec<sanguine.core.ContentBlock>, Vec<str>) {
+    if branch.is_empty() {
+        return ([], [], [])
+    }
+    let cut_idx = find_entry_index(branch, cut_after_entry_id) ?? (branch.len() - 1u64)
+
+    let prompts: Vec<str> = []
+    let attachments: Vec<sanguine.core.ContentBlock> = []
+    let seen_att_ids: Set<str> = Set.new()
+    let skills: Vec<str> = []
+
+    // Carry forward survival bundle from the latest CompactionCheckpoint at or before cut_idx.
+    let scan_start: u64 = 0u64
+    let prev_cp_idx: Option<u64> = {
+        let j = cut_idx + 1u64
+        let found: Option<u64> = .None
+        while j > 0u64 {
+            j -= 1u64
+            if branch[j].kind is .CompactionCheckpoint { .. } {
+                found = .Some(j)
+                break
+            }
+        }
+        found
+    }
+    if prev_cp_idx is .Some(cpi) {
+        if branch[cpi].kind is .CompactionCheckpoint { compacted_up_to_id, state_json, .. } {
+            if (try std.json.decode<CompactionState>(state_json)) is .Ok(prev) {
+                for pr in prev.preserved_user_prompts {
+                    prompts.push(pr.clone())
+                }
+                for att in prev.preserved_attachments {
+                    if image_block_id(att) is .Some(aid) {
+                        if seen_att_ids.insert(aid) {
+                            attachments.push(att.clone())
+                        }
+                    } else {
+                        attachments.push(att.clone())
+                    }
+                }
+                for sk in prev.loaded_skills {
+                    if !skills.contains(sk) {
+                        skills.push(sk.clone())
+                    }
+                }
+            }
+            scan_start = match find_entry_index(branch, compacted_up_to_id) {
+                .Some(prev_cut) => prev_cut + 1u64
+                .None => cpi + 1u64
+            }
+        }
+    }
+
+    for i in scan_start..(cut_idx + 1u64) {
+        match branch[i].kind {
+            .Message { msg } if msg.role == .User => {
+                let text_acc = std.bytes.Bytes.new()
+                for b in msg.blocks {
+                    match b {
+                        .Text { text } => {
+                            let t = text.trim()
+                            if !t.is_empty() {
+                                if !text_acc.is_empty() { text_acc.push_str("\n") }
+                                text_acc.push_str(t)
+                            }
+                        }
+                        .Image { artifact_id, .. } => {
+                            if seen_att_ids.insert(artifact_id.clone()) {
+                                attachments.push(b.clone())
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let joined = text_acc.to_str() ?? ""
+                if !joined.is_empty() {
+                    prompts.push(joined)
+                }
+            }
+            .ContextUpdate { parts, .. } => {
+                for part in parts {
+                    if part.key.starts_with("skill:") {
+                        let name = part.key[6..part.key.len()].clone()
+                        if part.digest.is_empty() {
+                            skills.retain({ s => s != name })
+                        } else if !skills.contains(name) {
+                            skills.push(name)
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let budgeted = allocate_user_prompt_budget(prompts.view_of(), prompt_budget_bytes_for(n_ctx))
+    (move budgeted, move attachments, move skills)
+}

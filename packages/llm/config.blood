@@ -47,7 +47,7 @@ pub struct OAuthConfig {
 @derive(Eq, Show)
 pub struct SanguineConfig {
     pub default_model: str = "anthropic/claude-opus-5-6:high"
-    pub decision_model: str = "anthropic/claude-haiku-5-5:off"
+    pub decision_model: str = ""
     pub mode: sanguine.core.ExecutionMode = .Auto
     pub max_steps_per_turn: u64 = 64
     pub providers: Vec<ProviderConfig> = []
