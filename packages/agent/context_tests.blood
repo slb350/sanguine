@@ -57,6 +57,7 @@ priv layer GrowingTools(log: std.sync.Shared<std.sync.Mutex<ToolLog>>): sanguine
 }
 
 priv layer RecordingHooks(log: std.sync.Shared<std.sync.Mutex<ToolLog>>): sanguine.core.HookBus {
+    fn wants(point: sanguine.core.HookPoint) -> bool { point == .ToolCall }
     fn fire(point: sanguine.core.HookPoint, payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         if point == .ToolCall {
             std.sync.Shared.with_mutex(log) { mut l => l.hooked.push(payload_json.clone()) }

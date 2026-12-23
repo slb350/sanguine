@@ -2,7 +2,6 @@ namespace sanguine.ext
 
 priv const MAX_MCP_IMAGE_BYTES: u64 = 10_485_760
 priv const MAX_MCP_IMAGE_B64_CHARS: u64 = 14_000_000
-priv const MCP_TEXT_SPILL_BYTES: u64 = 32_768
 
 /// Adds one page of `tools/list` to `tools` and `routes`, and returns the cursor of the next one.
 priv fn parse_mcp_tools_page(
@@ -19,27 +18,6 @@ priv fn parse_mcp_tools_page(
     }
     let next = sanguine.core.json_str(page, "nextCursor") ?? ""
     if next.is_empty() { .None } else { .Some(next) }
-}
-
-priv fn push_text_or_spill(
-    session_id: str,
-    txt: str,
-    mut blocks: Vec<sanguine.core.ContentBlock>,
-) needs { sanguine.core.ArtifactStore } {
-    if txt.len() > MCP_TEXT_SPILL_BYTES {
-        let bytes = std.bytes.of_str(txt)
-        if (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", bytes.view_of())) is .Ok(art_id) {
-            let cut = std.num.min<u64>(txt.len(), 2_048u64)
-            let preview = std.text.from_utf8_lossy(bytes.view_of()[0..cut])
-            blocks.push(.ArtifactRef {
-                artifact_id: art_id,
-                preview: "${preview}\n...[truncated ${txt.len()} bytes; full output stored in artifact]",
-                byte_len: txt.len(),
-            })
-            return
-        }
-    }
-    blocks.push(.Text { text: txt.clone() })
 }
 
 /// Checks an image an MCP server returned and stores it, or says what is wrong with it.
@@ -87,18 +65,18 @@ priv fn decode_mcp_tool_result(
         if result.get_view("content") is .Some(content) && content is .List { items } {
             for item in items.view_of() {
                 match sanguine.core.json_str(item, "type") ?? "" {
-                    "text" => push_text_or_spill(session_id, sanguine.core.json_str(item, "text") ?? "", mut blocks)
+                    "text" => blocks.push(.Text { text: sanguine.core.json_str(item, "text") ?? "" })
                     "image" => match store_mcp_image(session_id, item) {
                         .Ok(block) => blocks.push(block)
                         .Err(why) => return sanguine.core.ToolOutput.error(why)
                     }
-                    _ => push_text_or_spill(session_id, std.json.encode(item), mut blocks)
+                    _ => blocks.push(.Text { text: std.json.encode(item) })
                 }
             }
         }
     }
     if blocks.is_empty() {
-        push_text_or_spill(session_id, raw_result, mut blocks)
+        blocks.push(.Text { text: raw_result.clone() })
     }
-    sanguine.core.ToolOutput { blocks: move blocks, is_error }
+    sanguine.core.ToolOutput { blocks: move blocks, is_error, spill: .KeepStart }
 }

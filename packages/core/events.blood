@@ -134,6 +134,7 @@ pub enum HookDecision {
     Continue
     Deny { reason: str }
     RewriteArgs { args_json: str }
+    ReplaceOutput { text: str }
 }
 
 @derive(Eq, Show)
@@ -144,6 +145,8 @@ pub enum ExtensionSignal {
 }
 
 pub shareable service HookBus {
+    /// Whether any extension subscribes to `point` (including a guard that failed to start).
+    fn wants(point: HookPoint) -> bool;
     /// Runs every hook on `point`. `cancel` stops waiting for them; `.None` is for hooks that report
     /// the end of something and have to run even when the user cancelled it.
     fn fire(point: HookPoint, payload_json: str, cancel: Option<std.tasks.CancelToken>) -> HookDecision;
@@ -151,6 +154,9 @@ pub shareable service HookBus {
 }
 
 pub layer HookBus.Noop: HookBus {
+    fn wants(_point: HookPoint) -> bool {
+        false
+    }
     fn fire(_point: HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> HookDecision {
         .Continue
     }

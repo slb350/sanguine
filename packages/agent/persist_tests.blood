@@ -2,6 +2,7 @@ namespace sanguine.agent.tests
 
 /// Cancels the turn from inside the `tool_call` hook, as if the user pressed `Esc` while it ran.
 priv layer CancellingHooks(stop: std.sync.Shared<std.sync.Atomic<bool>>, answer: sanguine.core.HookDecision): sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
     fn fire(point: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         if point == .ToolCall && cancel is .Some(tok) {
             std.sync.Shared.with(stop) { a => std.sync.Atomic.store(a, true, .SeqCst) }

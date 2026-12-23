@@ -16,6 +16,7 @@ pub struct AgentSession {
     pub active_leaf: Option<str>
     pub last_budget: ContextBudget
     pub session_approved_tools: Set<str>
+    pub bash_approvals: BashSessionApprovals
     pub max_steps_per_turn: u64 = DEFAULT_MAX_STEPS_PER_TURN
     pub lazy_skill_index: str = ""
     pub lazy_mcp_index: str = ""
@@ -47,6 +48,7 @@ pub fn AgentSession.new(
         active_leaf: .None,
         last_budget: ContextBudget { n_ctx },
         session_approved_tools: Set.new(),
+        bash_approvals: BashSessionApprovals.new(),
         max_steps_per_turn: DEFAULT_MAX_STEPS_PER_TURN,
         lazy_skill_index: "",
         lazy_mcp_index: "",

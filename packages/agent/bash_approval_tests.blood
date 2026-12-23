@@ -1,0 +1,132 @@
+namespace sanguine.agent.tests
+
+priv struct GateSpyState {
+    pub prompts: Vec<str> = []
+    pub decision: sanguine.core.ApprovalDecision = .AllowSession
+}
+
+priv layer GateSpy(st: std.sync.Shared<std.sync.Mutex<GateSpyState>>): sanguine.core.ApprovalGate {
+    fn check(tool_name: str, args_json: str) -> sanguine.core.ApprovalDecision {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.prompts.push("${tool_name}:${args_json}")
+            s.decision.clone()
+        }
+    }
+}
+
+priv layer BashMockTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "bash", description: "bash", schema_json: "{}", mutating: true }]
+    }
+    fn is_mutating(name: str) -> bool { name == "bash" }
+    fn execute(
+        _name: str,
+        args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("ran ${args_json}")
+    }
+}
+
+priv fn bash_call_turn(cmd: str) -> str {
+    let args = "{\"command\":${std.json.encode(cmd)}}"
+    "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b1\",\"function\":{\"name\":\"bash\",\"arguments\":${std.json.encode(args)}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+}
+
+test "manual mode bash AllowSession scopes to exact command or unchanged script SHA-256" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/w/scripts")?
+        std.sys.write_text("/w/scripts/check.sh", "#!/bin/sh\necho ok\n")?
+
+        // Direct unit checks on BashSessionApprovals
+        let ap = sanguine.agent.BashSessionApprovals.new()
+
+        // 1. Bare PATH command scopes ONLY to exact string
+        ap.record("/w", "echo hi")
+        assert ap.is_approved("/w", "echo hi")
+        assert !ap.is_approved("/w", "echo bye")
+        assert !ap.is_approved("/w", "rm -rf /tmp/x")
+
+        ap.record("/w", "rm foo")
+        assert ap.is_approved("/w", "rm foo")
+        assert !ap.is_approved("/w", "rm bar")
+
+        // 2. Script path generalizes to different args and interpreter invocation while bytes unchanged
+        ap.record("/w", "./scripts/check.sh --fast")
+        assert ap.is_approved("/w", "./scripts/check.sh --fast")
+        assert ap.is_approved("/w", "./scripts/check.sh --all")
+        assert ap.is_approved("/w", "bash ./scripts/check.sh --v")
+
+        // 4. Shell control operators and interpreter flags NEVER generalize via script approval
+        assert !ap.is_approved("/w", "./scripts/check.sh; echo pwn")
+        assert !ap.is_approved("/w", "./scripts/check.sh && id")
+        assert !ap.is_approved("/w", "./scripts/check.sh || id")
+        assert !ap.is_approved("/w", "./scripts/check.sh | cat")
+        assert !ap.is_approved("/w", "./scripts/check.sh $(whoami)")
+        assert !ap.is_approved("/w", "./scripts/check.sh `whoami`")
+        assert !ap.is_approved("/w", "./scripts/check.sh > /tmp/out")
+        assert !ap.is_approved("/w", "./scripts/check.sh < /etc/passwd")
+        assert sanguine.agent.extract_simple_script_target("/w", "python3 -c 'print(1)'") is .None
+        assert sanguine.agent.extract_simple_script_target("/w", "FOO=1 ./scripts/check.sh") is .None
+
+        // 3. Editing check.sh by 1 byte invalidates approval even for the exact original command line!
+        std.sys.write_text("/w/scripts/check.sh", "#!/bin/sh\necho ok!\n")?
+        assert !ap.is_approved("/w", "./scripts/check.sh --fast")
+        assert !ap.is_approved("/w", "./scripts/check.sh --all")
+        assert !ap.is_approved("/w", "bash ./scripts/check.sh --v")
+
+        // End-to-end manual mode agent loop verification
+        std.sys.write_text("/w/scripts/check.sh", "#!/bin/sh\necho v1\n")?
+        let done_sse = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+            sanguine.llm.StubResponse { chunks: [bytes_of(bash_call_turn("./scripts/check.sh --fast"))] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(bash_call_turn("bash ./scripts/check.sh --all"))] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(bash_call_turn("./scripts/check.sh --fast"))] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(bash_call_turn("./scripts/check.sh; echo pwn"))] },
+            sanguine.llm.StubResponse { chunks: [bytes_of(done_sse)] },
+        ]))
+        defer std.sync.Shared.release_mutex(move stub)
+        let gate = std.sync.Shared.new_mutex(GateSpyState { decision: .AllowSession })
+        defer std.sync.Shared.release_mutex(move gate)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        provide {
+            sanguine.core.ArtifactStore.Fs("/sessions"),
+            sanguine.core.HookBus.Noop,
+            GateSpy(gate),
+            BashMockTools,
+            sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let sess = sanguine.agent.AgentSession.new("s_bash", "/w", "", move spec, lvl, .Manual, "")
+            let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+            defer std.sync.Channel.release(move inbox)
+            let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+            defer std.sync.Channel.release(move ev_ch)
+            let ev_sink = ev_ch.sink()
+            defer std.sync.Sink.release(move ev_sink)
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+
+            // Turn 1: prompts once and records script hash
+            assert sanguine.agent.run_turn(mut sess, "t1", inbox, ev_sink, cs.token()) == .Completed
+            assert (std.sync.Shared.with_mutex(gate) { g => g.prompts.len() }) == 1
+
+            // Turn 2: bash ./scripts/check.sh --all reuses unchanged script hash (still 1 prompt!)
+            assert sanguine.agent.run_turn(mut sess, "t2", inbox, ev_sink, cs.token()) == .Completed
+            assert (std.sync.Shared.with_mutex(gate) { g => g.prompts.len() }) == 1
+
+            // Edit script by 1 byte -> Turn 3 MUST re-prompt!
+            std.sys.write_text("/w/scripts/check.sh", "#!/bin/sh\necho v2\n")?
+            assert sanguine.agent.run_turn(mut sess, "t3", inbox, ev_sink, cs.token()) == .Completed
+            assert (std.sync.Shared.with_mutex(gate) { g => g.prompts.len() }) == 2
+
+            // Turn 4: shell operator ; MUST re-prompt!
+            assert sanguine.agent.run_turn(mut sess, "t4", inbox, ev_sink, cs.token()) == .Completed
+            assert (std.sync.Shared.with_mutex(gate) { g => g.prompts.len() }) == 3
+        }
+    }
+}

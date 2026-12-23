@@ -1,6 +1,5 @@
 namespace sanguine.tools
 
-priv const MAX_VISIBLE_BASH_BYTES: u64 = 32_768
 priv const MAX_CAPTURE_BASH_BYTES: u64 = 4_194_304
 priv const DEFAULT_WALL_TIMEOUT_MS: u64 = 120_000
 priv const DEFAULT_IDLE_TIMEOUT_MS: u64 = 60_000
@@ -193,26 +192,10 @@ pub fn run_bash_with_env(
         .None => pty.Pty.close(move child)
     }
 
-    let total_len = buf.len()
     let (status_err, status_label) = format_exit_status(status)
     let is_error = status_err || (terminated_reason is .Some(_))
 
-    let blocks: Vec<sanguine.core.ContentBlock> = []
-    if total_len > MAX_VISIBLE_BASH_BYTES {
-        let art_id = (try sanguine.core.ArtifactStore.put_bytes(session_id, "txt", buf.view_of())).ok() ?? "unavailable"
-        let raw_start = total_len - MAX_VISIBLE_BASH_BYTES
-        let safe_start = utf8_ceil_boundary_bytes(buf.view_of(), raw_start)
-        let tail_slice = buf.view_of()[safe_start..total_len]
-        let tail_text = std.text.from_utf8_lossy(tail_slice)
-        blocks.push(.ArtifactRef {
-            artifact_id: art_id,
-            preview: tail_text,
-            byte_len: total_len + dropped_bytes,
-        })
-    } else {
-        let full_text = std.text.from_utf8_lossy(buf.view_of())
-        blocks.push(.Text { text: full_text })
-    }
+    let blocks: Vec<sanguine.core.ContentBlock> = [.Text { text: std.text.from_utf8_lossy(buf.view_of()) }]
 
     if dropped_bytes > 0 {
         blocks.push(.Text { text: "\n[bash output exceeded 4 MiB capture cap; ${dropped_bytes} extra bytes discarded]" })
@@ -228,6 +211,7 @@ pub fn run_bash_with_env(
         blocks: move blocks,
         is_error,
         diff_preview: .None,
+        spill: .KeepEnd,
     }
 }
 

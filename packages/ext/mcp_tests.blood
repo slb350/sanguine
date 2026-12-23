@@ -218,9 +218,9 @@ test "mcp handles >4 MiB base64 CUA screenshot, rejects corrupt/0x0 images, spil
             let z = call_mcp(mut mgr, "s_adv", "mcp__cua_big__zero_img", "{}")
             assert z.is_error
 
-            // >32 KiB text output spills to ArtifactStore as ArtifactRef!
+            // >32 KiB text output returns full text with KeepStart spill policy (agent spills after hooks)
             let bt = call_mcp(mut mgr, "s_adv", "mcp__cua_big__big_txt", "{}")
-            assert !bt.is_error && bt.blocks.len() == 1 && bt.blocks[0] is .ArtifactRef { .. }
+            assert !bt.is_error && bt.spill == .KeepStart && bt.first_text().len() == 40_000
 
             // Crashed stdio server MUST respawn cleanly on subsequent enable()!
             let crashed = call_mcp(mut mgr, "s_adv", "mcp__cua_big__crash_now", "{}")

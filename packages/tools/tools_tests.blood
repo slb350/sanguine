@@ -141,7 +141,7 @@ test "bash strips api keys, sets pager env, spills >32KiB utf8 safely, and kills
             let etxt = env_out.first_text()
             assert etxt.contains("P=cat") && etxt.contains("GP=cat") && etxt.contains("K=unset")
 
-            // 2. >32 KiB output containing multi-byte UTF-8 spills to ArtifactRef with non-empty valid tail preview
+            // 2. >32 KiB output containing multi-byte UTF-8 returns full text with KeepEnd spill policy
             let spill_cmd = "i=0; while [ $$i -lt 1200 ]; do printf '✓ line-%04d 0123456789abcdef0123456789abcdef\\n' $$i; i=$$((i+1)); done"
             let spill_out = sanguine.tools.run_bash(
                 tmp.path(),
@@ -149,13 +149,8 @@ test "bash strips api keys, sets pager env, spills >32KiB utf8 safely, and kills
                 "{\"command\":${std.json.encode(spill_cmd)}}",
                 tok,
             )
-            assert !spill_out.is_error && spill_out.blocks.len() >= 1
-            match spill_out.blocks[0] {
-                .ArtifactRef { preview, byte_len, .. } => {
-                    assert byte_len > 32_768 && !preview.is_empty() && preview.contains("line-1199")
-                }
-                _ => assert false
-            }
+            assert !spill_out.is_error && spill_out.spill == .KeepEnd
+            assert spill_out.first_text().len() > 32_768 && spill_out.first_text().contains("line-1199")
 
             // 3. Real mid-run cancel: spawn live grandchild writing its PID to pidfile, cancel while running, verify grandchild dead!
             let pid_file = tmp.join("grandchild.pid")?

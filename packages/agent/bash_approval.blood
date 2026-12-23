@@ -1,0 +1,265 @@
+namespace sanguine.agent
+
+priv const MAX_SCRIPT_HASH_BYTES: u64 = 10_485_760
+
+@derive(Eq, Show)
+pub struct ApprovedScript {
+    pub canonical_path: str
+    pub sha256_hex: str
+}
+
+@derive(Eq, Show)
+pub struct BashSessionApprovals {
+    pub exact_commands: Set<str>
+    pub scripts: Vec<ApprovedScript>
+}
+
+pub fn BashSessionApprovals.new() -> BashSessionApprovals {
+    BashSessionApprovals {
+        exact_commands: Set.new(),
+        scripts: [],
+    }
+}
+
+priv fn is_known_interpreter(name: str) -> bool {
+    name == "sh"
+        || name == "bash"
+        || name == "zsh"
+        || name == "dash"
+        || name == "python"
+        || name == "python3"
+        || name == "node"
+        || name == "bun"
+        || name == "ruby"
+        || name == "perl"
+}
+
+priv fn is_system_bin_path(canon: str) -> bool {
+    canon.starts_with("/bin/")
+        || canon.starts_with("/sbin/")
+        || canon.starts_with("/usr/bin/")
+        || canon.starts_with("/usr/sbin/")
+        || canon.starts_with("/usr/local/bin/")
+        || canon.starts_with("/opt/homebrew/bin/")
+}
+
+priv fn path_basename(p: str) -> str {
+    match (try std.text.rfind(p, "/")) {
+        .Ok(pos) => if pos + 1 < p.len() { p[pos + 1..p.len()].clone() } else { "" }
+        .Err(_) => p.clone()
+    }
+}
+
+/// Tokenizes a simple single-command shell invocation without control operators, redirections,
+/// command/parameter substitutions, or newlines. Returns `.None` if any shell metacharacter or
+/// malformed quote is present.
+priv fn tokenize_simple_shell_command(command: str) -> Option<Vec<str>> {
+    let tokens: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let n = command.len()
+    let i: u64 = 0
+    while i < n {
+        let c = command.byte(i)
+        if c == ' ' || c == '\t' {
+            if has_tok {
+                tokens.push(cur.to_str() ?? "")
+                cur.clear()
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        // Reject unquoted shell control operators, redirections, subshells, backticks, newlines, NUL
+        if c == ';' || c == '&' || c == '|' || c == '<' || c == '>'
+            || c == '(' || c == ')' || c == '`' || c == '\n' || c == '\r' || c == 0u8
+        {
+            return .None
+        }
+        // Reject unquoted $( or ${
+        if c == '$' && i + 1 < n {
+            let next = command.byte(i + 1)
+            if next == '(' || next == '{' {
+                return .None
+            }
+        }
+        if c == '\'' {
+            has_tok = true
+            i += 1
+            let closed = false
+            while i < n {
+                let sc = command.byte(i)
+                if sc == '\'' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if sc == '\n' || sc == '\r' || sc == 0u8 {
+                    return .None
+                }
+                cur.push_byte(sc)
+                i += 1
+            }
+            if !closed { return .None }
+            continue
+        }
+        if c == '"' {
+            has_tok = true
+            i += 1
+            let closed = false
+            while i < n {
+                let dc = command.byte(i)
+                if dc == '"' {
+                    closed = true
+                    i += 1
+                    break
+                }
+                if dc == '\n' || dc == '\r' || dc == 0u8 || dc == '`' {
+                    return .None
+                }
+                if dc == '$' && i + 1 < n {
+                    let next = command.byte(i + 1)
+                    if next == '(' || next == '{' {
+                        return .None
+                    }
+                }
+                if dc == '\\' {
+                    if i + 1 >= n { return .None }
+                    let esc = command.byte(i + 1)
+                    if esc == '\n' || esc == '\r' || esc == 0u8 {
+                        return .None
+                    }
+                    if esc == '"' || esc == '\\' || esc == '$' || esc == '`' {
+                        cur.push_byte(esc)
+                    } else {
+                        cur.push_byte('\\')
+                        cur.push_byte(esc)
+                    }
+                    i += 2
+                    continue
+                }
+                cur.push_byte(dc)
+                i += 1
+            }
+            if !closed { return .None }
+            continue
+        }
+        if c == '\\' {
+            if i + 1 >= n { return .None }
+            let esc = command.byte(i + 1)
+            if esc == '\n' || esc == '\r' || esc == 0u8 {
+                return .None
+            }
+            has_tok = true
+            cur.push_byte(esc)
+            i += 2
+            continue
+        }
+        has_tok = true
+        cur.push_byte(c)
+        i += 1
+    }
+    if has_tok {
+        tokens.push(cur.to_str() ?? "")
+    }
+    if tokens.is_empty() {
+        return .None
+    }
+    .Some(move tokens)
+}
+
+/// Resolves a simple, metacharacter-free bash command to the canonical path of the script file it
+/// executes, or `.None` if the command is not a simple script invocation (bare PATH commands,
+/// shell control operators, interpreter flags, leading `VAR=val` assignments, or system binaries).
+pub fn extract_simple_script_target(cwd: str, command: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(tokens) = tokenize_simple_shell_command(command) else {
+        return .None
+    }
+    let t0 = tokens[0]
+    if t0.is_empty() || t0.contains("=") {
+        return .None
+    }
+    let base0 = path_basename(t0)
+    let candidate: str = if is_known_interpreter(base0) {
+        if tokens.len() < 2 {
+            return .None
+        }
+        let t1 = tokens[1]
+        if t1.is_empty() || t1.starts_with("-") {
+            return .None
+        }
+        t1.clone()
+    } else if t0.contains("/") {
+        if base0 == "env" {
+            return .None
+        }
+        t0.clone()
+    } else {
+        return .None
+    }
+
+    let joined = if candidate.starts_with("/") {
+        std.path.normalize(candidate)
+    } else {
+        std.path.normalize(std.path.join(cwd, candidate))
+    }
+    let .Ok(canon) = (try std.sys.Fs.resolve(joined)) else {
+        return .None
+    }
+    if is_system_bin_path(canon) {
+        return .None
+    }
+    let .Ok(st) = (try std.sys.Fs.stat(canon)) else {
+        return .None
+    }
+    if !(st.kind is .File) || st.len > MAX_SCRIPT_HASH_BYTES {
+        return .None
+    }
+    .Some(canon)
+}
+
+priv fn hash_script_file(canon: str) -> Option<str> needs { std.sys.Fs } {
+    let .Ok(bytes) = (try std.sys.Fs.read(canon)) else {
+        return .None
+    }
+    .Some(std.enc.hex_32(std.crypto.sha256(bytes.view_of())))
+}
+
+/// Records a session-scoped `bash` approval. A simple script command is stored ONLY under `scripts`
+/// (never `exact_commands`) so modifying the script always invalidates approval; every other
+/// command is stored ONLY under `exact_commands`.
+pub fn BashSessionApprovals.record(mut a: BashSessionApprovals, cwd: str, command: str) needs { std.sys.Fs } {
+    if extract_simple_script_target(cwd, command) is .Some(canon) {
+        if hash_script_file(canon) is .Some(hex) {
+            for i in 0..a.scripts.len() {
+                if a.scripts[i].canonical_path == canon {
+                    a.scripts[i].sha256_hex = hex
+                    return
+                }
+            }
+            a.scripts.push(ApprovedScript { canonical_path: canon, sha256_hex: hex })
+            return
+        }
+    }
+    let _ = a.exact_commands.insert(command.clone())
+}
+
+pub fn BashSessionApprovals.is_approved(a: BashSessionApprovals, cwd: str, command: str) -> bool needs { std.sys.Fs } {
+    if extract_simple_script_target(cwd, command) is .Some(canon) {
+        let .Some(hex) = hash_script_file(canon) else {
+            return false
+        }
+        for sc in a.scripts {
+            if sc.canonical_path == canon && sc.sha256_hex == hex {
+                return true
+            }
+        }
+        return false
+    }
+    a.exact_commands.contains(command)
+}
+
+priv fn extract_bash_command(args_json: str) -> str {
+    let cur = std.json.Cursor.new(args_json)
+    (try { cur.field("command")?.as_str()? }).ok() ?? ""
+}

@@ -8,11 +8,19 @@ pub struct ToolSpec {
     pub mutating: bool = false
 }
 
+@derive(Copy, Eq, Show)
+pub enum SpillPolicy {
+    Never
+    KeepStart
+    KeepEnd
+}
+
 @derive(Eq, Show)
 pub struct ToolOutput {
     pub blocks: Vec<ContentBlock>
     pub is_error: bool = false
     pub diff_preview: Option<str> = .None
+    pub spill: SpillPolicy = .Never
 }
 
 pub fn ToolOutput.text(text: str) -> ToolOutput {

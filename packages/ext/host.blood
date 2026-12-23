@@ -287,19 +287,46 @@ pub fn ExtensionHost.replay_state(
     }
 }
 
+pub fn ExtensionHost.wants_hook(h: ExtensionHost, point: sanguine.core.HookPoint) -> bool {
+    let hook = hook_point_name(point)
+    for fg in h.failed_guards {
+        if failed_guard_blocks(fg, hook) {
+            return true
+        }
+    }
+    for e in h.exts {
+        if manifest_hook_policy(e.manifest, hook) is .Some(_) {
+            return true
+        }
+    }
+    false
+}
+
 /// What a reply to `hook.fire` asks for. Anything unclear is an error, not consent: a guard that
 /// answers `{}` or misspells `deny` hasn't allowed the call.
-priv fn parse_hook_reply(raw: str) -> Result<sanguine.core.HookDecision, str> {
+priv fn parse_hook_reply(point: sanguine.core.HookPoint, raw: str) -> Result<sanguine.core.HookDecision, str> {
     let cur = std.json.Cursor.new(raw)
     let action = (try { cur.field("action")?.as_str()? }).ok() ?? ""
     match action {
         "continue" => .Ok(.Continue)
         "deny" => .Ok(.Deny { reason: (try { cur.field("reason")?.as_str()? }).ok() ?? "" })
         "rewrite_args" => {
+            if point != .ToolCall {
+                return .Err("`rewrite_args` is only valid on `tool_call`")
+            }
             let args = (try { cur.field("args_json")?.as_str()? }).ok() ?? ""
             match (try std.json.Value.parse(args)) {
                 .Ok(v) => if v.is_object() { .Ok(.RewriteArgs { args_json: args.trim() }) } else { .Err("`args_json` is not a JSON object") }
                 .Err(_) => .Err("`args_json` is not a string of JSON")
+            }
+        }
+        "replace_output" => {
+            if point != .ToolResult {
+                return .Err("`replace_output` is only valid on `tool_result`")
+            }
+            match (try { cur.field("text")?.as_str()? }) {
+                .Ok(text) => .Ok(.ReplaceOutput { text })
+                .Err(_) => .Err("`replace_output` reply missing string field `text`")
             }
         }
         "" => .Err("the reply has no `action`")
@@ -307,22 +334,23 @@ priv fn parse_hook_reply(raw: str) -> Result<sanguine.core.HookDecision, str> {
     }
 }
 
-/// Fires `point` on every extension that has a hook for it. `tool_call` and `pre_request` can be
-/// denied, and a `tool_call` rewrite is what the next extension sees. The others only report
-/// something, so all extensions hear about it at once and none can change it.
+/// Fires `point` on every extension that has a hook for it. `tool_call`, `tool_result`, and
+/// `pre_request` can be denied or rewritten sequentially. The others only report something, so all
+/// extensions hear about it at once and none can change it.
 pub fn ExtensionHost.fire_hook(
     mut h: ExtensionHost,
     point: sanguine.core.HookPoint,
     payload_json: str,
     cancel: Option<std.tasks.CancelToken>,
 ) -> sanguine.core.HookDecision needs { std.sys.Clock, std.tasks.Tasks } {
-    if point == .ToolCall || point == .PreRequest {
-        return h.ask_hooks(point, payload_json, cancel)
+    if point == .ToolCall || point == .PreRequest || point == .ToolResult {
+        let dec = h.ask_hooks(point, payload_json, cancel)
+        if point == .ToolResult {
+            clear_renderers(mut h.outbox)
+        }
+        return dec
     }
     h.tell_hooks(point, payload_json, cancel)
-    if point == .ToolResult {
-        clear_renderers(mut h.outbox)
-    }
     .Continue
 }
 
@@ -378,7 +406,10 @@ priv fn ExtensionHost.ask_hooks(
             return .Deny { reason: "fail-closed guard `${fg.name}` did not start cleanly (${fg.reason})" }
         }
     }
-    let tool = (try { std.json.Cursor.new(payload_json).field("name")?.as_str()? }).ok()
+    let init_cur = std.json.Cursor.new(payload_json)
+    let tool = (try { init_cur.field("name")?.as_str()? }).ok()
+    let tr_args_raw = (try { std.text.from_utf8_lossy(init_cur.field("args")?.raw()?) }).ok() ?? "{}"
+    let tr_is_error = (try { init_cur.field("is_error")?.as_bool()? }).ok() ?? false
     let payload = payload_json.clone()
     let decision = sanguine.core.HookDecision.Continue
     for e in mut h.exts {
@@ -389,7 +420,7 @@ priv fn ExtensionHost.ask_hooks(
             "it is quarantined or stopped"
         } else {
             let answer: Result<sanguine.core.HookDecision, str> = match (try e.call("hook.fire", hook_params(hook, payload), mut h.outbox, cancel)) {
-                .Ok(raw) => parse_hook_reply(raw)
+                .Ok(raw) => parse_hook_reply(point, raw)
                 // The user knows, so there is nothing to say about a hook that may fail.
                 .Err(.Cancelled { .. }) if policy == .FailOpen => continue
                 .Err(err) => .Err(rpc_error_text(err))
@@ -403,6 +434,12 @@ priv fn ExtensionHost.ask_hooks(
                         .None => args_json.clone()
                     }
                     decision = .RewriteArgs { args_json }
+                    continue
+                }
+                .Ok(.ReplaceOutput { text }) => {
+                    let err_s = if tr_is_error { "true" } else { "false" }
+                    payload = "{\"name\":${std.json.encode(tool ?? "")},\"args\":${tr_args_raw},\"output\":${std.json.encode(text)},\"is_error\":${err_s}}"
+                    decision = .ReplaceOutput { text }
                     continue
                 }
                 .Err(why) => why
@@ -446,6 +483,11 @@ pub fn ExtensionHost.shutdown(move h: ExtensionHost) needs { std.sys.Process } {
 pub layer ExtensionHookBus(
     host: std.sync.Shared<std.sync.Mutex<ExtensionHost>>,
 ): sanguine.core.HookBus needs { std.sys.Clock, std.tasks.Tasks } {
+    fn wants(point: sanguine.core.HookPoint) -> bool {
+        std.sync.Shared.with_mutex(host) { h =>
+            h.wants_hook(point)
+        }
+    }
     fn fire(
         point: sanguine.core.HookPoint,
         payload_json: str,

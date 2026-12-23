@@ -82,7 +82,19 @@ pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
         tui.kit.panel(mut v, "manual_gate", "Manual Mode Approval Required") { mut v =>
             let width = panel_columns(mut v)
             for line in wrap_lines("Allow mutating tool `${q.tool}`?", width) { v.text_untrusted(line) }
-            v.text(answer_keys(s, "[y] once / [a] session / [n/Esc] deny"))
+            let keys = if q.tool == "bash" {
+                "[y] once / [a] this command/script for session / [n/Esc] deny"
+            } else {
+                "[y] once / [a] session / [n/Esc] deny"
+            }
+            let prompt_keys = answer_keys(s, keys)
+            if prompt_keys.len() <= width {
+                v.text(prompt_keys)
+            } else {
+                for seg in prompt_keys.split(" / ") {
+                    for line in wrap_lines(seg, width) { v.text(line) }
+                }
+            }
             for line in wrap_lines(q.args, width) { v.text_untrusted(line) }
         }
     }

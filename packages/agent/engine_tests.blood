@@ -8,6 +8,7 @@ priv struct SpyHooksState {
 }
 
 priv layer SpyHooks(st: std.sync.Shared<std.sync.Mutex<SpyHooksState>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
     fn fire(point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         std.sync.Shared.with_mutex(st) { mut s =>
             match point {

@@ -80,6 +80,7 @@ priv fn run_tool_call(
     cancel: std.tasks.CancelToken,
     live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
 ) -> sanguine.core.ContentBlock needs {
+    sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
@@ -103,6 +104,7 @@ priv fn run_tool_call(
                 .None
             }
             .Deny { reason } => .Some(("denied by hook: $reason", "tool denied by hook: $reason"))
+            .ReplaceOutput { .. } => .None
         }
     }
     emit(out_events, .ToolCallStart { id: req.id.clone(), name: req.name.clone(), args_json: req.args_json.clone() })
@@ -114,13 +116,28 @@ priv fn run_tool_call(
         return refuse_call(req, shown, told, out_events)
     }
 
-    if sess.mode == .Manual && sanguine.core.ToolRunner.is_mutating(req.name) && !sess.session_approved_tools.contains(req.name) {
-        match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
-            .AllowOnce => {}
-            .AllowSession => {
-                let _ = sess.session_approved_tools.insert(req.name.clone())
+    if sess.mode == .Manual && sanguine.core.ToolRunner.is_mutating(req.name) {
+        let already_approved = if req.name == "bash" {
+            let cmd = extract_bash_command(req.args_json)
+            !cmd.is_empty() && sess.bash_approvals.is_approved(sess.cwd, cmd)
+        } else {
+            sess.session_approved_tools.contains(req.name)
+        }
+        if !already_approved {
+            match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
+                .AllowOnce => {}
+                .AllowSession => {
+                    if req.name == "bash" {
+                        let cmd = extract_bash_command(req.args_json)
+                        if !cmd.is_empty() {
+                            sess.bash_approvals.record(sess.cwd, cmd)
+                        }
+                    } else {
+                        let _ = sess.session_approved_tools.insert(req.name.clone())
+                    }
+                }
+                .Deny { reason } => return refuse_call(req, reason, reason, out_events)
             }
-            .Deny { reason } => return refuse_call(req, reason, reason, out_events)
         }
     }
     // Approval can take a while, and `write` or `edit` would not notice the cancel.
@@ -133,17 +150,5 @@ priv fn run_tool_call(
         .Ok(o) => move o
         .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
     }
-    let _ = sanguine.core.HookBus.fire(.ToolResult, "{\"name\":${std.json.encode(req.name)}}", .Some(cancel))
-    drain_hook_signals(mut sess, inbox, out_events, cancel)
-    let preview = tool_output_preview(tool_out)
-    if !preview.is_empty() {
-        emit(out_events, .ToolOutputDelta { id: req.id.clone(), chunk: preview })
-    }
-    emit(out_events, .ToolCallEnd {
-        id: req.id.clone(),
-        name: req.name.clone(),
-        is_error: tool_out.is_error,
-        diff_preview: tool_out.diff_preview.clone(),
-    })
-    .ToolResult { tool_use_id: req.id.clone(), content: visible_blocks(tool_out.blocks.clone()), is_error: tool_out.is_error }
+    finish_tool_output(mut sess, req, move tool_out, inbox, out_events, cancel)
 }

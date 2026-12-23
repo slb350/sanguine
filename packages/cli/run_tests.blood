@@ -67,6 +67,7 @@ test "a damaged trust entry is reported, not a crash" {
 
 /// Queues four follow-ups every time signals are drained, up to twelve.
 priv layer ChattyHooks(left: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
     fn fire(_point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         .Continue
     }

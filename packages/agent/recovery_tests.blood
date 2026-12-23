@@ -66,6 +66,7 @@ test "the prefix can be corrected until the model has answered, and starts over 
 
 /// `Esc` while the `turn_end` hook runs.
 priv layer EscAtTurnEnd: sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn wants(point: sanguine.core.HookPoint) -> bool { point == .TurnEnd }
     fn fire(point: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
         if point == .TurnEnd && cancel is .Some(tok) { tok.cancel() }
         .Continue

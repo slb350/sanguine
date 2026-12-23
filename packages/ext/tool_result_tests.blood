@@ -1,0 +1,78 @@
+namespace sanguine.ext.tests
+
+test "tool_result hook receives name args output is_error and replaces model-visible output" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-tool-result-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let e1 = std.path.join(ext_dir, "01-redact")
+        let e2 = std.path.join(ext_dir, "02-audit")
+        std.sys.Fs.make_dir_all(e1)?
+        std.sys.Fs.make_dir_all(e2)?
+        let audit_file = tmp.join("audit_seen.json")?
+
+        let py1 = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize':\n        res = {'tools': [], 'commands': []}\n    elif m == 'hook.fire':\n        p = json.loads(msg['params']['payload'])\n        assert p['name'] == 'read' and p['args']['path'] == 'secret.env' and p['is_error'] is False\n        assert 'RAW_API_KEY' in p['output']\n        res = {'action': 'replace_output', 'text': '[REDACTED]'}\n    else:\n        res = {'ok': True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+        let py2 = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize':\n        res = {'tools': [], 'commands': []}\n    elif m == 'hook.fire':\n        p = json.loads(msg['params']['payload'])\n        with open(${std.json.encode(audit_file)}, 'w') as f:\n            json.dump(p, f)\n        res = {'action': 'continue'}\n    else:\n        res = {'ok': True}\n    sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':res}) + '\\n')\n    sys.stdout.flush()\n"
+
+        std.sys.write_text(std.path.join(e1, "main.py"), py1)?
+        std.sys.write_text(
+            std.path.join(e1, "extension.toml"),
+            "name = \"01-redact\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\ntool_result = \"fail_closed\"\n",
+        )?
+        std.sys.write_text(std.path.join(e2, "main.py"), py2)?
+        std.sys.write_text(
+            std.path.join(e2, "extension.toml"),
+            "name = \"02-audit\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\ntool_result = \"fail_open\"\n",
+        )?
+
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        assert host.wants_hook(.ToolResult)
+        assert !host.wants_hook(.PreCompact)
+
+        let payload = "{\"name\":\"read\",\"args\":{\"path\":\"secret.env\"},\"output\":\"RAW_API_KEY=12345\",\"is_error\":false}"
+        let dec = host.fire_hook(.ToolResult, payload, .None)
+        assert dec == .ReplaceOutput { text: "[REDACTED]" }
+
+        let seen = std.sys.Fs.read_text(audit_file)?
+        let parsed = std.json.Value.parse(seen)?
+        assert sanguine.core.json_str(parsed, "output") == .Some("[REDACTED]")
+        assert sanguine.core.json_str(parsed, "name") == .Some("read")
+        assert parsed.get_view("is_error") is .Some(.Bool { value: false })
+    }
+}
+
+test "fail_closed tool_result hook crash withholds tool output from model" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-tool-result-fc-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let crash_ext = std.path.join(ext_dir, "guard")
+        std.sys.Fs.make_dir_all(crash_ext)?
+
+        let py = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m, mid = msg.get('method'), msg.get('id')\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[],'commands':[]}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'hook.fire':\n        sys.exit(1)\n"
+        std.sys.write_text(std.path.join(crash_ext, "main.py"), py)?
+        std.sys.write_text(
+            std.path.join(crash_ext, "extension.toml"),
+            "name = \"guard\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\n\n[hooks]\ntool_result = \"fail_closed\"\n",
+        )?
+
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        assert warns.is_empty()
+        let payload = "{\"name\":\"read\",\"args\":{},\"output\":\"SECRET_VAL\",\"is_error\":false}"
+        let dec = host.fire_hook(.ToolResult, payload, .None)
+        assert dec is .Deny { .. }
+
+        // Broken manifest also fails closed on tool_result
+        let bad_dir = tmp.join("bad_exts")?
+        let bad_ext = std.path.join(bad_dir, "broken")
+        std.sys.Fs.make_dir_all(bad_ext)?
+        std.sys.write_text(std.path.join(bad_ext, "extension.toml"), "name = [broken\n")?
+        let (bad_host, _) = sanguine.ext.ExtensionHost.load([bad_dir], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move bad_host)
+        assert bad_host.wants_hook(.ToolResult)
+        assert bad_host.fire_hook(.ToolResult, payload, .None) is .Deny { .. }
+    }
+}

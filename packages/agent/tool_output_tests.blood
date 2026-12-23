@@ -1,0 +1,287 @@
+namespace sanguine.agent.tests
+
+priv struct OutputHookSpy {
+    pub wants_result: bool = true
+    pub seen_payloads: Vec<str> = []
+    pub decision: sanguine.core.HookDecision = .Continue
+}
+
+priv layer OutputSpyHooks(st: std.sync.Shared<std.sync.Mutex<OutputHookSpy>>): sanguine.core.HookBus {
+    fn wants(point: sanguine.core.HookPoint) -> bool {
+        if point == .ToolResult {
+            std.sync.Shared.with_mutex(st) { s => s.wants_result }
+        } else {
+            false
+        }
+    }
+    fn fire(point: sanguine.core.HookPoint, payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .ToolResult {
+            return std.sync.Shared.with_mutex(st) { mut s =>
+                s.seen_payloads.push(payload_json.clone())
+                s.decision.clone()
+            }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        []
+    }
+}
+
+priv struct StoredArtifacts {
+    pub items: Vec<(str, Vec<u8>)> = []
+}
+
+priv layer RecordingArtifacts(st: std.sync.Shared<std.sync.Mutex<StoredArtifacts>>): sanguine.core.ArtifactStore {
+    fn put_bytes(_session_id: str, ext: str, data: [u8]) -> str fails { std.sys.IoError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let id = "art_${s.items.len()}.${ext}"
+            s.items.push((id.clone(), data.to_vec()))
+            id
+        }
+    }
+    fn get_bytes(_session_id: str, artifact_id: str) -> Vec<u8> fails { std.sys.IoError, NotFound } {
+        let found: Option<Vec<u8>> = std.sync.Shared.with_mutex(st) { s =>
+            for pair in s.items {
+                if pair.0 == artifact_id {
+                    break .Some(pair.1.clone())
+                }
+            } else {
+                .None
+            }
+        }
+        match move found {
+            .Some(raw) => move raw
+            .None => fail NotFound {}
+        }
+    }
+}
+
+priv layer CannedTools(out: std.sync.Shared<std.sync.Mutex<sanguine.core.ToolOutput>>): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "dump", description: "dump", schema_json: "{}", mutating: false }]
+    }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(
+        _name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with_mutex(out) { o => o.clone() }
+    }
+}
+
+priv fn run_one_tool_turn(
+    tool_out: sanguine.core.ToolOutput,
+    hook_state: OutputHookSpy,
+) -> (Vec<str>, Vec<sanguine.core.AgentEvent>, Vec<(str, Vec<u8>)>, Vec<str>) needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (spec, lvl) = reg.resolve("zai/glm-5.4:high")?
+    let t1 = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"dump\",\"arguments\":\"{\\\"k\\\":1}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"
+    let t2 = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of(t1)] },
+        sanguine.llm.StubResponse { chunks: [bytes_of(t2)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let spy = std.sync.Shared.new_mutex(hook_state.clone())
+    defer std.sync.Shared.release_mutex(move spy)
+    let arts = std.sync.Shared.new_mutex(StoredArtifacts {})
+    defer std.sync.Shared.release_mutex(move arts)
+    let canned = std.sync.Shared.new_mutex(tool_out.clone())
+    defer std.sync.Shared.release_mutex(move canned)
+    let events: Vec<sanguine.core.AgentEvent> = []
+    provide {
+        RecordingArtifacts(arts),
+        OutputSpyHooks(spy),
+        sanguine.core.ApprovalGate.AutoAllow,
+        CannedTools(canned),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_out", "/w", "", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let outcome = sanguine.agent.run_turn(mut sess, "run dump", inbox, ev_sink, cs.token())
+        if outcome != .Completed {
+            events.push(.Error { message: "unexpected turn outcome" })
+        }
+        while ev_ch.try_recv() is .Ok(ev) {
+            events.push(move ev)
+        }
+    }
+    let reqs = std.sync.Shared.with_mutex(stub) { s =>
+        let out: Vec<str> = []
+        for r in s.seen_requests { out.push(r.body.clone()) }
+        out
+    }
+    let stored = std.sync.Shared.with_mutex(arts) { a => a.items.clone() }
+    let payloads = std.sync.Shared.with_mutex(spy) { s => s.seen_payloads.clone() }
+    (move reqs, move events, move stored, move payloads)
+}
+
+test "a hook sees all of a long output before any of it is stored" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let pad = std.text.repeat("A", 100_000)
+        let raw = "SECRET_EARLY_TOKEN_999\n${pad}"
+        let tool_out = sanguine.core.ToolOutput {
+            blocks: [.Text { text: raw }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepStart,
+        }
+        // 1. ReplaceOutput with short redacted text leaves no artifact containing secret
+        let (reqs1, _, arts1, payloads1) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: true, decision: .ReplaceOutput { text: "[REDACTED_OK]" } },
+        )?
+        assert payloads1.len() == 1
+        let parsed1 = std.json.Value.parse(payloads1[0])?
+        let seen_out1 = sanguine.core.json_str(parsed1, "output") ?? ""
+        assert seen_out1.len() > 100_000 && seen_out1.contains("SECRET_EARLY_TOKEN_999")
+        assert reqs1[1].contains("[REDACTED_OK]") && !reqs1[1].contains("SECRET_EARLY_TOKEN_999")
+        assert arts1.is_empty()
+
+        // 2. Deny withholds output and stores zero artifacts
+        let (reqs2, _, arts2, _) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: true, decision: .Deny { reason: "secret found" } },
+        )?
+        assert reqs2[1].contains("withheld") && !reqs2[1].contains("SECRET_EARLY_TOKEN_999")
+        assert arts2.is_empty()
+    }
+}
+
+test "output past MAX_HOOK_OUTPUT_BYTES is cut off when a hook subscribes and kept when none does" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let big = "HEAD_${std.text.repeat("x", 600_000)}_TAIL_UNCHECKED"
+        let tool_out = sanguine.core.ToolOutput {
+            blocks: [.Text { text: big.clone() }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepStart,
+        }
+        // Hook subscribed: truncated to MAX_HOOK_OUTPUT_BYTES for hook AND stored artifact
+        let (_, _, arts_hooked, payloads_hooked) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: true, decision: .Continue },
+        )?
+        let parsed = std.json.Value.parse(payloads_hooked[0])?
+        let hook_out = sanguine.core.json_str(parsed, "output") ?? ""
+        assert hook_out.len() <= sanguine.agent.MAX_HOOK_OUTPUT_BYTES && !hook_out.contains("_TAIL_UNCHECKED")
+        assert arts_hooked.len() == 1
+        let stored_txt = std.text.from_utf8_lossy(arts_hooked[0].1.view_of())
+        assert stored_txt.len() <= sanguine.agent.MAX_HOOK_OUTPUT_BYTES && !stored_txt.contains("_TAIL_UNCHECKED")
+
+        // No hook subscribed: full 600 KB kept in stored artifact
+        let (_, _, arts_free, _) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: false, decision: .Continue },
+        )?
+        assert arts_free.len() == 1
+        let full_stored = std.text.from_utf8_lossy(arts_free[0].1.view_of())
+        assert full_stored.len() == big.len() && full_stored.contains("_TAIL_UNCHECKED")
+
+        // 512 KiB of control characters still fits inside a 4 MiB JSON-RPC frame after double JSON encoding
+        let ctrl_buf = std.bytes.Bytes.with_capacity(sanguine.agent.MAX_HOOK_OUTPUT_BYTES)
+        for _ in 0..sanguine.agent.MAX_HOOK_OUTPUT_BYTES {
+            ctrl_buf.push_byte(0x01u8)
+        }
+        let ctrl_str = ctrl_buf.to_str() ?? ""
+        let ctrl_out = sanguine.core.ToolOutput {
+            blocks: [.Text { text: ctrl_str }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepStart,
+        }
+        let (_, _, _, ctrl_payloads) = run_one_tool_turn(
+            ctrl_out,
+            OutputHookSpy { wants_result: true, decision: .Continue },
+        )?
+        let frame = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hook.fire\",\"params\":{\"hook\":\"tool_result\",\"payload\":${std.json.encode(ctrl_payloads[0])}}}\n"
+        assert frame.len() < 4_194_304
+    }
+}
+
+test "spill_oversized keeps the end of bash output, the start of MCP output, and all of a 200 KB read" {
+    let arts = std.sync.Shared.new_mutex(StoredArtifacts {})
+    defer std.sync.Shared.release_mutex(move arts)
+    provide { RecordingArtifacts(arts) } {
+        let body = "START_MARKER_${std.text.repeat("b", 50_000)}_END_MARKER"
+
+        let bash_out = sanguine.agent.spill_oversized("s1", sanguine.core.ToolOutput {
+            blocks: [.Text { text: body.clone() }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepEnd,
+        })
+        assert bash_out.blocks.len() == 1
+        match bash_out.blocks[0] {
+            .ArtifactRef { preview, byte_len, .. } => {
+                assert byte_len == body.len() && preview.contains("_END_MARKER") && !preview.contains("START_MARKER_")
+            }
+            _ => assert false
+        }
+
+        let mcp_out = sanguine.agent.spill_oversized("s1", sanguine.core.ToolOutput {
+            blocks: [.Text { text: body.clone() }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .KeepStart,
+        })
+        assert mcp_out.blocks.len() == 1
+        match mcp_out.blocks[0] {
+            .ArtifactRef { preview, byte_len, .. } => {
+                assert byte_len == body.len() && preview.contains("START_MARKER_") && !preview.contains("_END_MARKER")
+            }
+            _ => assert false
+        }
+
+        let big_read = std.text.repeat("r", 200_000)
+        let read_out = sanguine.agent.spill_oversized("s1", sanguine.core.ToolOutput {
+            blocks: [.Text { text: big_read.clone() }],
+            is_error: false,
+            diff_preview: .None,
+            spill: .Never,
+        })
+        assert read_out.blocks.len() == 1 && read_out.first_text().len() == 200_000
+    }
+}
+
+test "tool_result ReplaceOutput replaces text and clears diff_preview; fail_closed Deny withholds output" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let tool_out = sanguine.core.ToolOutput {
+            blocks: [.Text { text: "edited secret.txt with TOP_SECRET_KEY" }],
+            is_error: false,
+            diff_preview: .Some("--- a/secret.txt\n+++ b/secret.txt\n+TOP_SECRET_KEY\n"),
+            spill: .Never,
+        }
+        let (reqs_rep, evs_rep, _, _) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: true, decision: .ReplaceOutput { text: "edited [clean]" } },
+        )?
+        assert reqs_rep[1].contains("edited [clean]") && !reqs_rep[1].contains("TOP_SECRET_KEY")
+        let saw_clean_end = evs_rep.any({ ev => ev is .ToolCallEnd { is_error: false, diff_preview: .None, .. } })
+        assert saw_clean_end
+
+        let (reqs_deny, evs_deny, _, _) = run_one_tool_turn(
+            tool_out,
+            OutputHookSpy { wants_result: true, decision: .Deny { reason: "guard crashed" } },
+        )?
+        assert reqs_deny[1].contains("withheld") && !reqs_deny[1].contains("TOP_SECRET_KEY")
+        let saw_err_end = evs_deny.any({ ev => ev is .ToolCallEnd { is_error: true, diff_preview: .None, .. } })
+        assert saw_err_end
+    }
+}

@@ -50,15 +50,15 @@ test "a call that timed out behind a cancelled one is withdrawn, and only the fi
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-grace-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
         let exts = tmp.join("exts")?
-        write_ext(exts, "demo", "timeout_ms = 200\n\n[hooks]\ntool_result = \"fail_open\"\n", BUSY_PY)?
+        write_ext(exts, "demo", "timeout_ms = 200\n\n[hooks]\nturn_end = \"fail_open\"\n", BUSY_PY)?
         let (host, _) = ExtensionHost.load([exts.clone()], true)
         defer ExtensionHost.shutdown(move host)
         assert call_and_cancel(mut host, "ext__demo__nap").first_text().contains("cancelled")
         // More than the pipe holds, so that the next call stays here.
-        let _ = host.fire_hook(.ToolResult, "{\"name\":\"bash\",\"blob\":\"${std.text.repeat("z", 300_000)}\"}", .None)
+        let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"cancelled\",\"blob\":\"${std.text.repeat("z", 300_000)}\"}", .None)
         assert call(mut host, "ext__demo__mark", "{}").first_text().contains("never started")
         poll_for(mut host, 1_500)
-        assert ran(exts, "demo") == "initialize nap tool_result "
+        assert ran(exts, "demo") == "initialize nap turn_end "
 
         // Two timeouts in a row without an answer in between are one too many.
         let _ = host.drain_callbacks()
