@@ -1,0 +1,155 @@
+namespace sanguine.ext
+
+@derive(Copy, Eq, Show)
+pub enum WidgetSlot {
+    StatusItem
+    AboveInput
+    BelowTranscript
+    Modal
+    ToolRenderer
+}
+
+pub fn WidgetSlot.parse(raw: str) -> Option<WidgetSlot> {
+    match raw {
+        "status_item" => .Some(.StatusItem)
+        "above_input" => .Some(.AboveInput)
+        "below_transcript" => .Some(.BelowTranscript)
+        "modal" => .Some(.Modal)
+        "tool_renderer" => .Some(.ToolRenderer)
+        _ => .None
+    }
+}
+
+pub fn WidgetSlot.label(slot: WidgetSlot) -> str {
+    match slot {
+        .StatusItem => "status_item"
+        .AboveInput => "above_input"
+        .BelowTranscript => "below_transcript"
+        .Modal => "modal"
+        .ToolRenderer => "tool_renderer"
+    }
+}
+
+@derive(Eq, Show)
+pub enum WidgetNode {
+    Row { children: Vec<WidgetNode> }
+    Col { children: Vec<WidgetNode> }
+    Panel { id: str, title: str, children: Vec<WidgetNode> }
+    Text { text: str }
+    Markdown { source: str }
+    Badge { label: str, tone: str }
+    Progress { label: str, pct: u64 }
+    Button { id: str, label: str }
+    List { id: str, items: Vec<str>, selected: u64 }
+}
+
+@derive(Eq, Show)
+pub struct WidgetUpdate {
+    pub ext: str
+    pub slot: WidgetSlot
+    pub node: Option<WidgetNode>
+}
+
+priv fn obj_field_str(keys: [str], values: [std.json.Value], wanted: str) -> Option<str> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Str { value: v } {
+            return .Some(v.clone())
+        }
+    }
+    .None
+}
+
+priv fn obj_field_u64(keys: [str], values: [std.json.Value], wanted: str) -> Option<u64> {
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .Number { value: num } {
+            let parsed: Option<u64> = try std.text.parse_u64(num.text)
+            if parsed is .Some(v) {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn obj_field_children(keys: [str], values: [std.json.Value], depth: u64) -> Vec<WidgetNode> {
+    let out: Vec<WidgetNode> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == "children" && values[i] is .List { items } {
+            let cap = std.num.min<u64>(items.len(), 64)
+            for j in 0..cap {
+                if parse_widget_node_depth(items[j], depth + 1) is .Some(child) {
+                    out.push(move child)
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn obj_field_str_list(keys: [str], values: [std.json.Value], wanted: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = std.num.min<u64>(keys.len(), values.len())
+    for i in 0..n {
+        if keys[i] == wanted && values[i] is .List { items } {
+            let cap = std.num.min<u64>(items.len(), 256)
+            for j in 0..cap {
+                if items[j] is .Str { value: v } {
+                    out.push(v.clone())
+                }
+            }
+            break
+        }
+    }
+    out
+}
+
+priv fn parse_widget_node_depth(val: std.json.Value, depth: u64) -> Option<WidgetNode> {
+    if depth > 12 {
+        return .None
+    }
+    let .Object { keys, values } = val else {
+        return .None
+    }
+    let kind = obj_field_str(keys.view_of(), values.view_of(), "type") ?? ""
+    match kind {
+        "row" => .Some(.Row { children: obj_field_children(keys.view_of(), values.view_of(), depth) })
+        "col" => .Some(.Col { children: obj_field_children(keys.view_of(), values.view_of(), depth) })
+        "panel" => .Some(.Panel {
+            id: obj_field_str(keys.view_of(), values.view_of(), "id") ?? "panel",
+            title: obj_field_str(keys.view_of(), values.view_of(), "title") ?? "",
+            children: obj_field_children(keys.view_of(), values.view_of(), depth),
+        })
+        "text" => .Some(.Text { text: obj_field_str(keys.view_of(), values.view_of(), "text") ?? "" })
+        "markdown" => .Some(.Markdown { source: obj_field_str(keys.view_of(), values.view_of(), "source") ?? "" })
+        "badge" => .Some(.Badge {
+            label: obj_field_str(keys.view_of(), values.view_of(), "label") ?? "",
+            tone: obj_field_str(keys.view_of(), values.view_of(), "tone") ?? "neutral",
+        })
+        "progress" => {
+            let pct_raw = obj_field_u64(keys.view_of(), values.view_of(), "pct") ?? 0u64
+            .Some(.Progress {
+                label: obj_field_str(keys.view_of(), values.view_of(), "label") ?? "",
+                pct: std.num.min<u64>(pct_raw, 100u64),
+            })
+        }
+        "button" => .Some(.Button {
+            id: obj_field_str(keys.view_of(), values.view_of(), "id") ?? "btn",
+            label: obj_field_str(keys.view_of(), values.view_of(), "label") ?? "",
+        })
+        "list" => .Some(.List {
+            id: obj_field_str(keys.view_of(), values.view_of(), "id") ?? "list",
+            items: obj_field_str_list(keys.view_of(), values.view_of(), "items"),
+            selected: obj_field_u64(keys.view_of(), values.view_of(), "selected") ?? 0u64,
+        })
+        _ => .None
+    }
+}
+
+/// Parses a declarative widget AST from a decoded JSON value (bounded recursion depth <= 12).
+pub fn parse_widget_node(val: std.json.Value) -> Option<WidgetNode> {
+    parse_widget_node_depth(val, 0u64)
+}

@@ -104,3 +104,119 @@ test "skill discovery indexes YAML frontmatter lazily with repo > user > externa
         assert missing is .None
     }
 }
+
+test "extension host runs full-duplex JSON-RPC handshake, widget push, tool/command calls, reload state replay, and infra scope survival" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-host-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let ext_dir = tmp.join("exts")?
+        let user_ext = std.path.join(ext_dir, "demo-widget")
+        let infra_ext = std.path.join(ext_dir, "infra-guard")
+        std.sys.Fs.make_dir_all(user_ext)?
+        std.sys.Fs.make_dir_all(infra_ext)?
+
+        // 1. User extension: noisy stderr, pushes status widget during init, exposes tool + command + state_restore + hook
+        std.sys.write_text(
+            std.path.join(user_ext, "extension.toml"),
+            "name = \"demo-widget\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\nscope = \"user\"\ncommands = [\"/ping\"]\ntimeout_ms = 4000\n\n[hooks]\ntool_call = \"fail_open\"\n",
+        )?
+        let user_py = "import sys, json\nsys.stderr.write('noisy startup diagnostic\\n' * 10)\nsys.stderr.flush()\nstate_val = 'initial'\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    params = msg.get('params') or {}\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'ui.set_widget','params':{'slot':'status_item','node':{'type':'badge','label':'DEMO:OK','tone':'ok'}}}) + '\\n')\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[{'name':'echo_state','description':'Echo restored state','schema':{'type':'object'},'mutating':False}],'commands':['/ping']}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'state.restore':\n        state_val = params.get('state_json', 'empty')\n        if mid is not None:\n            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'ok':True}}) + '\\n')\n            sys.stdout.flush()\n    elif m == 'tool.call':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','method':'session.append_state','params':{'state_json':'{\"count\":7}'}}) + '\\n')\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'text':'state=' + state_val + ';args=' + json.dumps(params.get('args',{}))}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'command.run':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'text':'pong:' + params.get('args','')}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'hook.fire':\n        # Attempt recursive host.run_tool inside active hook -> host MUST reject with -32001\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':9001,'method':'host.run_tool','params':{'name':'bash'}}) + '\\n')\n        sys.stdout.flush()\n        reply = json.loads(sys.stdin.readline())\n        reent_blocked = 'error' in reply and reply['error']['code'] == -32001\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'action':'continue','reent_blocked':reent_blocked}}) + '\\n')\n        sys.stdout.flush()\n"
+        std.sys.write_text(std.path.join(user_ext, "main.py"), user_py)?
+
+        // 2. Infra extension: survives --no-extensions (include_user = false)
+        std.sys.write_text(
+            std.path.join(infra_ext, "extension.toml"),
+            "name = \"infra-guard\"\ncommand = \"python3\"\nargs = [\"-u\", \"guard.py\"]\nscope = \"infra\"\ntimeout_ms = 4000\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+        )?
+        let infra_py = "import sys, json\nfor line in sys.stdin:\n    line = line.strip()\n    if not line: continue\n    msg = json.loads(line)\n    m = msg.get('method', '')\n    mid = msg.get('id')\n    params = msg.get('params') or {}\n    if m == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'tools':[],'commands':[]}}) + '\\n')\n        sys.stdout.flush()\n    elif m == 'hook.fire':\n        payload = params.get('payload', '')\n        if 'FORBIDDEN' in payload:\n            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'action':'deny','reason':'blocked by infra guard'}}) + '\\n')\n        else:\n            sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':mid,'result':{'action':'continue'}}) + '\\n')\n        sys.stdout.flush()\n"
+        std.sys.write_text(std.path.join(infra_ext, "guard.py"), infra_py)?
+
+        // Load with include_user = true -> both user & infra load
+        let (host, warns) = sanguine.ext.ExtensionHost.load([ext_dir.clone()], true)
+        assert warns.is_empty()
+        let cbs = host.drain_callbacks()
+        let saw_widget = for cb in cbs {
+            if cb is .SetWidget { update } && update.ext == "demo-widget" && update.slot == .StatusItem {
+                break true
+            }
+        } else {
+            false
+        }
+        assert saw_widget
+
+        let specs = host.tool_specs()
+        assert specs.len() == 1 && specs[0].name == "ext__demo-widget__echo_state"
+
+        // Re-entrancy guard during active hook + infra deny check
+        let allow_dec = host.fire_hook(.ToolCall, "{\"name\":\"read\"}")
+        assert allow_dec == .Continue
+        let deny_dec = host.fire_hook(.ToolCall, "{\"name\":\"bash\",\"args\":\"FORBIDDEN\"}")
+        assert deny_dec is .Deny { reason } && reason.contains("infra guard")
+
+        // Command execution
+        let cmd_out = host.handle_command("/ping", "hello")
+        assert cmd_out == .Some("pong:hello")
+
+        // Reload replays persisted extension state cleanly
+        let reload_warns = host.reload([("demo-widget", "{\"restored\":true}")])
+        assert reload_warns.is_empty()
+        let tool_out = host.call_tool("ext__demo-widget__echo_state", "{\"k\":1}")
+        assert !tool_out.is_error && tool_out.first_text().contains("restored")
+        let after_cbs = host.drain_callbacks()
+        let saw_append_state = for cb in after_cbs {
+            if cb is .AppendState { ext: "demo-widget", .. } { break true }
+        } else {
+            false
+        }
+        assert saw_append_state
+        sanguine.ext.ExtensionHost.shutdown(move host)
+
+        // With include_user = false (--no-extensions), infra-guard STILL stays active while user ext is skipped
+        let (infra_only, _) = sanguine.ext.ExtensionHost.load([ext_dir], false)
+        assert infra_only.tool_specs().is_empty()
+        let still_denied = infra_only.fire_hook(.ToolCall, "{\"args\":\"FORBIDDEN\"}")
+        assert still_denied is .Deny { .. }
+        sanguine.ext.ExtensionHost.shutdown(move infra_only)
+    }
+}
+
+test "crashing extensions isolate fail_open hooks with toast and block fail_closed hooks" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-crash-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let open_dir = tmp.join("open_exts")?
+        let closed_dir = tmp.join("closed_exts")?
+        std.sys.Fs.make_dir_all(std.path.join(open_dir, "crashy-open"))?
+        std.sys.Fs.make_dir_all(std.path.join(closed_dir, "crashy-closed"))?
+
+        let crash_py = "import sys, json\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if msg.get('method') == 'initialize':\n        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{'tools':[]}}) + '\\n')\n        sys.stdout.flush()\n    else:\n        sys.exit(1)\n"
+        std.sys.write_text(
+            std.path.join(open_dir, "crashy-open/extension.toml"),
+            "name = \"crashy-open\"\ncommand = \"python3\"\nargs = [\"-u\", \"crash.py\"]\nscope = \"user\"\ntimeout_ms = 2000\n\n[hooks]\ntool_call = \"fail_open\"\n",
+        )?
+        std.sys.write_text(std.path.join(open_dir, "crashy-open/crash.py"), crash_py)?
+
+        std.sys.write_text(
+            std.path.join(closed_dir, "crashy-closed/extension.toml"),
+            "name = \"crashy-closed\"\ncommand = \"python3\"\nargs = [\"-u\", \"crash.py\"]\nscope = \"user\"\ntimeout_ms = 2000\n\n[hooks]\ntool_call = \"fail_closed\"\n",
+        )?
+        std.sys.write_text(std.path.join(closed_dir, "crashy-closed/crash.py"), crash_py)?
+
+        let (h_open, _) = sanguine.ext.ExtensionHost.load([open_dir], true)
+        let dec_open = h_open.fire_hook(.ToolCall, "{}")
+        assert dec_open == .Continue
+        let toasts = h_open.drain_callbacks()
+        let saw_toast = for cb in toasts {
+            if cb is .Toast { ext: "crashy-open", .. } { break true }
+        } else {
+            false
+        }
+        assert saw_toast
+        sanguine.ext.ExtensionHost.shutdown(move h_open)
+
+        let (h_closed, _) = sanguine.ext.ExtensionHost.load([closed_dir], true)
+        let dec_closed = h_closed.fire_hook(.ToolCall, "{}")
+        assert dec_closed is .Deny { .. }
+        sanguine.ext.ExtensionHost.shutdown(move h_closed)
+    }
+}

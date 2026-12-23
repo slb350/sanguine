@@ -1,0 +1,296 @@
+namespace sanguine.ext
+
+@derive(Eq, Show)
+pub enum RpcTransportError {
+    SpawnFailed { message: str }
+    WriteFailed { message: str }
+    Timeout { message: str }
+    Closed { message: str }
+    Protocol { message: str }
+}
+
+priv const MAX_RPC_LINE_BYTES: u64 = 4_194_304
+priv const MAX_STDERR_TAIL_BYTES: u64 = 4_096
+
+/// Full-duplex newline-delimited JSON-RPC 2.0 subprocess transport backed by Blood's
+/// linear `std.sys.IoChild` (separate stdin, stdout, and non-blocking drained stderr pipes).
+pub struct RpcProc {
+    priv name: str
+    priv child: std.sys.IoChild
+    priv stdout_buf: std.bytes.Bytes
+    priv stderr_tail: std.bytes.Bytes
+    priv next_id: i64
+    pub alive: bool
+}
+
+pub fn RpcProc.spawn(
+    name: str,
+    command: str,
+    args: Vec<str>,
+    cwd: str,
+    env: Vec<(str, str)>,
+) -> RpcProc needs { std.sys.Process } fails { RpcTransportError } {
+    let env_opt: Option<Vec<str>> = if env.is_empty() {
+        .None
+    } else {
+        let pairs: Vec<str> = []
+        for kv in env {
+            pairs.push("${kv.0}=${kv.1}")
+        }
+        .Some(move pairs)
+    }
+    let cmd = std.sys.Command {
+        program: command.clone(),
+        args: args.clone(),
+        cwd: cwd.clone(),
+        env: move env_opt,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
+    }
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let .Ok(child) = move spawned else {
+        fail RpcTransportError.SpawnFailed { message: "failed to spawn `$name` ($command)" }
+    }
+    RpcProc {
+        name: name.clone(),
+        child: move child,
+        stdout_buf: std.bytes.Bytes.new(),
+        stderr_tail: std.bytes.Bytes.new(),
+        next_id: 1i64,
+        alive: true,
+    }
+}
+
+priv fn RpcProc.drain_stderr_nonblocking(mut p: RpcProc) {
+    let chunk = std.bytes.Bytes.new()
+    for _ in 0..8u64 {
+        chunk.clear()
+        let r = try p.child.read_stderr_within(mut chunk, 0u64)
+        match r {
+            .Ok(n) => {
+                if n == 0 { break }
+                if p.stderr_tail.len() + chunk.len() > MAX_STDERR_TAIL_BYTES {
+                    // Keep only the latest tail bytes bounded at 4 KiB
+                    let combined = std.bytes.Bytes.new()
+                    combined.push_bytes(p.stderr_tail.view_of())
+                    combined.push_bytes(chunk.view_of())
+                    let keep_from = if combined.len() > MAX_STDERR_TAIL_BYTES {
+                        combined.len() - MAX_STDERR_TAIL_BYTES
+                    } else {
+                        0u64
+                    }
+                    p.stderr_tail.clear()
+                    p.stderr_tail.push_bytes(combined.view_of()[keep_from..combined.len()])
+                } else {
+                    p.stderr_tail.push_bytes(chunk.view_of())
+                }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+pub fn RpcProc.stderr_summary(p: RpcProc) -> str {
+    std.text.from_utf8_lossy(p.stderr_tail.view_of()).trim()
+}
+
+priv fn RpcProc.write_message(mut p: RpcProc, msg: jsonrpc.Message) fails { RpcTransportError } {
+    if !p.alive {
+        fail RpcTransportError.Closed { message: "`${p.name}` is not running" }
+    }
+    p.drain_stderr_nonblocking()
+    let enc_res = try jsonrpc.encode_message(msg)
+    let .Ok(encoded) = move enc_res else {
+        fail RpcTransportError.Protocol { message: "failed to encode JSON-RPC message for `${p.name}`" }
+    }
+    let wire = std.bytes.Bytes.with_capacity(encoded.len() + 1)
+    wire.push_str(encoded)
+    wire.push_byte('\n')
+    if (try p.child.write_all(wire.view_of())) is .Err(_) {
+        p.alive = false
+        fail RpcTransportError.WriteFailed { message: "broken stdin pipe for `${p.name}`" }
+    }
+}
+
+pub fn RpcProc.send_request(
+    mut p: RpcProc,
+    method: str,
+    params_json: Option<str>,
+) -> i64 fails { RpcTransportError } {
+    let id_num = p.next_id
+    p.next_id += 1
+    let msg = jsonrpc.Message.Request {
+        request: jsonrpc.Request {
+            id: .Int { value: id_num },
+            method: method.clone(),
+            params: params_json.clone(),
+        },
+    }
+    p.write_message(msg)?
+    id_num
+}
+
+pub fn RpcProc.send_notification(
+    mut p: RpcProc,
+    method: str,
+    params_json: Option<str>,
+) fails { RpcTransportError } {
+    let msg = jsonrpc.Message.Notification {
+        notification: jsonrpc.Notification {
+            method: method.clone(),
+            params: params_json.clone(),
+        },
+    }
+    p.write_message(msg)?
+}
+
+pub fn RpcProc.send_response_ok(
+    mut p: RpcProc,
+    id: jsonrpc.Id,
+    result_json: str,
+) fails { RpcTransportError } {
+    let msg = jsonrpc.Message.Response {
+        response: jsonrpc.Response {
+            id: id.clone(),
+            outcome: .Result { raw: result_json.clone() },
+        },
+    }
+    p.write_message(msg)?
+}
+
+pub fn RpcProc.send_response_err(
+    mut p: RpcProc,
+    id: jsonrpc.Id,
+    code: i32,
+    message: str,
+) fails { RpcTransportError } {
+    let msg = jsonrpc.Message.Response {
+        response: jsonrpc.Response {
+            id: id.clone(),
+            outcome: .Error {
+                error: jsonrpc.RpcError {
+                    code,
+                    message: message.clone(),
+                },
+            },
+        },
+    }
+    p.write_message(msg)?
+}
+
+priv fn RpcProc.pop_buffered_line(mut p: RpcProc) -> Option<str> {
+    let view = p.stdout_buf.view_of()
+    let nl: Option<u64> = for i in 0..view.len() {
+        if view[i] == '\n' { break .Some(i) }
+    } else {
+        .None
+    }
+    let .Some(pos) = nl else {
+        return .None
+    }
+    let line_end = if pos > 0 && view[pos - 1] == '\r' { pos - 1 } else { pos }
+    let line = std.text.from_utf8_lossy(view[0..line_end])
+    let rest_start = pos + 1
+    let rem = std.bytes.Bytes.new()
+    if rest_start < view.len() {
+        rem.push_bytes(view[rest_start..view.len()])
+    }
+    p.stdout_buf = move rem
+    .Some(line)
+}
+
+/// Reads the next complete JSON-RPC 2.0 message from child stdout within `timeout_ms`,
+/// continuously draining stderr non-blockingly so noisy extensions never deadlock.
+pub fn RpcProc.read_next_message(
+    mut p: RpcProc,
+    timeout_ms: u64,
+) -> jsonrpc.Message needs { std.sys.Clock } fails { RpcTransportError } {
+    let start_ns = std.sys.Clock.now()
+    let deadline_ns = start_ns + (timeout_ms * 1_000_000)
+    loop {
+        p.drain_stderr_nonblocking()
+        while p.pop_buffered_line() is .Some(line) {
+            let trimmed = line.trim()
+            if trimmed.is_empty() {
+                continue
+            }
+            let parsed = try jsonrpc.parse_message(trimmed)
+            match move parsed {
+                .Ok(msg) => return msg
+                .Err(_) => fail RpcTransportError.Protocol {
+                    message: "`${p.name}` emitted invalid JSON-RPC frame",
+                }
+            }
+        }
+        if !p.alive {
+            fail RpcTransportError.Closed { message: "`${p.name}` exited" }
+        }
+        let now_ns = std.sys.Clock.now()
+        if now_ns >= deadline_ns {
+            fail RpcTransportError.Timeout { message: "`${p.name}` timed out after ${timeout_ms}ms" }
+        }
+        let rem_ns = deadline_ns - now_ns
+        let slice_ns = std.num.min<u64>(rem_ns, 50_000_000u64)
+        let r = try p.child.read_stdout_within(mut p.stdout_buf, slice_ns)
+        match r {
+            .Ok(n) => {
+                if n == 0 {
+                    p.alive = false
+                    fail RpcTransportError.Closed { message: "`${p.name}` closed stdout (EOF)" }
+                }
+                if p.stdout_buf.len() > MAX_RPC_LINE_BYTES {
+                    p.alive = false
+                    fail RpcTransportError.Protocol { message: "`${p.name}` exceeded 4 MiB JSON-RPC frame limit" }
+                }
+            }
+            .Err(ioe) => {
+                if ioe.kind is .TimedOut {
+                    continue
+                }
+                p.alive = false
+                fail RpcTransportError.Closed { message: "`${p.name}` stdout read failed" }
+            }
+        }
+    }
+}
+
+/// Non-blockingly drains any already-buffered or immediately readable JSON-RPC messages
+/// (for unsolicited extension notifications like `ui.set_widget` / `ui.toast`).
+pub fn RpcProc.drain_pending_messages(mut p: RpcProc) -> Vec<jsonrpc.Message> {
+    let out: Vec<jsonrpc.Message> = []
+    if !p.alive {
+        return out
+    }
+    p.drain_stderr_nonblocking()
+    for _ in 0..8u64 {
+        let r = try p.child.read_stdout_within(mut p.stdout_buf, 0u64)
+        match r {
+            .Ok(n) => {
+                if n == 0 {
+                    p.alive = false
+                    break
+                }
+                if p.stdout_buf.len() > MAX_RPC_LINE_BYTES {
+                    p.alive = false
+                    break
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    while p.pop_buffered_line() is .Some(line) {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        if (try jsonrpc.parse_message(trimmed)) is .Ok(msg) {
+            out.push(move msg)
+        }
+    }
+    out
+}
+
+/// Cleanly terminates the child process group and consumes the linear `IoChild` handle.
+pub fn RpcProc.close(move p: RpcProc) needs { std.sys.Process } {
+    let RpcProc { child, .. } = move p
+    std.sys.IoChild.abort(move child)
+}
