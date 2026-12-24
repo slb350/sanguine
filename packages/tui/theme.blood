@@ -37,11 +37,13 @@ pub struct TerminalLook {
     pub depth: terminal.ColorDepth = .Truecolor
     /// Whether `light` is what the terminal said, or can still be expected to say.
     pub known: bool = true
+    /// Whether a row that is painted to the edge wraps when the window gets narrower, even if the text on it is short.
+    pub wraps_paint: bool = false
 }
 
 /// Takes in what the library has found out about the terminal: its theme `own` follows the background and the color depth. `cols` is the width to lay text out for.
 priv fn note_terminal(mut s: AppState, own: tui.Theme, cols: u64, width_method: ui.tokens.WidthMethod) {
-    s.look = TerminalLook { light: own.mode is .Light, depth: own.depth, known: s.look_reported || !s.look_overdue }
+    s.look = TerminalLook { light: own.mode is .Light, depth: own.depth, known: s.look_reported || !s.look_overdue, ..s.look }
     s.set_layout(TranscriptLayout { cols, unfolded: s.layout.unfolded, fullscreen: s.fullscreen, width_method })
 }
 

@@ -512,14 +512,15 @@ priv fn end_column(text: str, from: u64, layout: TranscriptLayout) -> u64 {
     col
 }
 
-/// Appends `line` as terminal output for scrollback, ending with a reset and without a newline. A background goes on to the edge of the window.
-priv fn push_ansi_line(mut out: std.bytes.Bytes, mut enc: terminal.Encoder, line: StyledLine, th: tui.Theme, layout: TranscriptLayout) {
+/// Appends `line` as terminal output for scrollback, ending with a reset and without a newline. A background goes on to the edge of the window, but that of a prompt ends with its text where painted rows wrap.
+priv fn push_ansi_line(mut out: std.bytes.Bytes, mut enc: terminal.Encoder, line: StyledLine, th: tui.Theme, layout: TranscriptLayout, wraps_paint: bool = false) {
     enc.pen_known = true
     enc.pen_attr = 0
     enc.pen_b = 0
     let user = line.block == .User
     let bg = if user { th.raised } else { th.base }
-    let painted = !bg.is_default()
+    let rest = if wraps_paint { th.base } else { bg }
+    let painted = !rest.is_default()
     if user {
         set_pen(mut out, mut enc, th.accent.foreground, bg, th.accent.attributes)
         out.push_str("┃ ")
@@ -533,7 +534,7 @@ priv fn push_ansi_line(mut out: std.bytes.Bytes, mut enc: terminal.Encoder, line
     if painted {
         // Behind a full row, a terminal would erase its last character.
         if end_column(line.plain(), if user { 2 } else { 0 }, layout) < layout.cols {
-            set_pen(mut out, mut enc, tui.Color.default(), bg, 0)
+            set_pen(mut out, mut enc, tui.Color.default(), rest, 0)
             // In a window that gets narrower, spaces would wrap onto a row of their own.
             out.push_str("\u{1b}[K")
         }

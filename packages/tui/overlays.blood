@@ -47,7 +47,7 @@ priv fn open_panel(s: AppState, cols: u64, rows: u64) -> Option<Panel> {
     p.title = ""
     if p.question && (p.lines.len() > rows || narrow) {
         p.unreadable = true
-        p.lines = wrap_tinted("The window is too small for this question. Enlarge it, or press Esc for no.", cols, s.layout.width_method, .Text)
+        p.lines = wrap_tinted("Esc for no. The window is too small for this question.", cols, s.layout.width_method, .Text)
     }
     p.lines.truncate(rows)
     .Some(move p)

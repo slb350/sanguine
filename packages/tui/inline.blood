@@ -23,7 +23,7 @@ pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
     let th = scrollback_theme(st.active_theme(), st.look)
     let enc = scrollback_encoder(th.depth)
     for i in st.flushed_rows()..st.display_lines.len() {
-        push_ansi_line(mut out, mut enc, st.display_lines[i], th, st.layout)
+        push_ansi_line(mut out, mut enc, st.display_lines[i], th, st.layout, st.look.wraps_paint)
         out.push_byte('\n')
     }
     st.mark_flushed()

@@ -65,7 +65,8 @@ test "a window too small for a question says so, and then only Esc answers it" {
                 let text = frame_text(mut st, cols, rows.to_u16())
                 assert has_prompt(text)
                 let whole = text.contains("make test") && text.contains("[y] once") && text.contains("deny")
-                let told = text.contains("too small")
+                // What can be done comes first, because there may be only one row for it.
+                let told = text.contains("Esc for no")
                 told_at_all = told_at_all || told
                 assert whole != told
                 assert (key(mut st, 'y') == .Approval { id: 1, decision: .AllowOnce }) == whole
@@ -76,12 +77,17 @@ test "a window too small for a question says so, and then only Esc answers it" {
                 st.input.clear()
                 let trust = frame_text(mut st, cols, rows.to_u16())
                 let shown = trust.contains("/work/demo") && trust.contains("a new repository") && trust.contains("Skip") && count_of(trust, "ab") >= 30 && trust.contains("SHA256")
-                assert has_prompt(trust) && shown != trust.contains("too small")
+                assert has_prompt(trust) && shown != trust.contains("Esc for no")
                 assert (key(mut st, 'y') == .TrustRepo) == shown
             }
         }
     }
     assert told_at_all
+    // Also where there is only one short row for it.
+    let narrow = layout_state(true)
+    long_notice(mut narrow)
+    ask_bash(mut narrow, "{\"command\":\"make test\"}")
+    for cols in 14..30u64 { assert frame_text(mut narrow, cols.to_u16(), 7).contains("Esc for no") }
 }
 
 test "paging through a transcript skips no row, even while a reply streams" {
