@@ -1,0 +1,98 @@
+namespace sanguine.tools
+
+priv const CLIPBOARD_TIMEOUT_NS: u64 = 10_000_000_000u64
+
+/// Argument-driven JXA script: checks `NSPasteboardTypePNG` then `NSPasteboardTypeTIFF` (converting
+/// TIFF to PNG via `NSBitmapImageRep`) and writes into the pre-created `0600` temp file passed via
+/// `argv[0]`, never interpolating paths into script text.
+priv const JXA_CLIPBOARD_SCRIPT: str = "ObjC.import('AppKit'); ObjC.import('Foundation'); function run(argv) { var p = argv[0]; if (!p) return 'ERR:missing path'; var pb = $.NSPasteboard.generalPasteboard; var data = pb.dataForType($.NSPasteboardTypePNG); if (!data || data.isNil()) { var tiff = pb.dataForType($.NSPasteboardTypeTIFF); if (!tiff || tiff.isNil()) return 'NO_IMAGE'; var rep = $.NSBitmapImageRep.imageRepWithData(tiff); if (!rep || rep.isNil()) return 'ERR:invalid TIFF image on clipboard'; data = rep.representationUsingTypeProperties($.NSBitmapImageFileTypePNG, $({})); if (!data || data.isNil()) return 'ERR:failed to convert TIFF clipboard image to PNG'; } var fh = $.NSFileHandle.fileHandleForWritingAtPath(p); if (!fh || fh.isNil()) return 'ERR:failed to open temp image file'; fh.truncateFileAtOffset(0); fh.writeData(data); fh.closeFile(); return 'OK'; }"
+
+/// Validates raw clipboard image bytes (magic header, dimensions, <= 10 MiB limit) and persists
+/// them in `ArtifactStore`.
+pub fn validate_and_store_clipboard_image(
+    session_id: str,
+    data: [u8],
+) -> sanguine.core.ClipboardImageResult needs { sanguine.core.ArtifactStore } {
+    if data.is_empty() {
+        return .NoImage
+    }
+    if data.len() > MAX_IMAGE_BYTES {
+        return .Error {
+            message: "clipboard image exceeds 10 MiB limit (${data.len()} bytes)",
+        }
+    }
+    let .Some((media_type, width, height)) = sanguine.core.detect_image(data) else {
+        return .Error {
+            message: "clipboard payload is not a supported PNG, JPEG, or WebP image",
+        }
+    }
+    match (try sanguine.core.ArtifactStore.put_bytes(session_id, media_type.ext(), data)) {
+        .Ok(artifact_id) => .Attached {
+            block: .Image { media_type, artifact_id, width, height },
+        }
+        .Err(e) => .Error {
+            message: "failed to store clipboard image artifact: ${std.text.show(e.kind)}",
+        }
+    }
+}
+
+/// macOS clipboard image reader backed by `/usr/bin/osascript -l JavaScript` + AppKit `NSPasteboard`.
+/// Cleanly returns `.UnsupportedPlatform` when `/usr/bin/osascript` is absent (e.g. Linux).
+pub layer MacOsClipboardImage(tmp_dir: str): sanguine.core.ClipboardImage needs {
+    std.sys.Fs,
+    std.sys.Process,
+    sanguine.core.ArtifactStore,
+} {
+    fn read_image(session_id: str) -> sanguine.core.ClipboardImageResult {
+        let has_osascript = (try std.sys.Fs.exists("/usr/bin/osascript")).ok() ?? false
+        if !has_osascript {
+            return .UnsupportedPlatform
+        }
+        if (try std.sys.Fs.make_dir_all(tmp_dir)) is .Err(e) {
+            return .Error { message: "failed to create clipboard temp dir: ${std.text.show(e.kind)}" }
+        }
+        let (pid, seq) = std.sys.Fs.temp_seed("sanguine-clip")
+        let tmp_path = std.path.join(tmp_dir, "clip-${pid}-${seq}.png")
+        let opened = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp_path), .CreateNew, 0o600u32)
+        let .Ok(fd) = move opened else {
+            return .Error { message: "failed to create private clipboard temp file" }
+        }
+        std.sys.Fs.close_quiet(move fd)
+        defer remove_best_effort(tmp_path)
+
+        let cmd = std.sys.command("/usr/bin/osascript")
+        cmd.timeout_ns = CLIPBOARD_TIMEOUT_NS
+        cmd.args = ["-l", "JavaScript", "-e", JXA_CLIPBOARD_SCRIPT, "--", tmp_path.clone()]
+        let out = match (try std.sys.Process.run_status(cmd)) {
+            .Ok(o) => move o
+            .Err(e) => return .Error { message: "failed to invoke osascript: ${std.text.show(e.kind)}" }
+        }
+        if out.timed_out {
+            return .Error { message: "clipboard read timed out after 10s" }
+        }
+        if !(out.status == .Code { code: 0u8 }) {
+            let err = out.stderr.trim()
+            return .Error {
+                message: if err.is_empty() { "osascript failed reading clipboard" } else { err },
+            }
+        }
+        let status = out.stdout.trim()
+        if status == "NO_IMAGE" {
+            return .NoImage
+        }
+        if status.starts_with("ERR:") {
+            return .Error { message: status[4..status.len()].trim() }
+        }
+        if status != "OK" {
+            return .Error { message: "unexpected clipboard reader output: $status" }
+        }
+        if (try std.sys.Fs.lstat(tmp_path)) is .Ok(st) && st.len > MAX_IMAGE_BYTES {
+            return .Error { message: "clipboard image exceeds 10 MiB limit (${st.len} bytes)" }
+        }
+        let data = match (try std.sys.Fs.read(tmp_path)) {
+            .Ok(b) => move b
+            .Err(e) => return .Error { message: "failed to read clipboard temp image: ${std.text.show(e.kind)}" }
+        }
+        validate_and_store_clipboard_image(session_id, data.view_of())
+    }
+}

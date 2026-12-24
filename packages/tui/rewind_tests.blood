@@ -105,6 +105,7 @@ priv fn run_rewind_worker_cmd(
         sanguine.core.ArtifactStore.Fs("/tmp/sanguine-rewind-art"),
         sanguine.core.ApprovalGate.AutoAllow,
         RewindStubCheckpoints(ckpt_st),
+        sanguine.core.ClipboardImage.Noop,
         ExtOnlyTools(ext),
         sanguine.auth.AuthResolver.Captured([]),
         sanguine.ext.ExtensionHookBus(ext),

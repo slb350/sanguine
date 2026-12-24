@@ -9,15 +9,16 @@ pub enum EventOutcome {
     CancelTurn
     Reload
     Compact { instructions: str }
+    PasteImage
     LoadSkill { name: str }
     ExtCommand { cmd: str, args: str }
     /// The user approved what the trust question showed.
     TrustRepo
     /// `exts` are the extensions whose modal was closed.
     DismissExtModal { exts: Vec<str> }
-    StartTurn { text: str }
-    QueueSteer { text: str }
-    QueueFollowUp { text: str }
+    StartTurn { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    QueueSteer { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    QueueFollowUp { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     SwitchMode { mode: sanguine.core.ExecutionMode }
     SwitchModel { selector: str }
     SwitchBranch { leaf_id: str }
@@ -67,8 +68,12 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.queued_followups.clear()
             .Redraw
         }
-        .ReturnPrompt { text } => {
-            s.take_back(text)
+        .ReturnPrompt { text, images } => {
+            s.take_back_with_images(text, images.view_of())
+            .Redraw
+        }
+        .ImageAttached { block } => {
+            s.attach_pending_image(move block)
             .Redraw
         }
         .ExtWidgetUpdate { update } => {
@@ -95,9 +100,10 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.status_notice = sanitize_display_text(text)
             .Redraw
         }
-        .ModelUpdated { selector, n_ctx } => {
+        .ModelUpdated { selector, n_ctx, supports_images } => {
             s.pinned_model = selector
             s.budget.n_ctx = n_ctx
+            s.model_supports_images = supports_images
             .Redraw
         }
         .CompactionUpdated { note } => {
@@ -338,6 +344,10 @@ pub fn handle_terminal_event(
                 st.fullscreen = !st.fullscreen
                 return .ToggleFullscreen
             }
+            if code == 'v' && (mods & 4u8) != 0 {
+                st.status_notice = "reading clipboard image..."
+                return .PasteImage
+            }
             if code == terminal.KEY_PAGE_UP {
                 let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
                 st.vlist.scroll_by(0i64 - step, st.viewport_rows)
@@ -380,6 +390,10 @@ pub fn handle_terminal_event(
                     st.pending_compact = .None
                     return .Compact { instructions }
                 }
+                if st.pending_paste_image {
+                    st.pending_paste_image = false
+                    return .PasteImage
+                }
                 if st.pending_rewind_preview is .Some(pair) {
                     let entry_id = pair.0.clone()
                     let oid = pair.1.clone()
@@ -406,9 +420,9 @@ pub fn handle_terminal_event(
                 }
                 return match move act {
                     .Quit => .Quit
-                    .StartTurn { text } => .StartTurn { text }
-                    .QueueSteer { text } => .QueueSteer { text }
-                    .QueueFollowUp { text } => .QueueFollowUp { text }
+                    .StartTurn { text, images } => .StartTurn { text, images }
+                    .QueueSteer { text, images } => .QueueSteer { text, images }
+                    .QueueFollowUp { text, images } => .QueueFollowUp { text, images }
                     _ => .Redraw
                 }
             }

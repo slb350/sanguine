@@ -45,6 +45,7 @@ pub fn run_interactive(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.CheckpointStore,
+    sanguine.core.ClipboardImage,
 } {
     let caps = terminal.caps_from_env()
     let wch = terminal.WakeChannel.open()
@@ -128,6 +129,7 @@ pub fn run_interactive(
         s_cfg.decision_model.trim()
     }
     state.last_compaction_note = sess.last_compaction_note.clone()
+    state.model_supports_images = sess.model_spec.supports_images
 
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
@@ -210,6 +212,10 @@ pub fn run_interactive(
                                 ask(cmd_ch, jobs, .Compact { instructions })
                                 .Redraw
                             }
+                            .PasteImage => {
+                                ask(cmd_ch, jobs, .PasteImage)
+                                .Redraw
+                            }
                             .LoadSkill { name } => {
                                 ask(cmd_ch, jobs, .LoadSkill { name })
                                 .Redraw
@@ -271,17 +277,17 @@ pub fn run_interactive(
                                 ask(cmd_ch, jobs, .ExecuteRewind { entry_id, oid, scope, saved_prompt })
                                 .Redraw
                             }
-                            .StartTurn { text } => {
+                            .StartTurn { text, images } => {
                                 st.busy = true
-                                ask(cmd_ch, jobs, .RunTurn { text })
+                                ask(cmd_ch, jobs, .RunTurn { text, images })
                                 .Redraw
                             }
-                            .QueueSteer { text } => {
-                                let _ = inbox.send(.UserSteer { text, typed: true })
+                            .QueueSteer { text, images } => {
+                                let _ = inbox.send(.UserSteer { text, typed: true, images })
                                 .Redraw
                             }
-                            .QueueFollowUp { text } => {
-                                let _ = inbox.send(.UserFollowUp { text, typed: true })
+                            .QueueFollowUp { text, images } => {
+                                let _ = inbox.send(.UserFollowUp { text, typed: true, images })
                                 .Redraw
                             }
                         }

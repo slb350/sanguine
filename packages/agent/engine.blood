@@ -30,6 +30,31 @@ priv fn persist_and_sync_tree(mut sess: AgentSession, out_events: std.sync.Sink<
 pub struct QueuedPrompt {
     pub text: str
     pub typed: bool
+    pub images: Vec<sanguine.core.ContentBlock> = []
+}
+
+priv fn blocks_for_prompt(text: str, images: [sanguine.core.ContentBlock]) -> Vec<sanguine.core.ContentBlock> {
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    if !text.is_empty() {
+        blocks.push(.Text { text: text.clone() })
+    }
+    for img in images {
+        blocks.push(img.clone())
+    }
+    blocks
+}
+
+priv fn split_user_blocks(blocks: [sanguine.core.ContentBlock]) -> (str, Vec<sanguine.core.ContentBlock>) {
+    let texts: Vec<str> = []
+    let images: Vec<sanguine.core.ContentBlock> = []
+    for b in blocks {
+        match b {
+            .Text { text } => if !text.is_empty() { texts.push(text.clone()) }
+            .Image { .. } => images.push(b.clone())
+            _ => {}
+        }
+    }
+    (std.text.join(texts, "\n"), move images)
 }
 
 /// Empties the inbox: steers are returned, follow-ups are added to `followups`.
@@ -37,8 +62,8 @@ priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut foll
     let steers: Vec<QueuedPrompt> = []
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
-            .UserSteer { text, typed } => steers.push(QueuedPrompt { text, typed })
-            .UserFollowUp { text, typed } => followups.push(QueuedPrompt { text, typed })
+            .UserSteer { text, typed, images } => steers.push(QueuedPrompt { text, typed, images })
+            .UserFollowUp { text, typed, images } => followups.push(QueuedPrompt { text, typed, images })
             .PeerMessage { from_session, text, .. } => steers.push(QueuedPrompt { text: "[peer:$from_session] $text", typed: false })
             .ExtensionTrigger { ext, payload } => steers.push(QueuedPrompt { text: "[ext:$ext] $payload", typed: false })
             .ChildEvent { child_id, payload } => steers.push(QueuedPrompt { text: "[child:$child_id] $payload", typed: false })
@@ -116,7 +141,7 @@ priv fn fail_turn(
     if cancel.is_cancelled() { return drop_unrun(out_events, unrun) }
     // The caller runs or reports the prompts this turn never reached.
     for p in unrun {
-        let _ = inbox.send(.UserFollowUp { text: p.text.clone(), typed: p.typed })
+        let _ = inbox.send(.UserFollowUp { text: p.text.clone(), typed: p.typed, images: p.images.clone() })
     }
     .Failed { message: message.clone() }
 }
@@ -124,7 +149,7 @@ priv fn fail_turn(
 /// Ends a cancelled turn, which takes the prompts behind it along. The user gets back what they wrote.
 priv fn drop_unrun(out_events: std.sync.Sink<sanguine.core.AgentEvent>, unrun: [QueuedPrompt]) -> TurnOutcome {
     for p in unrun {
-        if p.typed { emit(out_events, .PromptUnsent { text: p.text.clone() }) }
+        if p.typed { emit(out_events, .PromptUnsent { text: p.text.clone(), images: p.images.clone() }) }
     }
     .Cancelled
 }
@@ -148,13 +173,13 @@ priv fn follow_live_mode(
     sess.set_mode(sanguine.core.ExecutionMode.from_u8(code), sanguine.core.wall_ms())
 }
 
-/// Runs a complete user turn with a live atomic execution-mode handle so `/mode manual`
+/// Runs a complete multimodal user turn with a live atomic execution-mode handle so `/mode manual`
 /// takes effect immediately before the next tool call. Follow-ups queued during the turn run after
 /// it. If a step fails they go back in `inbox`; a cancel drops them, with a `PromptUnsent` for each
-/// that the user wrote.
-pub fn run_turn_live(
+/// that the user wrote (carrying any attached images).
+pub fn run_turn_live_blocks(
     mut sess: AgentSession,
-    user_text: str,
+    move user_blocks: Vec<sanguine.core.ContentBlock>,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
@@ -171,11 +196,13 @@ pub fn run_turn_live(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    let pending_prompts: Vec<QueuedPrompt> = [QueuedPrompt { text: user_text.clone(), typed: true }]
+    let (init_text, init_images) = split_user_blocks(user_blocks.view_of())
+    let pending_prompts: Vec<QueuedPrompt> = [QueuedPrompt { text: init_text, typed: true, images: move init_images }]
     let prompt_idx: u64 = 0
 
     while prompt_idx < pending_prompts.len() {
-        let prompt = pending_prompts[prompt_idx].text.clone()
+        let p_text = pending_prompts[prompt_idx].text.clone()
+        let p_images = pending_prompts[prompt_idx].images.clone()
         prompt_idx += 1
 
         follow_live_mode(mut sess, live_mode)
@@ -184,11 +211,13 @@ pub fn run_turn_live(
 
         // Context changes go in before the prompt, so the user's words are the last thing the model reads.
         let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
+        let note_src = if !p_text.is_empty() { p_text.clone() } else { "[image prompt]" }
         let turn_ckpt = TurnCheckpointState {
             before_id: sess.active_leaf.clone() ?? "",
-            note: checkpoint_note_for_prompt(prompt),
+            note: checkpoint_note_for_prompt(note_src),
         }
-        append_message(mut sess, sanguine.core.Message.user_text(prompt), out_events)
+        let msg_blocks = blocks_for_prompt(p_text, p_images.view_of())
+        append_message(mut sess, sanguine.core.Message { role: .User, blocks: move msg_blocks }, out_events)
 
         let step_num: u64 = 0
         loop {
@@ -276,11 +305,37 @@ pub fn run_turn_live(
             // Inject any queued mid-turn steering right before the next model step!
             let steers = drain_steers(inbox, mut pending_prompts)
             for steer in move steers {
-                append_message(mut sess, sanguine.core.Message.user_text(steer.text), out_events)
+                let s_blocks = blocks_for_prompt(steer.text, steer.images.view_of())
+                if !s_blocks.is_empty() {
+                    append_message(mut sess, sanguine.core.Message { role: .User, blocks: move s_blocks }, out_events)
+                }
             }
         }
     }
     .Completed
+}
+
+/// Runs a complete text-only user turn with a live atomic execution-mode handle.
+pub fn run_turn_live(
+    mut sess: AgentSession,
+    user_text: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+    live_mode: std.sync.Shared<std.sync.Atomic<u8>>,
+) -> TurnOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    run_turn_live_blocks(mut sess, [.Text { text: user_text.clone() }], inbox, out_events, cancel, live_mode)
 }
 
 /// Runs a complete user turn using the session's current execution mode.

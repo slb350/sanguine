@@ -1,0 +1,21 @@
+namespace sanguine.core
+
+/// Result of attempting to read an image from the host clipboard and persist it as an artifact.
+@derive(Eq, Show)
+pub enum ClipboardImageResult {
+    Attached { block: ContentBlock }
+    NoImage
+    UnsupportedPlatform
+    Error { message: str }
+}
+
+/// Host clipboard image reader (macOS AppKit NSPasteboard interactively; `Noop` elsewhere).
+pub shareable service ClipboardImage default ClipboardImage.Noop {
+    fn read_image(session_id: str) -> ClipboardImageResult;
+}
+
+pub layer ClipboardImage.Noop: ClipboardImage {
+    fn read_image(_session_id: str) -> ClipboardImageResult {
+        .UnsupportedPlatform
+    }
+}

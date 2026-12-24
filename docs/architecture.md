@@ -1,38 +1,40 @@
 # Sanguine Workspace Architecture
 
-Sanguine is organized as a strictly acyclic 10-package **Blood `0.0.19`** workspace using Blood's compile-time capability attenuation (`caps`) and typed effects (`needs` / `provide`).
+Sanguine is organized as a strictly acyclic 11-package **Blood `0.0.19`** workspace using Blood's compile-time capability attenuation (`caps`) and typed effects (`needs` / `provide`).
 
 ## Package Dependency DAG
 
 ```text
-sanguine.core      (caps: []) — messages, .jsonl SessionTree, ArtifactStore, HookBus, ExecutionMode, pure MCP specs
+sanguine.core      (caps: []) — messages, .jsonl SessionTree (ObservationMask, Checkpoint, CompactionCheckpoint), ArtifactStore, HookBus, CheckpointStore, ClipboardImage, ExecutionMode, pure MCP specs
   ├── sanguine.auth    (caps: [.Env, .Process, .Fs, .Net, .Random, .Clock, .Scheduler])
   │     └── env/cmd resolver, file-locked 0600 auth.json, RFC 7636 PKCE OAuth 2.0/2.1
   ├── sanguine.llm     (caps: []) — ModelRegistry, TOML config, WHATWG SSE, Anthropic & OpenAI/Local codecs, Retry-After pre-stream retries
   │     └── sanguine.curl (FFI: system libcurl) — audited OS TLS streaming + response header capture
+  ├── sanguine.compaction (deps: core, llm; caps: []) — Tier 0 lossless masking, Tier 1 pre_compact + decision-model extraction, Tier 2 briefings & recall_branch
   ├── sanguine.ext     (deps: core, auth, llm, curl, jsonrpc, toml)
   │     ├── trust.blood          — SHA-256 ~/.sanguine/trusted-repos.json gate (trust_refs.blood finds the files configs run)
   │     ├── credentials.blood    — API key lookup and OAuth token refresh
   │     ├── skills.blood         — lazy YAML-frontmatter SKILL.md index
   │     ├── widget_schema.blood  — bounded declarative TUI widget AST
   │     ├── rpc_transport.blood  — full-duplex newline JSON-RPC 2.0 over linear std.sys.IoChild
-  │     ├── host.blood           — Tier A extension host, per-extension lock split, hooks, /reload (manifest.blood, host_rpc.blood)
+  │     ├── host.blood           — Tier A extension host, per-extension lock split, hooks (host_hooks.blood), /reload (manifest.blood, host_rpc.blood)
   │     └── mcp.blood            — lazy MCP client with per-server lock split & lock-free HTTP (mcp_conn.blood, mcp_http.blood, mcp_decode.blood)
   ├── sanguine.interop (caps: [.Fs, .Env] ONLY — compile-time proof of zero Net/Process/FFI!)
   │     └── strictly read-only discovery of Antigravity (~/.gemini/), pi (~/.pi/agent/), Codex (~/.codex/)
-  ├── sanguine.tools   (deps: core, diff, pty, regex, walk) — prefix-free read, read_artifact, write, edit, bash, grep, find, lazy discovery specs
-  ├── sanguine.agent   (deps: core, llm; caps: [.Fs, .Clock, .Scheduler, .Random]) — append-only context, 16-wide parallel tool waves, output hooks & spilling, scoped bash approvals
+  ├── sanguine.tools   (deps: core, diff, git, pty, regex, walk) — prefix-free read, read_artifact, write, edit, bash, grep, find, LiveCheckpoints (shadow-git + non-git backup blobs), MacOsClipboardImage
+  ├── sanguine.agent   (deps: core, llm, compaction; caps: [.Fs, .Clock, .Scheduler, .Random]) — append-only context, 16-wide parallel tool waves, output hooks & spilling, scoped bash approvals, auto/manual compaction, turn auto-checkpointing, multimodal turns
   ├── sanguine.tui     (deps: core, auth, llm, agent, ext, interop, tui, terminal, md, fuzzy)
-  │     └── inline-first + fullscreen TUI, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
-  └── sanguine.cli     (entry binary: target/sanguine) — lock-split CompositeTools, auth/interop/docs/models/doctor CLI
+  │     └── inline-first + fullscreen TUI, /compact, transactional /rewind overlay, Ctrl+V / /paste image chips, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
+  └── sanguine.cli     (entry binary: target/sanguine) — lock-split CompositeTools, LiveCheckpoints, MacOsClipboardImage, auth/interop/docs/models/doctor CLI
 ```
 
 ## Security & Safety Guarantees
 
 1. **Zero `unsafe` in `.blood`:** The only C code in the repository is the minimal C11 `libcurl` wrapper in `packages/curl/c/sanguine_curl.c`, ensuring all real cloud API keys, OAuth exchanges, and remote MCP requests travel over audited OS TLS.
 2. **Compile-time capability isolation:**
-   - `sanguine.core` and `sanguine.llm` declare `caps: []` — pure logic, 100% deterministic.
+   - `sanguine.core`, `sanguine.llm`, and `sanguine.compaction` declare `caps: []` — pure logic, 100% deterministic (with `LlmTransport`/`ArtifactStore`/`HookBus` threaded purely through Blood `needs` effects).
    - `sanguine.interop` declares `caps: [.Fs, .Env]` — Blood proves at compile time it cannot spawn processes or open sockets.
+   - `run_read`, `run_bash`, and MCP decoders carry no `ArtifactStore` effect, enforcing at compile time that raw tool images are deferred until after `tool_result` hooks approve them.
 3. **Linear resource cleanup:** `CurlTransfer`, `pty.Pty`, `std.sys.IoChild`, `RpcProc`, `ExtensionHost`, and `McpManager` are linear types (released via `defer` or `Shared.release_mutex_with`), preventing leaked file descriptors, orphaned subprocesses, or lingering `SIGPIPE` guards.
 4. **No artificial `max_tokens` caps:** Sanguine passes full model context windows without injecting client-side decode caps.
 
@@ -70,4 +72,20 @@ Quitting cancels the scope that `worker_loop` runs in. Every RPC wait checks `st
 - **Parallel tool waves (`packages/agent/tool_calls.blood`):** Consecutive `parallel_safe` calls (`read`, `grep`, `find`, `read_artifact`, `readOnlyHint` MCP tools once approved, and non-mutating extension tools listed in `parallel_safe_tools`) execute in bounded waves of up to 16 concurrent workers while preserving exact model request order and treating non-parallel or approval-gated calls as barriers. MCP `readOnlyHint` never lowers manual-mode approval.
 - **Strict lock hierarchy:** `CompositeTools` prepares MCP/extension calls under the outer host mutex, drops it, and executes against per-server/per-extension `Shared<Mutex<...>>` connections (with Streamable HTTP POST I/O completely lock-free across `libcurl`). Lock acquisition always flows `outer -> per-child conn -> outbox/notices`, never in reverse.
 - **Post-hook artifact spilling (`packages/agent/tool_output.blood`):** `tool_result` hooks inspect full output (capped at 512 KiB when a hook subscribes) before `spill_oversized` writes `>32 KiB` text to `ArtifactStore`, ensuring redacted or withheld output is never persisted to artifacts.
-- **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** In manual mode, approving a `bash` call for the session scopes either to the exact command string or to a simple metacharacter-free script's canonical path + SHA-256 content hash (invalidated immediately on any 1-byte edit to the script).
+- **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** In manual mode, approving a `bash` call for the session scopes either to the exact command string or to a simple metacharacter-free script's canonical path + SHA-256 content hash (invalidated immediately on any 1-byte edit to the script, including TOCTOU checks across the approval prompt).
+
+## Three-Tier Reversible Compaction (`packages/compaction`)
+
+- **Tier 0 — Lossless observation & image masking (`tier0.blood`, default 55% of `n_ctx`):** Runs zero LLM calls. Preserves the newest 20% of `n_ctx`, unified diffs, and user-attached images; offloads oversized older tool outputs (`>2 KiB`) and tool images to `ArtifactStore` and records a reversible `EntryKind.ObservationMask` without altering the frozen `PromptPrefix` (dropping stale signed reasoning from the first edited turn forward). Inside an active tool loop, Tier 0 stays silent below `tier1_pct` so active reasoning is never disturbed.
+- **Tier 1 — `pre_compact` hooks & structured `decision` model extraction (`tier1.blood`, default 75% of `n_ctx`):** Fires awaited `pre_compact` hooks (supporting `deny` vetoes and merged `compact_hints` `pinned_items`/`guidance`), snaps valid cut points only at clean turn/checkpoint boundaries (never mid tool-use/result pair), and invokes either the configured `decision_model` (fail-closed if credentials are missing) or the active session model (reusing prompt cache prefix) to extract structured `CompactionExtraction` JSON with zero artificial `max_tokens` cap.
+- **Tier 2 — Reversible tree checkpoints & `recall_session` (`pipeline.blood`, `recall.blood`, `agent/compact.blood`):** Appends an `EntryKind.CompactionCheckpoint` + fresh `PromptPrefix` (exposing the parallel-safe `recall_session` tool only after compaction). The briefing preserves verbatim user prompts (newest first, up to 20% of `n_ctx`), user image attachments, loaded skill names (`load_skill` reload hint), and `pre_compact` pins. Auto-compaction enforces a +10% growth brake after failure/veto/low gain, recovers once on provider context overflow, and `/tree` branching to any pre-compaction node restores raw verbatim history.
+
+## Shadow-Git Checkpoints & Transactional `/rewind`
+
+- **Shadow-git & non-git backups (`packages/tools/checkpoint*.blood`):** Before the first approved mutating tool in a turn (or before a parallel wave containing a mutating MCP tool), `LiveCheckpoints` captures a byte-exact snapshot in an isolated bare shadow repo under `~/.sanguine/checkpoints/<hash>.git` with `$GIT_DIR/info/attributes` (`* -text -filter -ident -working-tree-encoding`), GC-pinned `refs/sanguine/<session>/<ts>`, exclusive `<shadow>.lock` serialization (10s timeout), and dynamic exclusion of `.git` and nested git repos. Outside git, `write`/`edit` targets are backed up as content-addressed blobs with delete-on-rewind manifests.
+- **Transactional `/rewind [node_id]` (`packages/tui/rewind.blood`):** Displays checkpoints with live `pkg/git` + `pkg/diff` unified previews and scopes `[1] Conversation`, `[2] Files`, `[3/Enter] Both`. File restores snapshot a pre-rewind `safety_oid` first and roll back all touched paths on any I/O error; if `sess.persist()` fails after a file restore, the worker reverts `active_leaf`/uncommitted tree entries, calls `rollback_to_safety`, skips `state.restore`, and returns any draft prompt text to the input line. Files-only rewinds append a `<context-update>` naming restored files.
+
+## macOS Clipboard Image Paste & Multimodal Turns
+
+- **Clipboard reader (`packages/tools/clipboard.blood`):** `Ctrl+V` and `/paste` run off the UI thread through `MacOsClipboardImage` (`/usr/bin/osascript -l JavaScript` + AppKit `NSPasteboard` checking PNG then TIFF -> PNG, writing directly to an argv-passed `0600` temp file with zero shell interpolation, enforcing `<= 10 MiB` + magic header validation via `detect_image`, persisting to `ArtifactStore`, and unlinking in `defer`). Non-macOS platforms cleanly report `.UnsupportedPlatform`.
+- **Multimodal composer & queueing (`packages/tui/attachments.blood`, `packages/agent/engine.blood`):** Attached images render as chips above the prompt box (`/clear-images` clears them), travel on `StartTurn`, `UserSteer`, and `UserFollowUp` through `run_turn_live_blocks`, hydrate across Anthropic, OpenAI Chat, and OpenAI Responses, and return as chips alongside unsent text when `Esc` cancels queued prompts.

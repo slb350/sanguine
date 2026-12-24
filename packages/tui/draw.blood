@@ -124,6 +124,9 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
         if !s.status_notice.is_empty() {
             v.text_untrusted(s.status_notice)
         }
+        if !s.pending_images.is_empty() {
+            v.text_untrusted(format_pending_image_chips(s.pending_images.view_of()))
+        }
 
         // Prompt input box
         let placeholder = if s.busy {

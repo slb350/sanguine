@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.4.0-m3b (2026-12-23)
+
+- **Three-tier reversible smart compaction (`packages/compaction/`, `packages/agent/compact.blood`):**
+  - **Tier 0 lossless observation & image masking (55% `n_ctx`):** Preserves the newest 20% of `n_ctx`, diffs, user images, and the frozen `PromptPrefix` while offloading older bulky tool outputs (`>2 KiB`) and tool images to `ArtifactStore` via reversible `EntryKind.ObservationMask`. Never drops active turn reasoning inside a tool loop below `tier1_pct`.
+  - **Tier 1 `pre_compact` hooks & structured `decision_model` extraction (75% `n_ctx`):** Awaited `pre_compact` hooks support `compact_hints` (`pinned_items` + `guidance`, merged across extensions) and `deny` vetoes. Snaps cut points strictly at valid turn/checkpoint boundaries and runs structured JSON extraction via configured `decision_model` (fail-closed on missing credentials, with OAuth refresh) or the active session model with zero `max_tokens` cap.
+  - **Tier 2 reversible checkpoints, `recall_session`, `/compact` & updated `/context` HUD:** Appends `EntryKind.CompactionCheckpoint` + fresh `PromptPrefix` exposing parallel-safe `recall_session` (keyword search & `around_id` verbatim expansion, capped at 32 KiB, omitting thinking/base64). Preserves verbatim user prompts (newest first, <=20% `n_ctx`), user images, and loaded skill reload hints; enforces a +10% growth brake after failure/veto/low gain; recovers once on provider context overflow; branching before a checkpoint via `/tree` restores full raw history.
+- **Shadow-git checkpoints & transactional `/rewind` (`packages/tools/checkpoint*.blood`, `packages/tui/rewind.blood`):**
+  - Automatic turn-start pre-mutation snapshots before the first approved mutating tool (or parallel wave with a mutating MCP tool), isolated in `~/.sanguine/checkpoints/<hash>.git` with byte-exact `$GIT_DIR/info/attributes`, GC-pinned refs, 10s exclusive `<shadow>.lock`, and nested git repo exclusion. Non-git directories fall back to content-addressed per-file backup blobs with delete-on-rewind manifests.
+  - `/rewind [node_id]` overlay shows live `pkg/git` + `pkg/diff` unified diffs, supports `[1]` Conversation / `[2]` Files / `[3/Enter]` Both, appends `<context-update>` naming restored files on files-only rewinds, replays `extension_state`, restores the rewound turn's original prompt (not mid-turn steers), and atomically rolls back files + `active_leaf` + uncommitted tree entries on any file-restore or `sess.persist()` failure.
+- **macOS clipboard image paste & multimodal user turns (`packages/tools/clipboard.blood`, `packages/tui/attachments.blood`):**
+  - `Ctrl+V` and `/paste` read PNG/TIFF images from macOS `NSPasteboard` off the UI thread via argument-driven JXA (`0600` temp file, `<= 10 MiB` + magic validation, `ArtifactStore` persistence), rendering removable chips above the prompt (`/clear-images`).
+  - `run_turn_live_blocks` and multimodal `InboxEvent` carry images across initial turns, mid-turn steers, follow-ups, and `Esc` take-back across Anthropic, OpenAI Chat, and OpenAI Responses.
+
 ## v0.3.0-m3a (2026-12-23)
 
 - **Pre-stream transport retries (`packages/llm/retry.blood`, `packages/curl/curl.blood`):** Retries transient HTTP 408/429/5xx, network, timeout, and pre-output retryable SSE errors up to 5 attempts with exponential backoff + jitter, respecting `Retry-After` (seconds and RFC 9110 IMF-fixdate) and Gemini `RetryInfo.retryDelay`. Fails fast on non-retryable quota/billing/auth/invalid-request error codes and waits over 60 seconds, aborts waits promptly on `Esc`, and never retries after any output delta has streamed.

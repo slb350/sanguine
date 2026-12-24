@@ -72,9 +72,9 @@ pub layer ApprovalGate.DenyManual: ApprovalGate {
 @derive(Eq, Show)
 pub enum InboxEvent {
     /// For the running turn. `typed` says that the user wrote it, and not an extension.
-    UserSteer { text: str, typed: bool }
+    UserSteer { text: str, typed: bool, images: Vec<ContentBlock> = [] }
     /// For after the running turn.
-    UserFollowUp { text: str, typed: bool }
+    UserFollowUp { text: str, typed: bool, images: Vec<ContentBlock> = [] }
     PeerMessage { from_session: str, text: str, mode: str }
     ExtensionTrigger { ext: str, payload: str }
     ChildEvent { child_id: str, payload: str }
@@ -109,7 +109,7 @@ pub enum AgentEvent {
     TreeUpdate { rows: Vec<TreeRowSnapshot> }
     TurnDone { reason: StopReason }
     /// A prompt the user queued that a cancelled turn didn't get to.
-    PromptUnsent { text: str }
+    PromptUnsent { text: str, images: Vec<ContentBlock> = [] }
     StatusNotice { text: str }
     Error { message: str }
 }

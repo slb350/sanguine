@@ -1,0 +1,159 @@
+namespace sanguine.tui
+
+priv layer AttachmentReadTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false }]
+    }
+    fn is_mutating(_name: str) -> bool { false }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        _name: str, _args_json: str, _cwd: str, _session_id: str, _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("ok")
+    }
+}
+
+test "Ctrl+V and /paste dispatch PasteImage, ImageAttached renders pending chip, /clear-images drops it, and Enter sends multimodal StartTurn" {
+    let st = AppState.new("anthropic/claude-opus-5-6:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 200_000 }, [], false)
+
+    // 1. Ctrl+V dispatches PasteImage
+    let out_cv = handle_terminal_event(mut st, .Key { code: 'v', mods: 4u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_cv == .PasteImage
+
+    // 2. /paste dispatches PasteImage
+    let _ = st.input.paste("/paste")
+    let out_slash = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_slash == .PasteImage
+
+    // 3. ImageAttached adds pending chip and renders cleanly in TestApp without audit issues
+    let img = sanguine.core.ContentBlock.Image {
+        media_type: .Png,
+        artifact_id: "clip1.png",
+        width: 640u32,
+        height: 480u32,
+    }
+    let _ = handle_msg(mut st, .ImageAttached { block: img.clone() })
+    assert st.pending_images.len() == 1u64
+
+    let app = tui.TestApp.new<UiMsg>(100u16, 20u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    let screen = app.text()
+    assert screen.contains("png") && screen.contains("640x480")
+
+    // 4. /clear-images drops pending chips
+    let _ = st.input.paste("/clear-images")
+    let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.pending_images.is_empty()
+
+    // 5. Re-attach and submit with text -> StartTurn carries text + image and clears pending_images
+    let _ = handle_msg(mut st, .ImageAttached { block: img.clone() })
+    let _ = st.input.paste("describe this screenshot")
+    let out_send = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_send == .StartTurn { text: "describe this screenshot", images: [img.clone()] }
+    assert st.pending_images.is_empty()
+
+    // 6. Image-only submit (empty text, non-empty pending_images) works and warns if model_supports_images == false
+    st.model_supports_images = false
+    let _ = handle_msg(mut st, .ImageAttached { block: img.clone() })
+    let out_img_only = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_img_only == .StartTurn { text: "", images: [img] }
+    assert st.pending_images.is_empty()
+    assert st.status_notice.contains("image")
+}
+
+test "images go with a prompt queued mid-turn and come back with it on Esc" {
+    let img_steer = sanguine.core.ContentBlock.Image {
+        media_type: .Png,
+        artifact_id: "steer.png",
+        width: 10u32,
+        height: 10u32,
+    }
+    let img_follow = sanguine.core.ContentBlock.Image {
+        media_type: .Png,
+        artifact_id: "follow.png",
+        width: 20u32,
+        height: 20u32,
+    }
+
+    // Part A: UI queueing carries images and Esc (stop_everything) gives text + chips back
+    let st = AppState.new("anthropic/claude-opus-5-6:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 200_000 }, [], false)
+    st.busy = true
+    let inbox_a = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox_a)
+    let jobs_a = new_job_state()
+    defer release_job_state(move jobs_a)
+
+    let _ = handle_msg(mut st, .ImageAttached { block: img_steer.clone() })
+    let _ = st.input.paste("pivot with shot")
+    let out_s = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_s == .QueueSteer { text: "pivot with shot", images: [img_steer.clone()] }
+    assert st.pending_images.is_empty()
+    let _ = inbox_a.send(.UserSteer { text: "pivot with shot", typed: true, images: [img_steer.clone()] })
+
+    let _ = handle_msg(mut st, .ImageAttached { block: img_follow.clone() })
+    let _ = st.input.paste("after turn shot")
+    let out_f = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 2u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_f == .QueueFollowUp { text: "after turn shot", images: [img_follow.clone()] }
+    assert st.pending_images.is_empty()
+    let _ = inbox_a.send(.UserFollowUp { text: "after turn shot", typed: true, images: [img_follow.clone()] })
+
+    st.stop_everything(inbox_a, jobs_a)
+    assert st.input.text() == "pivot with shot"
+    assert st.pending_images == [img_steer.clone(), img_follow]
+
+    // Part B: End-to-end agent turn receives queued steer image AND follow-up image in provider requests
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+    let tool_turn = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"read\",\"input\":{}}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+    let ok_turn = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"done\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(tool_turn)] },
+        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(ok_turn)] },
+        sanguine.llm.StubResponse { chunks: [std.bytes.of_str(ok_turn)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        AttachmentReadTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let s_id = "s_img_q"
+        let png1: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        let png2: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0bu8]
+        let aid1 = sanguine.core.ArtifactStore.put_bytes(s_id, "png", png1.view_of())?
+        let aid2 = sanguine.core.ArtifactStore.put_bytes(s_id, "png", png2.view_of())?
+        let b1 = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: aid1, width: 1u32, height: 1u32 }
+        let b2 = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: aid2, width: 2u32, height: 2u32 }
+
+        let sess = sanguine.agent.AgentSession.new(s_id, "/w", "", spec, lvl, .Auto, "k")
+        let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+        defer std.sync.Channel.release(move inbox)
+        let _ = inbox.send(.UserSteer { text: "steer img", typed: true, images: [b1] })
+        let _ = inbox.send(.UserFollowUp { text: "follow img", typed: true, images: [b2] })
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let lm = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic(move lm)
+
+        assert sanguine.agent.run_turn_live_blocks(mut sess, [.Text { text: "start" }], inbox, ev_sink, cs.token(), lm) == .Completed
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.clone() }
+        assert reqs.len() == 3u64
+        // Request 2 carries steer text + base64 png1 ("iVBORw0KGgo=")
+        assert reqs[1].body.contains("steer img") && reqs[1].body.contains("iVBORw0KGgo=")
+        // Request 3 carries follow-up text + base64 png2 ("iVBORw0KGgs=")
+        assert reqs[2].body.contains("follow img") && reqs[2].body.contains("iVBORw0KGgs=")
+    }
+}

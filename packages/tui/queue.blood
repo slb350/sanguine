@@ -13,9 +13,9 @@ pub enum InputSubmitAction {
     Empty
     SlashHandled
     Quit
-    StartTurn { text: str }
-    QueueSteer { text: str }
-    QueueFollowUp { text: str }
+    StartTurn { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    QueueSteer { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    QueueFollowUp { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     CancelTurn
 }
 
@@ -59,6 +59,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     s.pending_quit = false
     s.pending_unknown_slash = false
     s.pending_reload = false
+    s.pending_paste_image = false
     s.pending_skill_load = .None
     s.pending_ext_command = .None
     s.pending_rewind_preview = .None
@@ -143,8 +144,22 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         s.status_notice = "compacting session..."
         return true
     }
+    if cmd == "/paste" {
+        s.pending_paste_image = true
+        s.status_notice = "reading clipboard image..."
+        return true
+    }
+    if cmd == "/clear-images" {
+        let dropped = s.clear_pending_images()
+        s.status_notice = if dropped == 0u64 {
+            "no pending images to clear"
+        } else {
+            "cleared ${dropped} pending image(s)"
+        }
+        return true
+    }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /compact [focus] /rewind [id] /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        s.status_notice = "commands: /context /compact [focus] /rewind [id] /paste (Ctrl+V) /clear-images /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
         return true
     }
     if cmd == "/reload" {
@@ -201,27 +216,32 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
 
 pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmitAction {
     let trimmed = text.trim()
-    if trimmed.is_empty() {
+    if trimmed.is_empty() && s.pending_images.is_empty() {
         return .Empty
     }
-    if handle_slash_command(mut s, trimmed) {
+    if !trimmed.is_empty() && handle_slash_command(mut s, trimmed) {
         if s.pending_quit {
             s.pending_quit = false
             return .Quit
         }
         return .SlashHandled
     }
+    let images = std.mem.take(mut s.pending_images)
+    if !images.is_empty() && !s.model_supports_images {
+        s.status_notice = "warning: ${s.pinned_model} does not declare image input support; sending anyway"
+    }
+    let shown = format_prompt_transcript(trimmed, images.view_of())
     if s.busy {
-        s.push_transcript_line("user", trimmed)
+        s.push_transcript_line("user", shown)
         if as_followup {
             s.queued_followups.push(trimmed.clone())
-            return .QueueFollowUp { text: trimmed }
+            return .QueueFollowUp { text: trimmed, images: move images }
         }
         s.queued_steers.push(trimmed.clone())
-        return .QueueSteer { text: trimmed }
+        return .QueueSteer { text: trimmed, images: move images }
     }
-    s.push_transcript_line("user", trimmed)
-    .StartTurn { text: trimmed }
+    s.push_transcript_line("user", shown)
+    .StartTurn { text: trimmed, images: move images }
 }
 
 /// How long a question must have been on screen before a letter key answers it.
@@ -241,11 +261,7 @@ pub fn AppState.question_takes_letters(s: AppState) -> bool {
 
 /// Puts a prompt that wasn't sent back where it can be sent again.
 pub fn AppState.take_back(mut s: AppState, text: str) {
-    if s.input.text().is_empty() {
-        let _ = s.input.paste(text)
-    } else {
-        s.push_transcript_line("system", "not sent: $text")
-    }
+    s.take_back_with_images(text, [])
 }
 
 /// Stops everything asked for so far and gives the user back what they had queued, except for what
@@ -255,10 +271,12 @@ pub fn AppState.stop_everything(
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
 ) {
-    let unsent: Vec<str> = []
+    let unsent: Vec<(str, Vec<sanguine.core.ContentBlock>)> = []
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
-            .UserSteer { text, typed: true } | .UserFollowUp { text, typed: true } => unsent.push(text)
+            .UserSteer { text, typed: true, images } | .UserFollowUp { text, typed: true, images } => {
+                unsent.push((text, move images))
+            }
             _ => {}
         }
     }
@@ -266,7 +284,7 @@ pub fn AppState.stop_everything(
     press_esc(jobs)
     s.queued_steers.clear()
     s.queued_followups.clear()
-    for text in unsent { s.take_back(text) }
+    for pair in move unsent { s.take_back_with_images(pair.0, pair.1.view_of()) }
 }
 
 pub fn handle_escape(mut s: AppState) -> InputSubmitAction {

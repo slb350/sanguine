@@ -22,7 +22,7 @@ pub struct Ask {
 }
 
 pub enum WorkerCmd {
-    RunTurn { text: str }
+    RunTurn { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     SwitchMode { mode: sanguine.core.ExecutionMode }
     SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel }
     SwitchBranch { leaf_id: str }
@@ -30,6 +30,7 @@ pub enum WorkerCmd {
     ExecuteRewind { entry_id: str, oid: str, scope: sanguine.core.RewindScope, saved_prompt: str }
     Reload
     Compact { instructions: str }
+    PasteImage
     LoadSkill { name: str }
     ExtCommand { cmd: str, args: str }
     ExtWidgetEvent { ev: sanguine.ext.UiEventPayload }
@@ -200,7 +201,7 @@ priv fn WorkerCtx.switch_model(
         let _ = s.persist()
         (s.pinned_selector(), sanguine.agent.build_tree_rows(s))
     }
-    w.tell(.ModelUpdated { selector: selector.clone(), n_ctx: spec.n_ctx })
+    w.tell(.ModelUpdated { selector: selector.clone(), n_ctx: spec.n_ctx, supports_images: spec.supports_images })
     w.tell(.AgentEv { ev: .TreeUpdate { rows } })
     w.notice("switched model to $selector")
 }
@@ -282,12 +283,14 @@ priv fn WorkerCtx.handle(w: WorkerCtx, ask: Ask) -> u64 needs {
     sanguine.curl.CurlSys,
     sanguine.auth.AuthResolver,
     sanguine.core.CheckpointStore,
+    sanguine.core.ClipboardImage,
 } {
     let now = esc_presses(w.jobs)
     match ask.cmd {
         .ExtCommand { .. } | .ExtWidgetEvent { .. } if ask.asked_at != now => w.notice("cancelled before it started")
         // Not a job: a job can't use `AuthResolver`, and a token refresh has to run to its end.
         .SwitchModel { spec, thinking } => w.switch_model(spec, thinking)
+        .PasteImage => w.paste_clipboard_image()
         // These are several jobs.
         .Reload => w.reload_all()
         .TrustRepo { shown_hash } => w.trust_repo(shown_hash)
@@ -306,7 +309,7 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
 } {
     match cmd {
         // `worker_loop` and `handle` deal with these.
-        .RunTurn { .. } | .Compact { .. } | .Shutdown | .SwitchModel { .. } | .Reload | .TrustRepo { .. } => {}
+        .RunTurn { .. } | .Compact { .. } | .PasteImage | .Shutdown | .SwitchModel { .. } | .Reload | .TrustRepo { .. } => {}
         .ExtCommand { cmd: name, args } => {
             let shown = std.sync.Shared.with_mutex(w.ext) { mut h => h.handle_command(name, args, tok) }
             if shown is .Some(text) && !text.is_empty() {
@@ -376,6 +379,7 @@ priv fn worker_loop(
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
     sanguine.core.CheckpointStore,
+    sanguine.core.ClipboardImage,
 } {
     let held: std.VecDeque<HeldPrompt> = std.VecDeque.new()
     let quiet = true
@@ -402,7 +406,12 @@ priv fn worker_loop(
                     w.tell(.WorkerBusy)
                 }
                 match ask.cmd {
-                    .RunTurn { text } => held.push_back(HeldPrompt { text: text.clone(), typed: true, asked_at: ask.asked_at })
+                    .RunTurn { text, images } => held.push_back(HeldPrompt {
+                        text: text.clone(),
+                        typed: true,
+                        asked_at: ask.asked_at,
+                        images: images.clone(),
+                    })
                     .Compact { instructions } => {
                         w.run_compact(instructions, ask.asked_at)
                         asked_at = esc_presses(w.jobs)
@@ -425,7 +434,7 @@ priv fn worker_loop(
 
 /// Gives a prompt that won't be sent back to the user, unless an extension wrote it.
 pub fn WorkerCtx.return_prompt(w: WorkerCtx, p: HeldPrompt) needs { terminal.TermWakeSys } {
-    if p.typed { w.tell(.ReturnPrompt { text: p.text.clone() }) }
+    if p.typed { w.tell(.ReturnPrompt { text: p.text.clone(), images: p.images.clone() }) }
 }
 
 /// Takes the first prompt that `Esc` hasn't been pressed since and returns those before it.
@@ -453,7 +462,12 @@ priv fn WorkerCtx.collect_prompts(
     // there belongs to the turn it came out of.
     let now = esc_presses(w.jobs)
     for p in sanguine.agent.take_inbox(inbox) {
-        held.push_back(HeldPrompt { text: p.text.clone(), typed: p.typed, asked_at: if p.typed { now } else { asked_at } })
+        held.push_back(HeldPrompt {
+            text: p.text.clone(),
+            typed: p.typed,
+            asked_at: if p.typed { now } else { asked_at },
+            images: p.images.clone(),
+        })
     }
 }
 
@@ -480,6 +494,7 @@ pub fn run_worker(
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
     sanguine.core.CheckpointStore,
+    sanguine.core.ClipboardImage,
 } {
     let ui_ch = std.sync.Channel.unbounded<sanguine.ext.HostCallback>()
     defer std.sync.Channel.release(move ui_ch)

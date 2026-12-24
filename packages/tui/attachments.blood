@@ -1,0 +1,100 @@
+namespace sanguine.tui
+
+/// Formats one attached image chip for the composer bar, e.g. `[image #1 png 640x480]`.
+pub fn format_image_chip(idx: u64, block: sanguine.core.ContentBlock) -> str {
+    match block {
+        .Image { media_type, width, height, .. } => {
+            let ext = media_type.ext()
+            if width > 0u32 && height > 0u32 {
+                "[image #${idx} ${ext} ${width}x${height}]"
+            } else {
+                "[image #${idx} ${ext}]"
+            }
+        }
+        _ => "[image #${idx}]"
+    }
+}
+
+/// Formats all pending attached image chips as one status line above the prompt box.
+pub fn format_pending_image_chips(images: [sanguine.core.ContentBlock]) -> str {
+    if images.is_empty() {
+        return ""
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("attached: ")
+    for i in 0..images.len() {
+        if i > 0u64 { out.push_str(" ") }
+        out.push_str(format_image_chip(i + 1u64, images[i]))
+    }
+    out.push_str(" (/clear-images to drop)")
+    out.to_str() ?? ""
+}
+
+/// Renders a user prompt with optional attached images for the local transcript.
+pub fn format_prompt_transcript(text: str, images: [sanguine.core.ContentBlock]) -> str {
+    if images.is_empty() {
+        return text.clone()
+    }
+    let chips: Vec<str> = []
+    for i in 0..images.len() {
+        chips.push(format_image_chip(i + 1u64, images[i]))
+    }
+    let chip_line = std.text.join(chips, " ")
+    if text.is_empty() {
+        chip_line
+    } else {
+        "${text}\n${chip_line}"
+    }
+}
+
+pub fn AppState.attach_pending_image(mut s: AppState, move block: sanguine.core.ContentBlock) {
+    let idx = s.pending_images.len() + 1u64
+    let chip = format_image_chip(idx, block)
+    s.pending_images.push(move block)
+    s.status_notice = "attached ${chip}"
+}
+
+pub fn AppState.clear_pending_images(mut s: AppState) -> u64 {
+    let n = s.pending_images.len()
+    s.pending_images.clear()
+    n
+}
+
+/// Puts a prompt (and any attached images) that wasn't sent back into the composer.
+pub fn AppState.take_back_with_images(
+    mut s: AppState,
+    text: str,
+    images: [sanguine.core.ContentBlock],
+) {
+    if s.input.text().is_empty() {
+        if !text.is_empty() {
+            let _ = s.input.paste(text)
+        }
+        for img in images {
+            s.pending_images.push(img.clone())
+        }
+    } else {
+        for img in images {
+            s.pending_images.push(img.clone())
+        }
+        if !text.is_empty() {
+            s.push_transcript_line("system", "not sent: $text")
+        }
+    }
+}
+
+/// Reads an image from the host clipboard off the UI thread and notifies the UI.
+pub fn WorkerCtx.paste_clipboard_image(
+    w: WorkerCtx,
+) needs {
+    terminal.TermWakeSys,
+    sanguine.core.ClipboardImage,
+} {
+    let sid = std.sync.Shared.with_mutex(w.sess) { s => s.id.clone() }
+    match sanguine.core.ClipboardImage.read_image(sid) {
+        .Attached { block } => w.tell(.ImageAttached { block: move block })
+        .NoImage => w.tell(.StatusNotice { text: "clipboard does not contain an image" })
+        .UnsupportedPlatform => w.tell(.StatusNotice { text: "clipboard image paste is currently supported on macOS only" })
+        .Error { message } => w.tell(.StatusNotice { text: "clipboard paste failed: ${message}" })
+    }
+}

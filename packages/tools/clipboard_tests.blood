@@ -1,0 +1,42 @@
+namespace sanguine.tools.tests
+
+priv fn valid_1x1_png_bytes() -> Vec<u8> {
+    [
+        0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8,
+        0x00u8, 0x00u8, 0x00u8, 0x0du8,
+        0x49u8, 0x48u8, 0x44u8, 0x52u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x00u8, 0x00u8, 0x00u8, 0x01u8,
+        0x08u8, 0x02u8, 0x00u8, 0x00u8, 0x00u8,
+    ]
+}
+
+test "validate_and_store_clipboard_image stores valid PNG in ArtifactStore and rejects invalid or >10 MiB payloads" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        // 1. Empty payload -> NoImage
+        assert sanguine.tools.validate_and_store_clipboard_image("s1", b"") == .NoImage
+
+        // 2. Valid PNG -> Attached + stored verbatim in ArtifactStore
+        let png = valid_1x1_png_bytes()
+        let res = sanguine.tools.validate_and_store_clipboard_image("s1", png.view_of())
+        match move res {
+            .Attached { block: .Image { media_type, artifact_id, width, height } } => {
+                assert media_type == .Png && width == 1u32 && height == 1u32
+                let saved = sanguine.core.ArtifactStore.get_bytes("s1", artifact_id)?
+                assert saved == png
+            }
+            _ => assert false
+        }
+
+        // 3. Invalid non-image bytes -> Error
+        let bad = sanguine.tools.validate_and_store_clipboard_image("s1", b"just plain text")
+        assert bad is .Error { .. }
+
+        // 4. Oversized (> 10 MiB) payload -> Error without persisting
+        let huge = valid_1x1_png_bytes()
+        let pad = std.bytes.of_str(std.text.repeat("A", 10_485_761))
+        huge.append_move(move pad)
+        let too_big = sanguine.tools.validate_and_store_clipboard_image("s1", huge.view_of())
+        assert too_big is .Error { message } && message.contains("10 MiB")
+    }
+}

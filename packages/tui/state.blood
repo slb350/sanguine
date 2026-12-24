@@ -26,8 +26,9 @@ pub enum UiMsg {
     /// The worker has started something that `Esc` can stop, other than a turn.
     WorkerBusy
     WorkerIdle
-    /// `text` could not be sent; give it back to the user.
-    ReturnPrompt { text: str }
+    /// `text` could not be sent; give it back to the user (with any attached images).
+    ReturnPrompt { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    ImageAttached { block: sanguine.core.ContentBlock }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
     ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
     ExtToast { ext: str, text: str }
@@ -35,7 +36,7 @@ pub enum UiMsg {
     InteropReport { report: str }
     SystemLine { text: str }
     StatusNotice { text: str }
-    ModelUpdated { selector: str, n_ctx: u64 }
+    ModelUpdated { selector: str, n_ctx: u64, supports_images: bool = true }
     CompactionUpdated { note: str }
     CheckpointRows { rows: Vec<CheckpointRow> }
     RewindDiffLoaded { oid: str, diff: str }
@@ -96,6 +97,9 @@ pub struct AppState {
     pub pending_unknown_slash: bool = false
     pub pending_reload: bool = false
     pub pending_compact: Option<str> = .None
+    pub pending_paste_image: bool = false
+    pub pending_images: Vec<sanguine.core.ContentBlock> = []
+    pub model_supports_images: bool = true
     pub pending_skill_load: Option<str> = .None
     pub pending_ext_command: Option<(str, str)> = .None
     pub ext_commands: Vec<str> = []
@@ -395,7 +399,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
                 s.status_notice = "stopped at the model's output limit"
             }
         }
-        .PromptUnsent { text } => s.take_back(text)
+        .PromptUnsent { text, images } => s.take_back_with_images(text, images.view_of())
         .StatusNotice { text } => {
             s.status_notice = sanitize_display_text(text)
         }
