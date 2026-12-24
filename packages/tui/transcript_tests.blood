@@ -181,10 +181,10 @@ test "output wider than the window is cut to fit when folded and wrapped whole w
     let call = tool_item("bash", "make", "+${std.text.repeat("a", 30)}end")
     let folded = rows_of(call, TranscriptLayout { cols: 24 })
     assert folded == ["✓ $ make", "  +${std.text.repeat("a", 20)}…"]
-    let open = rows_of(call, TranscriptLayout { cols: 24, unfolded: true })
+    let open = rows_of(call, TranscriptLayout { cols: 24, unfolded: true, fullscreen: true })
     assert open == ["✓ $ make", "  +${std.text.repeat("a", 21)}", "  ${std.text.repeat("a", 9)}end"]
     // Each row of a wrapped diff line keeps the line's color.
-    let diff = transcript_lines(tool_item("edit", "a", "@@ -1 +1 @@\n+${std.text.repeat("a", 30)}"), TranscriptLayout { cols: 24, unfolded: true })
+    let diff = transcript_lines(tool_item("edit", "a", "@@ -1 +1 @@\n+${std.text.repeat("a", 30)}"), TranscriptLayout { cols: 24, unfolded: true, fullscreen: true })
     assert diff.len() == 4 && diff[2].spans[1].tint == .Success && diff[3].spans[1].tint == .Success
 }
 
@@ -255,10 +255,23 @@ test "a streamed reply is laid out again when it grows, when the window changes,
     assert app.text().contains("Again") && plain_rows(st.live.rows) == ["Again"]
 }
 
+test "an unfolded call shows its command line by line, and inline whole lines that can be copied" {
+    let long = std.text.repeat("x", 120)
+    let item = tool_item("bash", "cat > a.py <<'E'\nif x:\n    y = 1\nE", long)
+    for fullscreen in [true, false] {
+        let rows = plain_rows(transcript_lines(item, TranscriptLayout { cols: 60, unfolded: true, fullscreen }))
+        assert rows[0] == "✓ $ cat > a.py <<'E'" && rows[1] == "  if x:" && rows[2] == "      y = 1" && rows[3] == "  E"
+        assert rows.len() == if fullscreen { 7 } else { 5 }
+    }
+    let wide = transcript_lines(tool_item("bash", long, ""), TranscriptLayout { cols: 60, unfolded: true })
+    assert plain_rows(wide) == ["✓ $ ${long}"]
+}
+
 test "a search is titled by its pattern and by where it looked" {
-    assert tool_detail("{\"path\":\"src\",\"pattern\":\"foo\"}") == "foo in src"
-    assert tool_detail("{\"pattern\":\"foo\"}") == "foo" && tool_detail("{\"path\":\"src\"}") == "src"
-    assert tool_detail("{\"artifact_id\":\"a1\",\"offset\":3}") == "a1"
+    assert tool_detail("grep", "{\"path\":\"src\",\"pattern\":\"foo\"}") == "foo in src"
+    assert tool_detail("grep", "{\"pattern\":\"foo\"}") == "foo" && tool_detail("find", "{\"path\":\"src\"}") == "* in src"
+    assert tool_detail("read_artifact", "{\"artifact_id\":\"a1\",\"offset\":3}") == "a1"
+    assert tool_detail("recall_session", "{\"query\":\"q\"}") == "q" && tool_detail("recall_session", "{\"around_id\":\"e1\"}") == "{\"around_id\":\"e1\"}"
 }
 
 test "a read of one line shows it, because it can be the reason that nothing was read" {
@@ -271,7 +284,52 @@ test "a tool's title keeps its own arguments when another tool of the wave ends 
     st.apply_agent_event(.ToolCallStart { id: "a", name: "bash", args_json: "{\"command\":\"make\"}" })
     st.apply_agent_event(.ToolCallStart { id: "b", name: "grep", args_json: "{\"pattern\":\"x\"}" })
     st.apply_agent_event(.ToolCallEnd { id: "b", name: "grep", is_error: false, diff_preview: .None })
-    assert plain_rows(live_lines(st, 8)) == ["• $ make"]
+    assert plain_rows(running_lines(st)) == ["• $ make"]
+}
+
+test "calls that ran at the same time are listed in the order they were asked for, as after a resume" {
+    let st = layout_state(true)
+    for id in ["a", "b", "c", "d"] { st.apply_agent_event(.ToolCallStart { id: id.clone(), name: "read", args_json: "{\"path\":\"${id}\"}" }) }
+    for id in ["b", "d"] { st.apply_agent_event(.ToolCallEnd { id: id.clone(), name: "read", is_error: false, diff_preview: .None }) }
+    assert st.display_lines.is_empty() && plain_rows(running_lines(st)) == ["• running 2 tools: read, read"]
+    st.apply_agent_event(.ToolCallEnd { id: "a", name: "read", is_error: true, diff_preview: .None })
+    assert plain_rows(st.display_lines) == ["✗ read a", "✓ read b"] && plain_rows(running_lines(st)) == ["• read c"]
+    // If one never ends, those after it still show.
+    st.apply_agent_event(.TurnDone { reason: .Cancelled })
+    assert plain_rows(st.display_lines) == ["✗ read a", "✓ read b", "✓ read d"] && st.running.is_empty()
+}
+
+/// The titles of the calls on a screen.
+priv fn titles(text: str) -> Vec<str> { [l.trim().clone() for l in text.split("\n") if l.contains("$ step-")] }
+
+test "unfolding, folding and a new width keep the calls in view" {
+    let st = layout_state(true)
+    for i in 0..30u64 {
+        let lines: Vec<str> = ["out ${i}.${k}" for k in 0..(if i % 3 == 0 { 200u64 } else { 8 })]
+        st.push_item(tool_item("bash", "step-${i}-", std.text.join(lines, "\n")))
+    }
+    let _ = frame_text(mut st, 80, 30)
+    for _ in 0..6u64 {
+        let _ = key(mut st, terminal.KEY_PAGE_UP)
+        let _ = frame_text(mut st, 80, 30)
+    }
+    let before = titles(frame_text(mut st, 80, 30))
+    assert before.len() > 2
+    let _ = key(mut st, 'o', terminal.MOD_CTRL)
+    let open = titles(frame_text(mut st, 80, 30))
+    assert open.len() > 0 && open[0] == before[0]
+    assert titles(frame_text(mut st, 60, 30))[0] == before[0]
+    let _ = key(mut st, 'o', terminal.MOD_CTRL)
+    assert titles(frame_text(mut st, 80, 30)) == before
+    // Inside one long output, the view stays in it.
+    let _ = key(mut st, 'o', terminal.MOD_CTRL)
+    for _ in 0..3u64 {
+        let _ = key(mut st, terminal.KEY_PAGE_UP)
+        let _ = frame_text(mut st, 80, 30)
+    }
+    let inside = frame_text(mut st, 80, 30)
+    let output = "out ${inside.split("out ")[1].split(".")[0]}."
+    assert titles(inside).is_empty() && count_of(inside, output) > 20 && count_of(frame_text(mut st, 70, 30), output) > 20
 }
 
 test "an error comes after the text it cut short" {
@@ -320,7 +378,7 @@ test "a title that doesn't fit is cut while folded and whole when unfolded" {
     let item = tool_item("bash", std.text.join(words, " "), "ok")
     let folded = rows_of(item, TranscriptLayout { cols: 60 })
     assert folded.len() == 2 && folded[0].ends_with("…") && ui.tokens.str_width_with(folded[0], .Unicode) <= 60
-    let whole = rows_of(item, TranscriptLayout { cols: 60, unfolded: true })
+    let whole = rows_of(item, TranscriptLayout { cols: 60, unfolded: true, fullscreen: true })
     assert std.text.join(whole, " ").contains("word19") && std.text.join(whole, " ").contains("word39") && whole[whole.len() - 1] == "  ok"
     for row in whole { assert ui.tokens.str_width_with(row, .Unicode) <= 60 }
     let long_name = rows_of(tool_item("mcp__github__create_pull_request_review", "owner/repo", ""), TranscriptLayout { cols: 20 })
@@ -350,7 +408,7 @@ test "the title of a running command takes one row" {
     st.set_layout(TranscriptLayout { cols: 40 })
     let command = "make ${std.text.repeat("target ", 30)}"
     st.apply_agent_event(.ToolCallStart { id: "t", name: "bash", args_json: "{\"command\":\"${command}\"}" })
-    let rows = plain_rows(live_lines(st, 8))
+    let rows = plain_rows(running_lines(st))
     assert rows.len() == 1 && rows[0].starts_with("• $ make target") && rows[0].ends_with("…") && ui.tokens.str_width_with(rows[0], .Unicode) <= 40
 }
 
@@ -360,4 +418,12 @@ test "text without spaces fits the window in fullscreen and none of it is lost" 
     for row in rows { assert ui.tokens.str_width_with(row, .Unicode) <= 48 }
     let joined = std.text.replace(std.text.replace(std.text.join(rows, ""), " ", ""), "•", "")
     assert joined == "${words}${words}"
+}
+
+test "an escape sequence that arrives in two pieces is taken out of a reply like any other" {
+    let st = layout_state(true)
+    for piece in ["a \u{1b}[3", "1mred\u{1b}[0m b"] { st.apply_agent_event(.TextDelta { text: piece.clone() }) }
+    assert frame_text(mut st, 60, 16).contains("a red b")
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert plain_rows(st.display_lines) == ["a red b"]
 }

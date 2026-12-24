@@ -19,9 +19,11 @@ test "a question spells out what a terminal would act on or not show" {
 }
 
 test "the title of a tool call spells out what the call hides" {
-    assert tool_detail("{\"command\":\"make #\u{9d}\\nrm -rf ~\u{9c}\"}") == "make #\\u{009d} rm -rf ~\\u{009c}"
-    assert tool_detail("{\"path\":\"a\u{200b}b\"}") == "a\\u{200b}b"
-    assert tool_detail("not json\u{9d}hidden") == "not json\\u{009d}hidden"
+    assert tool_detail("bash", "{\"command\":\"make #\u{9d}\\nrm -rf ~\u{9c}\"}") == "make #\\u{009d}\nrm -rf ~\\u{009c}"
+    assert tool_detail("read", "{\"path\":\"a\u{200b}b\"}") == "a\\u{200b}b"
+    assert tool_detail("read", "not json\u{9d}hidden") == "not json\\u{009d}hidden"
+    // On one row, a line break is not a blank: the second line is no part of a comment in the first.
+    assert rows_of(tool_item("bash", "echo a # b\ntouch x", "")) == ["✓ $ echo a # b ↵ touch x"]
 }
 
 test "a question can only be allowed when some of what will run is on the screen" {
@@ -52,4 +54,48 @@ test "a question is cut nowhere in a narrow window, or can't be allowed there" {
         refused = refused || !whole
     }
     assert allowed && refused
+}
+
+test "a question can't be answered before the screen has shown it" {
+    let st = layout_state(false)
+    st.overlay = .RepoTrust
+    st.trust_repo_root = "/work/demo"
+    st.now_ms = 60_000
+    assert key(mut st, 'y') == .Redraw && st.overlay == .RepoTrust
+    st.input.clear()
+    assert frame_text(mut st, 80, 24).contains("Answer with y or n")
+    // An approval that was waiting behind it is a question of its own.
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: "{}" })
+    assert frame_text(mut st, 80, 24).contains("Answer with y or n") && key(mut st, 'n') == .Redraw && st.overlay == .None
+    assert !(key(mut st, 'y') is .Approval { .. })
+    st.input.clear()
+    assert frame_text(mut st, 80, 24).contains("Answer with y, a or n") && key(mut st, 'y') is .Approval { .. }
+}
+
+test "what is typed right after other typing is no answer" {
+    let st = layout_state(false)
+    st.busy = true
+    ask_bash(mut st, "{}")
+    let _ = frame_text(mut st, 80, 24)
+    for c in std.bytes.of_str("wait").view_of() { let _ = key(mut st, c.to_u32()) }
+    assert key(mut st, terminal.KEY_ENTER) == .QueueSteer { text: "wait" }
+    assert key(mut st, 'a') == .Redraw && st.input.text() == "a"
+    let _ = key(mut st, terminal.KEY_BACKSPACE)
+    // Shift on its own is a key too, in some terminals.
+    st.now_ms += QUESTION_SETTLE_MS
+    let _ = key(mut st, 57_441u32, terminal.MOD_SHIFT)
+    assert key(mut st, 'A', terminal.MOD_SHIFT) == .Approval { id: 1, decision: .AllowSession }
+}
+
+test "the prompt says what Esc does, and that a question waits in a window too low for it" {
+    let st = layout_state(false)
+    st.busy = true
+    assert frame_text(mut st, 80, 24).contains("working, esc to stop")
+    ask_bash(mut st, "{}")
+    let asked = frame_text(mut st, 80, 24)
+    assert asked.contains("working") && !asked.contains("esc to stop")
+    assert frame_text(mut st, 80, 4).contains("A question is waiting. Enlarge the window, or press Esc for no")
+    st.approval = .None
+    st.overlay = .Help
+    assert !frame_text(mut st, 80, 24).contains("esc to stop")
 }

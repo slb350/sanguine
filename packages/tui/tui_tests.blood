@@ -61,10 +61,14 @@ test "overlays render /tree navigator, /context token breakdown, /model fuzzy pi
 
 test "hostile ANSI escape sequences in tool stdout are sanitized before display" {
     let hostile = "\x1b]52;c;SGVsbG8=\x07\x1b[2J\x1bP+q544e\x1b\\\x1b_Ga=T\x1b\\evil"
-    let clean = sanguine.tui.sanitize_display_text(hostile)
-    assert !terminal.has_term_hazard(clean) && clean.contains("evil")
-    // Complete DCS/APC sequences must not leak payload bodies
-    assert !clean.contains("544e") && !clean.contains("Ga=T")
+    let st = sample_state()
+    st.apply_agent_event(.ToolCallStart { id: "t", name: "bash", args_json: "{\"command\":\"x\"}" })
+    st.apply_agent_event(.ToolOutputDelta { id: "t", chunk: hostile.clone() })
+    st.apply_agent_event(.ToolCallEnd { id: "t", name: "bash", is_error: false, diff_preview: .None })
+    // What a complete sequence tells the terminal is not output.
+    assert st.transcript[0].body == "evil"
+    let elsewhere = sanguine.tui.sanitize_display_text(hostile)
+    assert !terminal.has_term_hazard(elsewhere) && elsewhere.contains("evil")
 }
 
 test "Esc cancels active turn and Enter while streaming queues UserSteer" {
@@ -144,20 +148,24 @@ priv fn press(mut st: sanguine.tui.AppState, code: u32) -> sanguine.tui.EventOut
 test "keys typed as an approval question appears go to the prompt, not into an answer" {
     let st = sample_state()
     st.busy = true
-    st.now_ms = 10_000
     let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{}" })
-    st.now_ms = 10_100
+    show_question(mut st)
+    st.now_ms -= 4_900
     assert press(mut st, 'y') == .Redraw
     assert st.approval is .Some(_) && st.input.text() == "y"
     // Long after, but there is still text in the prompt.
-    st.now_ms = 60_000
+    st.now_ms += 60_000
     assert press(mut st, 'a') == .Redraw && press(mut st, 'n') == .Redraw
     assert st.approval is .Some(_) && st.input.text() == "yan"
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(120u16, 20u16)
     let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("clear the prompt to answer")
-    // Sending it as a steer empties the prompt, and then letters answer.
+    // Sending it as a steer empties the prompt, and a moment later letters answer.
     assert press(mut st, terminal.KEY_ENTER) == .QueueSteer { text: "yan" }
+    assert press(mut st, 'a') == .Redraw && press(mut st, terminal.KEY_BACKSPACE) == .Redraw && st.input.text().is_empty()
+    st.now_ms += 400
+    assert press(mut st, 'n') == .Redraw && press(mut st, terminal.KEY_BACKSPACE) == .Redraw && st.approval is .Some(_)
+    st.now_ms += 600
     assert press(mut st, 'y') is .Approval { id: 7, decision: .AllowOnce }
 
     let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{}" })
@@ -171,14 +179,13 @@ test "keys typed as an approval question appears go to the prompt, not into an a
 
 test "manual mode approval banner handles y, a, n, and Esc decisions" {
     let st = sample_state()
-    st.now_ms = 10_000
     let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "bash", args_json: "{\"command\":\"ls\"}" })
     assert st.approval is .Some(q) && q.tool == "bash"
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 20u16)
     let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("Manual Mode Approval Required") && app.text().contains("bash")
 
-    st.now_ms = 20_000
+    show_question(mut st)
     let r1 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
@@ -187,7 +194,7 @@ test "manual mode approval banner handles y, a, n, and Esc decisions" {
     assert st.approval is .None && r1 is .Approval { id: 7, decision: .AllowOnce }
 
     let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "write", args_json: "{}" })
-    st.now_ms = 30_000
+    show_question(mut st)
     let r2 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'a', mods: 0u8, kind: terminal.KEY_PRESS },
@@ -196,7 +203,7 @@ test "manual mode approval banner handles y, a, n, and Esc decisions" {
     assert r2 is .Approval { id: 7, decision: .AllowSession }
 
     let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id: 7u64, tool_name: "edit", args_json: "{}" })
-    st.now_ms = 40_000
+    show_question(mut st)
     let r3 = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },
@@ -452,7 +459,8 @@ test "declarative WidgetNode renders Panel, Badge, Progress, Button, and List cl
     let screen = app.text()
     assert screen.contains("Build Status") && screen.contains("PASS") && screen.contains("80%")
     assert screen.contains("Rerun") && screen.contains("ext")
-    assert !screen.contains("ZXZpbA==")
+    // An escape sequence can't hide text, and does nothing.
+    assert screen.contains("Build Status \u{fffd}]52;c;ZXZpbA==") && !app.ansi_str().contains("\u{1b}]52")
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
 }
 
@@ -500,7 +508,7 @@ test "slash commands /reload, /skill:<name>, /interop, and RepoTrust modal y/n d
     st.trust_repo_root = "/work/untrusted"
     st.trust_repo_hash = "abcdef0123456789"
     st.trust_repo_reason = "contains .sanguine/extensions"
-    st.now_ms = 10_000
+    show_question(mut st)
     let dec_y = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS },
@@ -508,8 +516,8 @@ test "slash commands /reload, /skill:<name>, /interop, and RepoTrust modal y/n d
     )
     assert dec_y == .TrustRepo && st.overlay == .None
 
-    st.now_ms = 20_000
     st.overlay = .RepoTrust
+    show_question(mut st)
     let dec_n = sanguine.tui.handle_terminal_event(
         mut st,
         terminal.Event.Key { code: 'n', mods: 0u8, kind: terminal.KEY_PRESS },

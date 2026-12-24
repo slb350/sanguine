@@ -38,7 +38,7 @@ priv fn question_key(st: AppState, code: u32, mods: u8) -> Option<u32> {
     if code == terminal.KEY_ESCAPE {
         return .Some('n')
     }
-    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 || !st.question_takes_letters() {
+    if (mods & ~terminal.MOD_SHIFT) != 0 || !st.question_takes_letters() {
         return .None
     }
     match code {
@@ -85,7 +85,12 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             .Redraw
         }
         .ReturnPrompt { text, images } => {
-            if s.sent == .Some(text.clone()) { s.sent = .None } else { s.forget_queued(text) }
+            if s.sent == .Some(text.clone()) {
+                s.sent = .None
+                s.drop_unread_prompt()
+            } else {
+                s.forget_queued(text)
+            }
             s.take_back_with_images(text, images.view_of())
             .Redraw
         }
@@ -103,6 +108,8 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             match move block {
                 .Some(b) => s.attach_pending_image(move b)
                 .None => if !notice.is_empty() {
+                    // Without its image, the prompt that waits is not what the user meant to send.
+                    if std.mem.replace(mut s.held_submit, .None) is .Some((text, _)) { s.take_back_with_images(text, []) }
                     s.notify(notice, level)
                 }
             }
@@ -168,13 +175,14 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         }
         .RewindApplied { scope, transcript, prompt, prompt_images, .. } => {
             s.rewind_saved_prompt = ""
-            s.rewind_saved_images.clear()
             if scope != .FilesOnly {
                 s.replace_transcript(move transcript)
             }
+            let images = prompt_images.clone()
+            images.append_move(std.mem.take(mut s.rewind_saved_images))
             let p_txt = prompt ?? ""
-            if !p_txt.is_empty() || !prompt_images.is_empty() {
-                s.take_back_with_images(p_txt, prompt_images.view_of())
+            if !p_txt.is_empty() || !images.is_empty() {
+                s.take_back_with_images(p_txt, images.view_of())
             }
             .Redraw
         }
@@ -191,7 +199,7 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.trust_repo_hash = hash
             s.trust_repo_reason = reason
             s.overlay = .RepoTrust
-            s.question_since_ms = s.now_ms
+            s.question_since_ms = .None
             .Redraw
         }
         .ExtWidgetEvent { .. } => {
@@ -230,6 +238,7 @@ pub fn handle_terminal_event(
                 let clean = sanitize_display_text(raw_txt)
                 let _ = st.input.paste(clean)
                 st.refocus_prompt = true
+                note_typing(mut st)
             }
             .Redraw
         }
@@ -263,7 +272,7 @@ pub fn handle_terminal_event(
                     if answer == .Some('y') || answer == .Some('n') {
                         st.overlay = .None
                         // A question that was waiting behind this one appears now.
-                        st.question_since_ms = st.now_ms
+                        st.question_since_ms = .None
                         if answer == .Some('n') {
                             st.notify("repo-local executables skipped (untrusted)", .Warning)
                             return .Redraw
@@ -423,8 +432,7 @@ pub fn handle_terminal_event(
             if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
                 // Inline, the terminal has the history and scrolls it.
                 if !st.fullscreen { return .None }
-                let step = st.viewport_rows / 2 + 1
-                st.vlist.scroll_by(if code == terminal.KEY_PAGE_UP { 0i64 - step } else { step }, st.viewport_rows)
+                st.page(code == terminal.KEY_PAGE_UP)
                 return .Redraw
             }
             if code == terminal.KEY_ESCAPE {
@@ -443,6 +451,7 @@ pub fn handle_terminal_event(
                 let txt = st.input.text()
                 let was_fs = st.fullscreen
                 let as_followup = (mods & 2u8) != 0
+                note_typing(mut st)
                 if st.pastes_in_flight > 0u64 && !is_slash_command_candidate(txt.trim()) {
                     // One prompt waits for the image. The next stays in the input line.
                     if st.held_submit is .None {
@@ -505,8 +514,10 @@ pub fn handle_terminal_event(
             }
             // The library has moved the focus already.
             if code == terminal.KEY_TAB { return .Redraw }
+            let before = st.input.text()
             let _ = st.input.handle_key(tui.KeyEvent { code, mods })
             st.refocus_prompt = true
+            if st.input.text() != before { note_typing(mut st) }
             .Redraw
         }
         _ => .None

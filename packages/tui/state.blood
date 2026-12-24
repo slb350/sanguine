@@ -68,6 +68,8 @@ pub struct RunningTool {
     pub name: str
     pub detail: str
     pub output: str = ""
+    /// Its row in the transcript, once it is over. It waits there for the calls that started before it, so that they are listed in the order they were asked for.
+    pub finished: Option<TranscriptItem> = .None
 }
 
 /// A prompt that waits for the model to get it.
@@ -99,8 +101,14 @@ pub struct AppState {
     pub overlay: OverlayKind
     pub transcript: Vec<TranscriptItem>
     pub display_lines: Vec<StyledLine>
+    /// Where the rows of each item of `transcript` start in `display_lines`.
+    pub item_rows: Vec<u64> = []
     /// The role of the last item that has lines on display.
     pub last_shown_role: str = ""
+    /// The row at the top of the view in fullscreen, or none while the view follows the end.
+    pub scroll_top: Option<u64> = .None
+    /// What the last frame showed of the transcript.
+    pub view: TranscriptView = TranscriptView {}
     pub layout: TranscriptLayout = TranscriptLayout {}
     pub theme_config: sanguine.llm.ThemeConfig = sanguine.llm.ThemeConfig {}
     /// The preset picked with `/theme` for this run, over the configured one.
@@ -111,9 +119,6 @@ pub struct AppState {
     /// Whether the terminal has had the time to do that.
     pub look_overdue: bool = false
     pub cwd_label: str = ""
-    pub vlist: tui.VList
-    /// The rows of history that the last frame showed.
-    pub viewport_rows: i64
     pub live: LiveReply
     pub live_thinking: std.bytes.Bytes
     /// The tool calls in progress, in the order they started.
@@ -159,10 +164,10 @@ pub struct AppState {
     pub last_compaction_note: str = ""
     /// Monotonic time, refreshed before each event is handled.
     pub now_ms: u64 = 0
-    /// When the open approval question appeared.
-    pub question_since_ms: u64 = 0
-    /// Whether the last frame had room for the open question. Letters don't answer one that can't be read.
-    pub question_shown: bool = true
+    /// Since when letters may be meant for the open question: all of it has been on the screen, and nobody has typed anything else. `frame_written` sets it.
+    pub question_since_ms: Option<u64> = .None
+    /// Whether all of the open question is in the last frame that was laid out.
+    pub question_readable: bool = false
     /// Set to take the keyboard back from an extension's button.
     pub refocus_prompt: bool = false
     pub trust_repo_root: str = ""
@@ -178,8 +183,6 @@ pub fn AppState.new(
     fullscreen: bool,
 ) -> AppState {
     let filtered = all_models.clone()
-    let vl = tui.VList.new(256)
-    vl.set_follow_tail(true, 12i64)
     AppState {
         pinned_model: pinned_model.clone(),
         mode,
@@ -191,8 +194,6 @@ pub fn AppState.new(
         overlay: .None,
         transcript: [],
         display_lines: [],
-        vlist: move vl,
-        viewport_rows: 12i64,
         live: LiveReply.new(),
         live_thinking: std.bytes.Bytes.new(),
         running: [],
@@ -220,7 +221,6 @@ pub fn AppState.new(
         decision_model_label: "(session model)",
         last_compaction_note: "",
         now_ms: 0,
-        question_since_ms: 0,
         trust_repo_root: "",
         trust_repo_hash: "",
         trust_repo_reason: "",
@@ -265,11 +265,20 @@ pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
     dismissed
 }
 
-priv fn AppState.take_running(mut s: AppState, id: str) -> Option<RunningTool> {
-    for i in 0..s.running.len() {
-        if s.running[i].id == id { return (try s.running.remove(i)).ok() }
+/// Moves the calls that are over to the transcript, up to the first that is still running, or all of them when `every`.
+priv fn AppState.end_calls(mut s: AppState, every: bool) {
+    let calls = std.mem.take(mut s.running)
+    let waits = false
+    for call in move calls {
+        match (call.finished.clone(), waits) {
+            (.Some(item), false) => s.push_item(item)
+            (finished, _) => if finished is .Some(_) || !every {
+                waits = !every
+                if every && finished is .Some(item) { s.push_item(item) } else { s.running.push(move call) }
+            }
+        }
     }
-    .None
+    if s.running.is_empty() { s.clear_ext_slot(.ToolRenderer) }
 }
 
 pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentEvent) {
@@ -280,7 +289,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             s.busy = true
             let _ = s.live.take()
             s.live_thinking.clear()
-            s.running.clear()
+            s.end_calls(true)
         }
         .PromptTaken { text, images } => {
             // It comes after whatever is still in progress.
@@ -303,8 +312,9 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             // Text from before the call belongs above it.
             s.end_live_reply()
             s.live_thinking.clear()
-            let _ = s.take_running(id)
-            s.running.push(RunningTool { id, name: one_line(name), detail: tool_detail(args_json) })
+            s.running.retain({ t => t.id != id })
+            let detail = tool_detail(name, args_json)
+            s.running.push(RunningTool { id, name: one_line(name), detail })
         }
         .ToolOutputDelta { id, chunk } => {
             for t in mut s.running {
@@ -312,16 +322,17 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             }
         }
         .ToolCallEnd { id, name, is_error, diff_preview, note } => {
-            let (detail, output): (str, str) = match s.take_running(id) {
-                .Some(t) => (t.detail, t.output)
-                .None => ("", "")
+            if !s.running.any({ t => t.id == id }) { s.running.push(RunningTool { id: id.clone(), name: name.clone(), detail: "" }) }
+            for t in mut s.running {
+                if t.id == id {
+                    t.finished = .Some(TranscriptItem {
+                        role: "tool",
+                        body: diff_preview.clone() ?? t.output.clone(),
+                        tool: .Some(ToolTitle { name: name.clone(), detail: t.detail.clone(), failed: is_error, note: note.clone() }),
+                    })
+                }
             }
-            if s.running.is_empty() { s.clear_ext_slot(.ToolRenderer) }
-            s.push_item(TranscriptItem {
-                role: "tool",
-                body: diff_preview ?? output,
-                tool: .Some(ToolTitle { name, detail, failed: is_error, note }),
-            })
+            s.end_calls(false)
         }
         .TurnUsage { usage } => {
             let total = usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens
@@ -348,7 +359,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
         }
         // The worker isn't done until `WorkerIdle`: hooks run after a turn, and prompts may wait.
         .TurnDone { reason } => {
-            s.running.clear()
+            s.end_calls(true)
             s.end_live_reply()
             s.live_thinking.clear()
             s.turn_ended = true

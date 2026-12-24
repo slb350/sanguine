@@ -15,6 +15,8 @@ priv struct CellTable {
 priv fn lift_tables(source: str) -> (str, Vec<CellTable>) {
     let tables: Vec<CellTable> = []
     if !source.contains("|") { return (source.clone(), move tables) }
+    // They are rendered together, since a long reply can have many tables.
+    let cells: Vec<str> = []
     let rest = std.bytes.Bytes.new()
     let at: u64 = 0
     md.parse_events(source, .Document, { batch, mut _scratch =>
@@ -22,7 +24,7 @@ priv fn lift_tables(source: str) -> (str, Vec<CellTable>) {
             if batch.events[i] is .Table { text, layout } {
                 let table = text.slice(batch.text)
                 let aligns: Vec<md.Align> = []
-                let cells: Vec<str> = []
+                let first = cells.len()
                 for c in layout.start..layout.end {
                     aligns.push(batch.columns[c].align)
                     cells.push(std.text.from_utf8_lossy(batch.columns[c].cell.slice(table)))
@@ -41,16 +43,28 @@ priv fn lift_tables(source: str) -> (str, Vec<CellTable>) {
                 rest.push_str(source[at..batch.sources[i].start])
                 rest.push_str("# ${TABLE_MARK}${tables.len()}${TABLE_MARK}")
                 at = batch.sources[i].end
-                tables.push(CellTable { cells: styled_cells(cells, aligns.len(), source), aligns: move aligns })
+                tables.push(CellTable { cells: [StyledLine { spans: [] } for _ in first..cells.len()], aligns: move aligns })
             }
         }
     })
+    let styled = styled_cells(cells, source)
+    let next: u64 = 0
+    for table in mut tables {
+        for i in 0..table.cells.len() {
+            table.cells[i] = styled[next].clone()
+            if i < table.aligns.len() {
+                for span in mut table.cells[i].spans { span.bold = true }
+            }
+            next += 1
+        }
+    }
     rest.push_str(source[at..source.len()])
     (rest.to_str() ?? "", move tables)
 }
 
 /// Renders each cell to one line. As the rows of a table with a single column, cells get their inline styles and are never taken for lists or headings.
-priv fn styled_cells(cells: Vec<str>, heads: u64, source: str) -> Vec<StyledLine> {
+priv fn styled_cells(cells: Vec<str>, source: str) -> Vec<StyledLine> {
+    if cells.is_empty() { return [] }
     let column = std.bytes.Bytes.new()
     column.push_str("|x|\n|-|\n")
     for cell in cells { column.push_str("| ${cell} |\n") }
@@ -62,9 +76,6 @@ priv fn styled_cells(cells: Vec<str>, heads: u64, source: str) -> Vec<StyledLine
         let line = StyledLine { spans: if i + 2 < rows.len() { line_spans(rows[i + 2].clone()) } else { [] } }
         let spans: Vec<TextSpan> = []
         push_part(mut spans, line.spans, 0, line.plain().trim_end().len())
-        if i < heads {
-            for span in mut spans { span.bold = true }
-        }
         out.push(StyledLine { spans: move spans })
     }
     out

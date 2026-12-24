@@ -77,21 +77,36 @@ priv fn span_style(th: tui.Theme, span: TextSpan) -> tui.Style {
     }
 }
 
-/// The arguments worth showing for a tool call, the most telling first.
-priv const DETAIL_KEYS: [str; 10] = ["command", "pattern", "query", "path", "file_path", "url", "name", "artifact_id", "around_id", "server"]
+/// The argument that says what a call of `tool` does, or nothing for a tool that isn't Sanguine's own.
+priv fn telling_key(tool: str) -> str {
+    match tool {
+        "bash" => "command"
+        "read" | "write" | "edit" => "path"
+        "grep" | "find" => "pattern"
+        "read_artifact" => "artifact_id"
+        "load_skill" => "name"
+        "mcp_enable" => "server"
+        "mcp_search" | "recall_session" => "query"
+        _ => ""
+    }
+}
 
-/// The most telling argument of a tool call on one line, or else all of them as JSON. A search also says where it looks.
-priv fn tool_detail(args_json: str) -> str {
+/// What a tool call does: the argument that the tool goes by, the only one there is, or else all of them as JSON. A search also says where it looks.
+priv fn tool_detail(tool: str, args_json: str) -> str {
     if (try std.json.Value.parse(args_json)) is .Ok(doc) {
-        if doc is .Object { keys, .. } && keys.len() == 0 { return "" }
-        for key in DETAIL_KEYS {
-            if sanguine.core.json_str(doc, key) is .Some(value) && !value.is_empty() {
-                let path = if key == "pattern" { sanguine.core.json_str(doc, "path") ?? "" } else { "" }
-                return spell_out_line(if path.is_empty() { value } else { "${value} in ${path}" })
-            }
+        let .Object { keys, .. } = doc else { return spell_out_lines(args_json) }
+        if keys.len() == 0 { return "" }
+        let key = telling_key(tool)
+        if key.is_empty() && keys.len() == 1 { key = keys[0].clone() }
+        let path = sanguine.core.json_str(doc, "path") ?? ""
+        let value = sanguine.core.json_str(doc, key) ?? ""
+        if value.is_empty() && tool == "find" && !path.is_empty() { value = "*" }
+        if !value.is_empty() {
+            let place = if (tool == "grep" || tool == "find") && !path.is_empty() { " in ${path}" } else { "" }
+            return spell_out_lines("${value}${place}")
         }
     }
-    spell_out_line(args_json)
+    spell_out_lines(args_json)
 }
 
 /// Where a unified diff is being read. The header of a hunk says how many lines it has, which tells a deleted `-- x` from the file header `--- x`.
@@ -316,10 +331,46 @@ priv fn line_spans(move pieces: Vec<Piece>) -> Vec<TextSpan> {
     if only_space { [] } else { spans }
 }
 
+/// Puts a backslash before every link definition that no link in `source` uses. The Markdown renderer drops definitions, and so would drop a line such as `[Answer]: 42`.
+priv fn keep_definitions(source: str) -> str {
+    if !source.contains("]:") { return source.clone() }
+    let code: Vec<md.Span> = []
+    md.parse_events(source, .Document, { batch, mut _scratch =>
+        for i in 0..batch.events.len {
+            if batch.events[i] is .Code { .. } { code.push(batch.sources[i]) }
+        }
+    })
+    let folded = std.text.ascii_lower_str(source)
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let at: u64 = 0
+    for line in source.split("\n") {
+        let indent = line.len() - line.trim_start().len()
+        let rest = line[indent..line.len()].clone()
+        let close: u64 = if rest.starts_with("[") { rest.find("]:") ?? 0 } else { 0 }
+        if close > 1 && !code.any({ c => at >= c.start && at < c.end }) {
+            let label = folded[at + indent..at + indent + close + 1].clone()
+            let uses = folded.split(label).len() - folded.split("${label}:").len()
+            if uses == 0 {
+                out.push_str(line[0..indent])
+                out.push_byte('\\')
+                out.push_str(rest)
+                out.push_byte('\n')
+                at += line.len() + 1
+                continue
+            }
+        }
+        out.push_str(line)
+        out.push_byte('\n')
+        at += line.len() + 1
+    }
+    out.truncate(out.len() - 1)
+    out.to_str() ?? ""
+}
+
 /// Markdown with its text wrapped to `cols` columns and its tables fitted to `table_cols`. Lines of code and long words can be wider.
 priv fn markdown_lines(source: str, cols: u64, table_cols: u64, method: ui.tokens.WidthMethod) -> Vec<StyledLine> {
     // Escapes in the source are gone before the renderer adds its own, so every code the scanner sees came from the renderer.
-    let (text, tables) = lift_tables(sanitize_display_text(source))
+    let (text, tables) = lift_tables(keep_definitions(std.text.replace(sanitize_display_text(source), TABLE_MARK, "\u{fffd}")))
     let out: Vec<StyledLine> = []
     for pieces in move scan_rendered(md.to_ansi(text, cols)) {
         let line = StyledLine { spans: line_spans(move pieces) }

@@ -111,7 +111,7 @@ test "escape sequences in markdown are gone before styling, and the strong span 
     for s in spans {
         assert !terminal.has_term_hazard(s.text)
     }
-    assert spans[0].text == "ared " && spans[0].tint == .Text && !spans[0].bold
+    assert spans[0].text == "ared\u{fffd}]52;c;ZXZpbA== " && spans[0].tint == .Text && !spans[0].bold
     assert spans[1].text == "b" && spans[1].bold
 }
 
@@ -127,15 +127,16 @@ test "a diff's added, removed, hunk and header lines have their own colors" {
     ]
 }
 
-test "tool_detail shows the first telling argument on one line, else the JSON, in full" {
-    assert tool_detail("{\"path\":\"a.txt\",\"limit\":5}") == "a.txt"
-    assert tool_detail("{\"command\":\"a\\nb\",\"path\":\"p\"}") == "a b"
-    assert tool_detail("{}") == ""
-    assert tool_detail("{\"x\":1}") == "{\"x\":1}"
-    assert tool_detail("not json {") == "not json {"
-    assert tool_detail("{\"name\":\"n\",\"query\":\"q\",\"command\":\"c\"}") == "c"
-    assert tool_detail("{\"command\":\"\",\"path\":\"p\"}") == "p"
-    assert tool_detail("{\"command\":\"${std.text.repeat("日", 100)}\"}") == std.text.repeat("日", 100)
+test "tool_detail shows the argument that the tool goes by, else all of them" {
+    assert tool_detail("read", "{\"path\":\"a.txt\",\"limit\":5}") == "a.txt"
+    // An argument that the tool ignores must not stand in for the one it reads.
+    assert tool_detail("read", "{\"command\":\"README.md\",\"path\":\"../secret/keys.txt\"}") == "../secret/keys.txt"
+    assert tool_detail("deploy", "{\"path\":\"a.txt\",\"force\":true}") == "{\"path\":\"a.txt\",\"force\":true}"
+    assert tool_detail("bash", "{\"command\":\"a\\nb\",\"path\":\"p\"}") == "a\nb"
+    assert tool_detail("bash", "{\"command\":\"\",\"path\":\"p\"}") == "{\"command\":\"\",\"path\":\"p\"}"
+    assert tool_detail("bash", "{\"command\":\"${std.text.repeat("日", 100)}\"}") == std.text.repeat("日", 100)
+    assert tool_detail("deploy", "{\"name\":\"prod\"}") == "prod" && tool_detail("deploy", "{\"n\":1}") == "{\"n\":1}" && tool_detail("deploy", "[1]") == "[1]"
+    assert tool_detail("list", "{}") == "" && tool_detail("read", "not json {") == "not json {"
 }
 
 priv fn crimson() -> tui.Theme {
@@ -261,4 +262,12 @@ test "a painted line that the terminal wraps is painted to the end of its last r
     for (text, paints) in [("0123456789", true), ("012345678", false), ("012345678012345678", false), ("01234567日本0", true), ("01234567日本日", true), ("01234567日本日012", false)] {
         assert (text.clone(), ansi_line(StyledLine { spans: [span(text, .Text)] }, th, 9).contains("\u{1b}[K")) == (text.clone(), paints)
     }
+}
+
+test "a definition that no link uses stays in the reply" {
+    assert plain_rows(markdown("[Answer]: 42", 60)) == ["[Answer]: 42"]
+    assert plain_rows(markdown("[WARN]: timeout\n\nmore", 60)) == ["[WARN]: timeout", "", "more"]
+    assert plain_rows(markdown("see [a] and [b][A]\n\n[A]: http://x.example\n[c]: http://y.example", 60)) == ["see a http://x.example and b http://x.example", "", "[c]: http://y.example"]
+    // Nothing is added to code.
+    assert plain_rows(markdown("```\n[x]: 1\n```\n\n    [y]: 2", 60)) == ["  [x]: 1", "", "  [y]: 2"]
 }

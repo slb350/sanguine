@@ -282,21 +282,37 @@ pub fn AppState.forget_queued(mut s: AppState, text: str) {
     }
 }
 
-/// How long a question must have been on screen before a letter key answers it.
+/// How long a question must have been on screen, with nothing typed, before a letter key answers it.
 priv const QUESTION_SETTLE_MS: u64 = 500
 
 /// Puts `q` before the user, once any question about the repository is out of the way.
 pub fn AppState.ask_approval(mut s: AppState, move q: ApprovalQuestion) {
     s.approval = .Some(move q)
-    s.question_since_ms = s.now_ms
+    s.question_since_ms = .None
     // Next to a new question, `approved once` would seem to be about that one.
     if s.notice_level == .Info { s.status_notice = "" }
 }
 
-/// Whether letter keys answer the open question. They don't while something is being typed, or
-/// right after the question appeared: those keys were meant for the prompt. Nor do they when the window has no room to show it.
+/// Whether letter keys answer the open question. They don't before it has been on the screen for a moment, while something is being typed, or right after that: those keys were meant for the prompt. Nor do they when the window has no room to show it.
 pub fn AppState.question_takes_letters(s: AppState) -> bool {
-    s.question_shown && s.input.text().is_empty() && s.now_ms >= s.question_since_ms + QUESTION_SETTLE_MS
+    match s.question_since_ms {
+        .Some(since) => s.question_readable && s.input.text().is_empty() && s.now_ms >= since + QUESTION_SETTLE_MS
+        .None => false
+    }
+}
+
+/// Notes that the terminal has the last frame that was laid out.
+pub fn AppState.frame_written(mut s: AppState, now_ms: u64) {
+    if !s.question_readable {
+        s.question_since_ms = .None
+    } else if s.question_since_ms is .None {
+        s.question_since_ms = .Some(now_ms)
+    }
+}
+
+/// Notes that the user is writing a prompt, and not answering.
+priv fn note_typing(mut s: AppState) {
+    if s.question_since_ms is .Some(_) { s.question_since_ms = .Some(s.now_ms) }
 }
 
 /// Stops everything asked for so far and gives the user back what they had queued, except for what

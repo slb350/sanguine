@@ -48,7 +48,7 @@ pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<Transcr
                 .Image { .. } => images.push(b.clone())
                 .ToolUse { id, name, args_json } => {
                     let (ran, args) = sanguine.core.resolve_call(name, args_json)
-                    calls.push((id.clone(), ToolTitle { name: ran, detail: tool_detail(args) }))
+                    calls.push((id.clone(), ToolTitle { name: ran, detail: tool_detail(ran, args) }))
                 }
                 .ToolResult { tool_use_id, content, is_error, diff } => {
                     let shown = sanguine.core.tool_display(content.view_of())

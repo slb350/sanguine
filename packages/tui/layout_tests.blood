@@ -58,5 +58,5 @@ test "the newest text stays in view above a question however long it is" {
     let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: args })
     let app = tui.TestApp.new<UiMsg>(80u16, 30u16)
     let _ = app.draw { mut v => draw_frame(mut st, mut v) }
-    assert app.text().contains("row-59-end") && app.text().contains("[y]") && app.text().contains("Ask Sanguine")
+    assert app.text().contains("row-59-end") && app.text().contains("[y]") && app.text().contains("Answer with y, a or n")
 }

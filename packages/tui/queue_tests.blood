@@ -43,7 +43,7 @@ test "a prompt sent while idle shows at once and only once, and one from an exte
     assert plain_rows(st.display_lines) == ["go", "", "go"]
 }
 
-test "a prompt that comes back and is sent again shows once each time" {
+test "a prompt that comes back is no longer in the transcript, unless the terminal has it already" {
     let st = layout_state(true)
     let _ = submit_input(mut st, "go", false)
     let _ = handle_msg(mut st, .ReturnPrompt { text: "go" })
@@ -51,7 +51,18 @@ test "a prompt that comes back and is sent again shows once each time" {
     st.input.clear()
     let _ = submit_input(mut st, "go", false)
     st.apply_agent_event(.PromptTaken { text: "go" })
-    assert plain_rows(st.display_lines) == ["go", "", "go"]
+    assert plain_rows(st.display_lines) == ["go"]
+    st.push_transcript_line("system", "note")
+    let _ = submit_input(mut st, "again", false)
+    st.push_transcript_line("error", "login failed")
+    let _ = handle_msg(mut st, .ReturnPrompt { text: "again" })
+    assert plain_rows(st.display_lines) == ["go", "", "note", "", "✗ login failed"] && st.input.text() == "again"
+    st.input.clear()
+    let _ = submit_input(mut st, "written", false)
+    let _ = take_unflushed_inline_turns(mut st)
+    let _ = handle_msg(mut st, .ReturnPrompt { text: "written" })
+    assert plain_rows(st.display_lines).contains("written")
+    st.input.clear()
     // One that came back while it waited no longer waits.
     st.busy = true
     let _ = submit_input(mut st, "x", false)
@@ -123,4 +134,24 @@ test "of two prompts sent while an image loads, neither is lost" {
     st.held_submit = .Some(("explain it", false))
     let _ = key(mut st, terminal.KEY_ESCAPE)
     assert st.held_submit is .None && st.input.text() == "and then" && plain_rows(st.display_lines).contains("not sent: explain it")
+}
+
+test "a prompt whose image can't be read comes back, with the reason" {
+    let st = layout_state(true)
+    let _ = key(mut st, 'v', terminal.MOD_CTRL)
+    for c in std.bytes.of_str("look").view_of() { let _ = key(mut st, c.to_u32()) }
+    let _ = key(mut st, terminal.KEY_ENTER)
+    assert st.held_submit is .Some(_)
+    let _ = handle_msg(mut st, .PasteDone { block: .None, notice: "clipboard does not contain an image", level: .Warning })
+    assert drain_held_submit(mut st) == .None && st.held_submit is .None
+    assert st.input.text() == "look" && st.status_notice == "clipboard does not contain an image"
+}
+
+test "an image attached before a rewind is still there after it" {
+    let st = layout_state(true)
+    let image: sanguine.core.ContentBlock = .Image { media_type: .Png, artifact_id: "mine", width: 4, height: 3 }
+    let old: sanguine.core.ContentBlock = .Image { media_type: .Png, artifact_id: "old", width: 4, height: 3 }
+    st.rewind_saved_images = [image.clone()]
+    let _ = handle_msg(mut st, .RewindApplied { leaf_id: "n", scope: .Both, transcript: [], prompt: .Some("old prompt"), prompt_images: [old.clone()] })
+    assert st.input.text() == "old prompt" && st.pending_images == [old, image] && st.rewind_saved_images.is_empty()
 }

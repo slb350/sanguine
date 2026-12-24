@@ -14,29 +14,78 @@ priv fn badge_span(label: str, tone: str) -> TextSpan {
     TextSpan { text: "[${one_line(label)}]", tint, bold: true }
 }
 
-/// The columns that `node` takes when nothing limits it, or none for a node that fills the room it gets.
-priv fn own_cols(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> Option<u64> {
-    if node is .Row { .. } | .Col { .. } | .Panel { .. } | .Markdown { .. } | .List { .. } { return .None }
+/// The columns of a progress bar.
+priv const BAR_COLS: u64 = 10
+
+/// What stands next to a progress bar.
+priv fn progress_text(label: str, pct: u64) -> str { "${std.num.min<u64>(pct, 100u64)}% ${one_line(label)}" }
+
+/// The columns that a child of a row asks for.
+@derive(Copy, Eq, Show)
+priv enum Wish {
+    /// It can't wrap, so it needs all of them.
+    Fixed { cols: u64 }
+    /// It can wrap, and has no use for more.
+    UpTo { cols: u64 }
+    /// It fills what it gets.
+    Rest
+}
+
+priv fn wish(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> Wish {
+    match node {
+        .Text { .. } => .UpTo { cols: own_cols(node, ext, v) }
+        .Badge { .. } | .Button { .. } => .Fixed { cols: own_cols(node, ext, v) }
+        // The library lays a bar out as wide as it can be.
+        .Progress { label, pct } => .Fixed { cols: BAR_COLS + 1 + ui.tokens.str_width_with(progress_text(label, pct), v.width_method) }
+        .Row { children } => {
+            let sum: u64 = 0
+            let wraps = false
+            for ch in children {
+                match wish(ch, ext, v) {
+                    .Fixed { cols } => sum += cols
+                    .UpTo { cols } => {
+                        sum += cols
+                        wraps = true
+                    }
+                    .Rest => return .Rest
+                }
+            }
+            if wraps { .UpTo { cols: sum } } else { .Fixed { cols: sum } }
+        }
+        _ => .Rest
+    }
+}
+
+/// The columns that `node` takes when nothing limits it.
+priv fn own_cols(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> u64 {
     let alone = tui.View.new<UiMsg>(8, std.u16.MAX, std.u16.MAX, v.theme())
     alone.width_method = v.width_method
     alone.col { mut inner => draw_widget_node_depth(node, ext, mut inner, std.u64.MAX, 0, false) }
     let laid = tui.engine.Laid.new(8)
     laid.width_method = v.width_method
     tui.engine.layout(alone.decl, std.u16.MAX, std.u16.MAX, mut laid)
-    .Some(laid.content_w[0])
+    laid.content_w[0]
 }
 
-/// How `cols` columns go to children that want `wanted`: whoever needs less than an even share gets just that, and the others share the rest.
-priv fn row_shares(wanted: Vec<Option<u64>>, cols: u64) -> Vec<u64> {
-    let shares: Vec<u64> = [0 for _ in wanted]
+/// How `cols` columns go to the children of a row. Those that can't wrap come first. Of the others, whoever needs less than an even share gets just that, and the rest share what is left.
+priv fn row_shares(wishes: Vec<Wish>, cols: u64) -> Vec<u64> {
+    let shares: Vec<u64> = [0 for _ in wishes]
     let left = cols
-    let open = wanted.len()
+    let open: u64 = 0
+    for i in 0..wishes.len() {
+        if wishes[i] is .Fixed { cols: need } {
+            shares[i] = std.num.max<u64>(std.num.min<u64>(need, left), 1)
+            left = left.saturating_sub(shares[i])
+        } else {
+            open += 1
+        }
+    }
     let settled = false
     while !settled && open > 0 {
         settled = true
         let even = left / open
-        for i in 0..wanted.len() {
-            if shares[i] == 0 && wanted[i] is .Some(need) && need <= even {
+        for i in 0..wishes.len() {
+            if shares[i] == 0 && wishes[i] is .UpTo { cols: need } && need <= even {
                 shares[i] = std.num.max<u64>(need, 1)
                 left = left.saturating_sub(shares[i])
                 open -= 1
@@ -44,7 +93,7 @@ priv fn row_shares(wanted: Vec<Option<u64>>, cols: u64) -> Vec<u64> {
             }
         }
     }
-    for i in 0..wanted.len() {
+    for i in 0..wishes.len() {
         if shares[i] == 0 { shares[i] = std.num.max<u64>(left / open, 1) }
     }
     shares
@@ -63,7 +112,7 @@ priv fn draw_widget_node_depth(
     }
     match node {
         .Row { children } => {
-            let shares = row_shares([own_cols(ch, ext, v) for ch in children], cols)
+            let shares = row_shares([wish(ch, ext, v) for ch in children], cols)
             v.row(tui.Box { width: .Fill }) { mut v =>
                 for i in 0..children.len() {
                     // Some draw several rows, which belong under each other.
@@ -98,14 +147,13 @@ priv fn draw_widget_node_depth(
             let th = v.theme()
             let shown = std.num.min<u64>(pct, 100u64)
             v.row(tui.Box { gap: 1 }) { mut v =>
-                v.progress(tui.ProgressOptions { permille: (shown * 10).to_u16(), foreground: th.accent.foreground, track_color: th.faint.foreground, width: .fixed(10) })
-                draw_spans([TextSpan { text: "${shown}% ${one_line(label)}", tint: .Muted }], mut v)
+                v.progress(tui.ProgressOptions { permille: (shown * 10).to_u16(), foreground: th.accent.foreground, track_color: th.faint.foreground, width: .fixed(BAR_COLS.to_u16()) })
+                draw_spans([TextSpan { text: progress_text(label, pct), tint: .Muted }], mut v)
             }
         }
         .Button { id, label } => {
-            let safe_id = sanitize_display_text(id)
             let safe_lbl = one_line(label)
-            let key = "${ext}:btn:${safe_id}"
+            let key = "${ext}:btn:${sanitize_display_text(id)}"
             let th = v.theme()
             let background = if v.is_focused(v.child_id(key)) { th.selected } else { tui.Color.default() }
             v.button(
@@ -113,9 +161,9 @@ priv fn draw_widget_node_depth(
                 safe_lbl.clone(),
                 UiMsg.ExtWidgetEvent {
                     ext: ext.clone(),
-                    id: safe_id,
+                    id: id.clone(),
                     kind: "click",
-                    value: safe_lbl,
+                    value: label.clone(),
                 },
                 foreground: th.text.foreground,
                 background: background,
@@ -123,21 +171,19 @@ priv fn draw_widget_node_depth(
             )
         }
         .List { id, items, selected } => {
-            let safe_id = sanitize_display_text(id)
             // With more entries than that, the last row counts the others.
             let shown = if items.len() > LIST_ROWS { LIST_ROWS - 1 } else { items.len() }
             let first = first_in_view(items.len(), selected, shown)
             for i in first..first + shown {
-                let clean_item = sanitize_display_text(items[i])
-                let row_key = "${ext}:list:${safe_id}:${i}"
+                let row_key = "${ext}:list:${sanitize_display_text(id)}:${i}"
                 v.box_keyed(row_key, tui.Box { width: .Fill, focusable: false }) { mut v =>
                     v.on_click(UiMsg.ExtWidgetEvent {
                         ext: ext.clone(),
-                        id: safe_id.clone(),
+                        id: id.clone(),
                         kind: "select",
-                        value: clean_item.clone(),
+                        value: items[i].clone(),
                     })
-                    draw_line(choice_line(clean_item, i == selected), mut v)
+                    draw_line(choice_line(items[i], i == selected), mut v)
                 }
             }
             if shown < items.len() { draw_line(one_span("  … ${items.len() - shown} more", .Faint), mut v) }

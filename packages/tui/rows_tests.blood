@@ -1,8 +1,11 @@
 namespace sanguine.tui
 
+/// What a window shows, for as long as a question takes to settle.
 priv fn frame_text(mut st: AppState, cols: u16, rows: u16) -> str {
     let app = tui.TestApp.new<UiMsg>(cols, rows)
     let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    st.frame_written(st.now_ms)
+    st.now_ms += QUESTION_SETTLE_MS
     assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
     app.text()
 }
@@ -14,7 +17,7 @@ priv fn long_notice(mut st: AppState) {
 
 /// A frame with the prompt and the footer in place, which nothing above them may push away.
 priv fn has_prompt(text: str) -> bool {
-    (text.contains("Ask Sanguine") || text.contains("Steer with Enter")) && text.contains("glm-5.4") && text.contains("% of 64k")
+    (text.contains("Ask Sanguine") || text.contains("Steer with Enter") || text.contains("Answer with y") || text.contains("A question is waiting")) && text.contains("glm-5.4") && text.contains("% of 64k")
 }
 
 priv fn numbered(n: u64) -> str {
@@ -111,12 +114,12 @@ test "a question comes before an extension's panel and before another overlay, w
     for i in 0..20u64 { st.tree_rows.push(sanguine.core.TreeRowSnapshot { id: "${i}", label: "entry-${i}-end", active: false }) }
     st.overlay = .Tree
     let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: numbered(40) })
-    st.now_ms += 5_000
     let text = frame_text(mut st, 80u16, 16u16)
     assert text.contains("w1039") && text.contains("[n/Esc] deny") && has_prompt(text) && !text.contains("entry-0-end")
     let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert st.tree_picker_idx == 0 && st.overlay == .Tree
+    st.now_ms += QUESTION_SETTLE_MS
     assert handle_terminal_event(mut st, .Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS }, b"") == .Approval { id: 1, decision: .AllowOnce }
     assert frame_text(mut st, 80u16, 16u16).contains("entry-0-end")
 }

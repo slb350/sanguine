@@ -6,7 +6,6 @@ priv fn key(mut st: AppState, code: u32, mods: u8 = 0u8) -> EventOutcome {
 
 priv fn ask_bash(mut st: AppState, args_json: str) {
     let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: args_json.clone() })
-    st.now_ms += 5_000
 }
 
 /// The first and last `n` of the `row-n-end` lines on a screen.
@@ -74,7 +73,6 @@ test "a window too small for a question says so, and then only Esc answers it" {
 
                 let _ = handle_msg(mut st, .OpenTrustModal { hash: std.text.repeat("ab", 32), reason: "a new repository" })
                 st.trust_repo_root = "/work/demo"
-                st.now_ms += 5_000
                 st.input.clear()
                 let trust = frame_text(mut st, cols, rows.to_u16())
                 let shown = trust.contains("/work/demo") && trust.contains("a new repository") && trust.contains("Skip") && count_of(trust, "ab") >= 30 && trust.contains("SHA256")
@@ -90,7 +88,7 @@ test "paging through a transcript skips no row, even while a reply streams" {
     let st = layout_state(true)
     for i in 0..200u64 { st.push_transcript_line("system", "row-${i}-end") }
     st.busy = true
-    st.apply_agent_event(.TextDelta { text: std.text.repeat("word\n\n", 40) })
+    st.apply_agent_event(.TextDelta { text: std.text.repeat("word\n\n", 4) })
     let (first, last) = row_span(frame_text(mut st, 80, 24))
     assert last == 199
     for _ in 0..12u64 {
@@ -99,6 +97,59 @@ test "paging through a transcript skips no row, even while a reply streams" {
         assert up_first < first && up_last + 1 >= first
         first = up_first
     }
+}
+
+test "a reply has the whole window while it streams, and pages like the rest" {
+    for (rows, fullscreen) in [(30u16, true), (16u16, false)] {
+        let st = layout_state(fullscreen)
+        st.push_transcript_line("user", "list them")
+        st.busy = true
+        for i in 0..11u64 { st.apply_agent_event(.TextDelta { text: "- row-${i}-end\n" }) }
+        assert row_span(frame_text(mut st, 80, rows)) == (0, 10)
+    }
+    let st = layout_state(true)
+    for i in 0..60u64 { st.apply_agent_event(.TextDelta { text: "- row-${i}-end\n" }) }
+    let (first, last) = row_span(frame_text(mut st, 80, 24))
+    assert last == 59 && first == 40
+    for _ in 0..8u64 { let _ = key(mut st, terminal.KEY_PAGE_UP) }
+    assert row_span(frame_text(mut st, 80, 24)) == (0, 19)
+    // What comes in below doesn't move it, and at the end it follows again.
+    st.apply_agent_event(.TextDelta { text: "- row-60-end\n" })
+    assert row_span(frame_text(mut st, 80, 24)) == (0, 19)
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert row_span(frame_text(mut st, 80, 24)) == (0, 19)
+    for _ in 0..8u64 { let _ = key(mut st, terminal.KEY_PAGE_DOWN) }
+    assert row_span(frame_text(mut st, 80, 24)).1 == 60
+    st.push_transcript_line("system", "row-61-end")
+    assert row_span(frame_text(mut st, 80, 24)).1 == 61
+}
+
+test "thinking shows below the text that came before it" {
+    let st = layout_state(true)
+    st.apply_agent_event(.TextDelta { text: "Some text first." })
+    st.apply_agent_event(.ThinkingDelta { text: "hm" })
+    let text = frame_text(mut st, 80, 24)
+    assert row_of(text, "thinking…") == row_of(text, "Some text first.") + 1
+}
+
+test "inline, a long line shows whole until the turn ends, also after the reply has" {
+    let st = layout_state(false)
+    st.busy = true
+    let long = "```\n${std.text.repeat("abcdefghi ", 12)}END\n```"
+    st.apply_agent_event(.TextDelta { text: long })
+    let streamed = above_prompt(frame_text(mut st, 60, 16))
+    st.apply_agent_event(.ToolCallStart { id: "t", name: "bash", args_json: "{\"command\":\"make\"}" })
+    let after = above_prompt(frame_text(mut st, 60, 16))
+    assert streamed.contains("END") && after.contains("END") && !after.contains("…") && after.contains("$ make")
+    // The scrollback has it in one piece.
+    assert st.display_lines[0].plain().ends_with("END")
+}
+
+test "a line break at the end of a note is no row of its own" {
+    let st = layout_state(true)
+    st.push_transcript_line("system", "done\n")
+    st.push_transcript_line("error", "failed\n\n")
+    assert plain_rows(st.display_lines) == ["done", "", "✗ failed"]
 }
 
 test "paging does nothing inline, where the terminal has the history" {
@@ -206,7 +257,7 @@ test "names from outside reach the screen without escape codes, on one line" {
     st.pinned_model = "lab/foo\u{1b}]52;c;ZXZp\u{7}b\nar:high"
     for sp in prompt_status(st) { assert !terminal.has_term_hazard(sp.text) && !sp.text.contains("\n") }
     st.apply_agent_event(.ToolCallStart { id: "t", name: "de\nploy", args_json: "{}" })
-    assert live_lines(st, 9)[0].plain() == "• de ploy"
+    assert running_lines(st)[0].plain() == "• de ploy"
     st.apply_agent_event(.ToolCallEnd { id: "t", name: "de\nploy", is_error: false, diff_preview: .None, note: "9\nbytes" })
     assert st.display_lines[0].plain() == "✓ de ploy  9 bytes"
     assert choice_line("a\nb", false).plain() == "  a b"
@@ -294,6 +345,7 @@ test "a narrow window clips no text" {
         st.push_item(tool_item("bash", "ls", text))
         let shown = frame_text(mut st, cols, 90)
         for w in words { assert (cols, count_of(shown, w)) == (cols, 4) }
+        st.set_layout(TranscriptLayout { unfolded: false, ..st.layout })
         for line in take_unflushed_inline_turns(mut st).split("\n") { assert cells(sanitize_display_text(line)) <= cols.to_u64() }
     }
 }
@@ -381,7 +433,7 @@ test "checkpoints outside git have labels that tell them apart" {
 
 test "a line with nothing to show leaves no gap" {
     let st = layout_state(true)
-    for (role, body) in [("user", "hi"), ("assistant", "[a]: https://example.com"), ("assistant", "next")] { st.push_transcript_line(role, body) }
+    for (role, body) in [("user", "hi"), ("assistant", "\u{1b}[0m"), ("assistant", "next")] { st.push_transcript_line(role, body) }
     assert plain_rows(st.display_lines) == ["hi", "", "next"]
 }
 
@@ -389,6 +441,26 @@ test "an escape before a tab doesn't swallow the text after it" {
     assert sanitize_display_text("\u{1b}\thello") == "    hello"
     assert sanitize_display_text("a\t\tb") == "a        b"
     assert !terminal.has_term_hazard(sanitize_display_text("\u{1b}[31\tmred\u{1b}]0;a\tb\u{7}"))
+    for (raw, shown) in [
+        ("a\u{1b}[31mb\u{1b}[0mc", "abc"), ("a\u{1b}(Bb\u{1b}7c", "abc"), ("a\u{1b}[3", "a"), ("a\u{1b}", "a"), ("a\u{202e}b\u{1}c", "abc"),
+        // What an escape sequence would hide stays, and double-encoded text is no escape sequence.
+        ("a\u{1b}]0;hidden\u{7}b", "a\u{fffd}]0;hiddenb"), ("Hauptstra\u{c3}\u{9f}e 5\nnext", "Hauptstra\u{c3}\u{fffd}e 5\nnext"), ("\u{c3}\u{9b}ber", "\u{c3}\u{fffd}ber"),
+        ("a\r\nb\rc", "a\nb\nc"),
+    ] { assert sanitize_display_text(raw) == shown }
+}
+
+test "tool output shows what a terminal would, and loses nothing to a sequence that doesn't end" {
+    for (raw, shown) in [
+        ("5%\r50%\r100%\r\ndone\r\r\n", "100%\ndone\n"), ("N\u{8}NA\u{8}A _\u{8}x", "NA x"), ("日\u{8}本", "本"), ("a\n\u{8}b", "a\nb"),
+        ("a\u{1b}]0;one\ttwo\u{7}b", "ab"), ("\u{1b}]8;;http://a\u{1b}\\link\u{1b}]8;;\u{1b}\\", "link"), ("\u{1b}Pq#0\u{1b}\\x", "x"),
+        ("a\u{1b}]0;t\nb\u{7}c", "a\u{fffd}]0;t\nbc"), ("a\u{1b}Pt\u{7}b", "a\u{fffd}Ptb"), ("\u{c3}\u{9f}\nx", "\u{c3}\u{fffd}\nx"),
+    ] { assert output_text(raw) == shown }
+    let row = "+x = 1 \u{1b}]0;\n+import os\n+y \u{7}"
+    let item = TranscriptItem { role: "tool", body: "--- a\n+++ b\n@@ -1,0 +1,3 @@\n${row}\t= 2\r", tool: .Some(ToolTitle { name: "edit" }) }
+    let st = layout_state(true)
+    st.push_item(item)
+    let text = std.text.join(plain_rows(st.display_lines), "\n")
+    assert text.contains("+x = 1 \\e]0;\n  +import os\n  +y \\x07    = 2")
 }
 
 test "another branch, or a rewind, shows how the conversation ends now" {

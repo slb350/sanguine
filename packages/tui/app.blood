@@ -92,10 +92,8 @@ pub fn run_interactive(
     state.interop_report = extras.interop_report.clone()
     state.trust_repo_root = extras.trust_repo_root.clone()
     state.ext_commands = std.sync.Shared.with_mutex(ext_host) { h => h.registered_commands() }
-    state.now_ms = std.sys.Clock.now() / 1_000_000
     if extras.needs_trust_prompt {
         state.overlay = .RepoTrust
-        state.question_since_ms = state.now_ms
         state.trust_repo_hash = extras.trust_repo_hash.clone()
         state.trust_repo_reason = extras.trust_repo_reason.clone()
     }
@@ -162,7 +160,6 @@ pub fn run_interactive(
                     wch,
                     rx_ch,
                     { mut st, move m =>
-                        st.now_ms = std.sys.Clock.now() / 1_000_000
                         if m is .ExtWidgetEvent { ext, id, kind, value } {
                             ask(cmd_ch, jobs, .ExtWidgetEvent {
                                 ev: sanguine.ext.UiEventPayload {
@@ -193,7 +190,6 @@ pub fn run_interactive(
                         act
                     },
                     { mut st, ev, raw_rx =>
-                        st.now_ms = std.sys.Clock.now() / 1_000_000
                         let outcome = handle_terminal_event(mut st, ev, raw_rx)
                         match move outcome {
                             .None => .None
@@ -257,6 +253,8 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .SwitchBranch { leaf_id } => {
+                                // A prompt typed behind it must not go to the transcript that it replaces.
+                                st.busy = true
                                 ask(cmd_ch, jobs, .SwitchBranch { leaf_id })
                                 .Redraw
                             }

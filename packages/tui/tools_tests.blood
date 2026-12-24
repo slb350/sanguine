@@ -15,7 +15,8 @@ test "AppState tracks overlapping parallel tool calls cleanly until all finish" 
     // End out of order: c2 finishes first, then c1, then c3
     st.apply_agent_event(.ToolOutputDelta { id: "c2", chunk: "grep hit" })
     st.apply_agent_event(.ToolCallEnd { id: "c2", name: "grep", is_error: false, diff_preview: .None })
-    assert st.running.len() == 2
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("running 2 tools: read, find")
 
     st.apply_agent_event(.ToolCallEnd { id: "c1", name: "read", is_error: false, diff_preview: .None })
     assert st.running.len() == 1 && st.running[0].name == "find"

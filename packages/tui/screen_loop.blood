@@ -4,6 +4,7 @@ namespace sanguine.tui
 priv const MESSAGES_A_FRAME: u64 = 256
 /// How soon to draw again after a frame that did not settle.
 priv const REDRAW_NS: u64 = 16_000_000
+priv const NS_PER_MS: u64 = 1_000_000
 /// How long a terminal gets to say what its background is.
 priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
 
@@ -77,7 +78,9 @@ priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastF
     }
     let _ = rt.render(h.now()) { mut v => draw_frame(mut st, mut v) }
     if !st.fullscreen { last = LastFrame { window: size, used: [ui.tokens.str_width_with(rt.capture_row(i), rt.view.width_method) for i in 0..rt.rows.to_u64()] } }
-    (above.is_empty() || h.write(above)) && rt.flush(mut h)
+    let written = (above.is_empty() || h.write(above)) && rt.flush(mut h)
+    if written { st.frame_written(h.now() / NS_PER_MS) }
+    written
 }
 
 /// Whether `act` ends the screen.
@@ -125,6 +128,7 @@ priv fn handle_screen(
     loop {
         let handled: u64 = 0
         let more = false
+        st.now_ms = h.now() / NS_PER_MS
         while !more && rx_ch.try_recv() is .Ok(msg) {
             if ends(mut rt, on(mut st, move msg)) { return .Quit }
             handled += 1
@@ -150,6 +154,7 @@ priv fn handle_screen(
         let deadline = if more { 1 } else { rt.keys.wait_deadline(next) }
         if rt.poll_host(mut h, wch, deadline, mut scratch) < 0 { return .Lost }
         let now = h.now()
+        st.now_ms = now / NS_PER_MS
         events.clear()
         rt.step_host_bytes(b"", false, now, mut events)
         h.sync_input_deadline(rt.keys.deadline)

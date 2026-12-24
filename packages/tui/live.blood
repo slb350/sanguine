@@ -11,7 +11,8 @@ pub struct LiveReply {
 pub fn LiveReply.new() -> LiveReply { LiveReply { text: std.bytes.Bytes.new() } }
 
 pub fn LiveReply.push(mut r: LiveReply, text: str) {
-    r.text.push_str(sanitize_display_text(text))
+    // Cleaned when it is laid out, because an escape sequence can arrive in pieces.
+    r.text.push_str(text)
     r.laid_out = .None
 }
 

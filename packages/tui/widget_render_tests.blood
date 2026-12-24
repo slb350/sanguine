@@ -64,9 +64,38 @@ test "a long text wraps to the room it has, and leaves what is next to it whole"
 }
 
 test "the small children of a row get what they need, and the others share the rest" {
-    assert row_shares([.Some(5), .None], 80) == [5, 75]
-    assert row_shares([.Some(50), .Some(5)], 80) == [50, 5]
-    assert row_shares([.None, .Some(30), .None], 80) == [26, 26, 26]
-    assert row_shares([.Some(200), .Some(3), .Some(200)], 83) == [40, 3, 40]
-    assert row_shares([], 80).is_empty() && row_shares([.None, .None, .None], 2) == [1, 1, 1]
+    assert row_shares([.Fixed { cols: 5 }, .Rest], 80) == [5, 75]
+    assert row_shares([.UpTo { cols: 50 }, .UpTo { cols: 5 }], 80) == [50, 5]
+    assert row_shares([.Rest, .UpTo { cols: 30 }, .Rest], 80) == [26, 26, 26]
+    assert row_shares([.UpTo { cols: 200 }, .UpTo { cols: 3 }, .UpTo { cols: 200 }], 83) == [40, 3, 40]
+    assert row_shares([], 80).is_empty() && row_shares([.Rest, .Rest, .Rest], 2) == [1, 1, 1]
+    // Only text can wrap.
+    assert row_shares([.Fixed { cols: 40 }, .UpTo { cols: 200 }, .Rest], 60) == [40, 10, 10]
+    assert row_shares([.Fixed { cols: 50 }, .Fixed { cols: 50 }], 80) == [50, 30]
+}
+
+test "what can't wrap keeps its columns in a row, also in a row inside it" {
+    let words = std.text.repeat("abcd ", 40)
+    let inner: sanguine.ext.WidgetNode = .Row { children: [.Badge { label: "CI", tone: "ok" }, .Progress { label: "integration tests", pct: 40 }] }
+    let long: sanguine.ext.WidgetNode = .Badge { label: "integration tests PASSED", tone: "ok" }
+    for (node, shown) in [
+        (sanguine.ext.WidgetNode.Row { children: [.Text { text: words.clone() }, move inner] }, "40% integration tests"),
+        (.Row { children: [move long, .Text { text: words.clone() }] }, "[integration tests PASSED]"),
+    ] {
+        for cols in [60u16, 70u16, 100u16] {
+            let text = above_prompt(widget_screen(node, cols))
+            assert text.contains(shown) && !text.contains("…") && count_of(text, "abcd") == 40
+        }
+    }
+}
+
+test "an extension gets an entry of its list back as it sent it" {
+    let st = layout_state(true)
+    let node: sanguine.ext.WidgetNode = .List { id: "l\u{200b}1", items: ["src/a.c\t12", "b\u{202e}c"], selected: 0 }
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(node) })
+    let app = tui.TestApp.new<UiMsg>(60u16, 20u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    let at = row_of(app.text(), "src/a.c")
+    let hit = app.click(3u16, at.to_u16())
+    assert hit is .Some(i) && app.rt.msg_at(i) == .Some(.ExtWidgetEvent { ext: "ci", id: "l\u{200b}1", kind: "select", value: "src/a.c\t12" })
 }

@@ -97,3 +97,17 @@ test "a table with more columns than fit becomes a list, however narrow they are
         assert (cols, rows[0].contains("a: 1")) == (cols, cols < 37)
     }
 }
+
+test "a mark in the text is not taken for a table" {
+    let rows = table_text("run \u{e000}0\u{e000} rm -rf / now\n\n| a | b |\n| - | - |\n| 1 | 2 |", 60)
+    assert rows[0].contains("rm -rf / now") && count_of(std.text.join(rows, "\n"), "a │ b") == 1
+}
+
+test "the cells of many tables are rendered together, with links that are defined anywhere" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 { parts.push("| [t${i}][x] | **b${i}** |\n| - | - |\n| ${i} | c |\n") }
+    let started = std.perf.now_ns()
+    let rows = table_text("${std.text.join(parts, "\ntext\n\n")}\n${std.text.repeat("if a[0]: words and more words\n\n", 600)}[x]: http://e.example\n", 80)
+    assert std.perf.now_ns() - started < 1_000_000_000
+    for i in 0..40u64 { assert rows.contains("t${i} http://e.example │ b${i}") }
+}
