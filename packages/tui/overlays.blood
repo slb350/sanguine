@@ -42,6 +42,33 @@ pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
                 }
             }
         }
+        .Rewind => {
+            tui.kit.panel(mut v, "rewind_nav", "Rewind (/rewind — Up/Down, [1] Conv / [2] Files / [3/Enter] Both, Esc)") { mut v =>
+                if s.checkpoint_rows.is_empty() {
+                    v.text("(no checkpoints recorded)")
+                } else {
+                    let limit = std.num.min<u64>(s.checkpoint_rows.len(), 6)
+                    let start = if s.rewind_picker_idx >= limit { s.rewind_picker_idx - limit + 1 } else { 0 }
+                    let end = std.num.min<u64>(start + limit, s.checkpoint_rows.len())
+                    for i in start..end {
+                        let r = s.checkpoint_rows[i]
+                        let sel = if i == s.rewind_picker_idx { "> " } else { "  " }
+                        let short = short_oid_label(r.oid)
+                        v.text_untrusted("${sel}[${r.entry_id}] ${short} — ${r.note}")
+                    }
+                    v.text("--- Diff preview ---")
+                    let dlines = s.rewind_diff_text.split("\n")
+                    let dlim = std.num.min<u64>(dlines.len(), 10)
+                    for i in 0..dlim {
+                        v.text_untrusted(sanitize_display_text(dlines[i]))
+                    }
+                    if dlines.len() > dlim {
+                        v.text("... (${dlines.len() - dlim} more lines)")
+                    }
+                }
+                v.text("Note: git-ignored files (such as .env) are neither saved nor restored.")
+            }
+        }
         .ModelPicker => {
             tui.kit.panel(mut v, "model_pick", "Models (/model — Up/Down, Enter, Esc)") { mut v =>
                 if s.filtered_models.is_empty() {

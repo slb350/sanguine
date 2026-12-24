@@ -284,3 +284,11 @@ pub fn AgentSession.add_loaded_skill(mut s: AgentSession, name: str, body: str, 
     })
     true
 }
+
+/// Appends a standalone `<context-update>` note onto the active branch (e.g. after a files-only rewind).
+pub fn AgentSession.append_context_note(mut s: AgentSession, body: str, ts_ms: u64) {
+    append_entry(mut s, ts_ms, .ContextUpdate {
+        text: update_text(body),
+        parts: [],
+    })
+}

@@ -61,6 +61,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     s.pending_reload = false
     s.pending_skill_load = .None
     s.pending_ext_command = .None
+    s.pending_rewind_preview = .None
     let cmd = raw.trim()
     if !is_slash_command_candidate(cmd) {
         return false
@@ -72,6 +73,38 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     if cmd == "/tree" {
         s.overlay = .Tree
         s.tree_picker_idx = 0
+        return true
+    }
+    if cmd == "/rewind" || cmd.starts_with("/rewind ") {
+        if s.checkpoint_rows.is_empty() {
+            s.status_notice = "no checkpoints yet (recorded automatically before the first file mutation in a turn)"
+            return true
+        }
+        let arg = if cmd.len() > 7 { cmd[7..cmd.len()].trim() } else { "" }
+        let idx: u64 = 0u64
+        if !arg.is_empty() {
+            let found: Option<u64> = for i in 0..s.checkpoint_rows.len() {
+                let r = s.checkpoint_rows[i]
+                if r.entry_id == arg || r.before_id == arg || r.oid.starts_with(arg) {
+                    break .Some(i)
+                }
+            } else {
+                .None
+            }
+            match found {
+                .Some(fi) => idx = fi
+                .None => {
+                    s.status_notice = "no checkpoint matching `${sanitize_display_text(arg)}`"
+                    return true
+                }
+            }
+        }
+        let row = s.checkpoint_rows[idx]
+        s.rewind_picker_idx = idx
+        s.rewind_diff_oid = row.oid.clone()
+        s.rewind_diff_text = "loading diff preview..."
+        s.pending_rewind_preview = .Some((row.entry_id.clone(), row.oid.clone()))
+        s.overlay = .Rewind
         return true
     }
     if cmd == "/fullscreen" {
@@ -111,7 +144,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /compact [focus] /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        s.status_notice = "commands: /context /compact [focus] /rewind [id] /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
         return true
     }
     if cmd == "/reload" {

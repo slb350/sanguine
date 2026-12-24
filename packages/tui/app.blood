@@ -94,6 +94,7 @@ pub fn run_interactive(
         state.trust_repo_reason = extras.trust_repo_reason.clone()
     }
     state.apply_agent_event(.TreeUpdate { rows: sanguine.agent.build_tree_rows(sess) })
+    state.checkpoint_rows = build_checkpoint_rows(sess)
     // Pre-populate transcript when resuming an existing session and replay persisted extension states
     let init_states = sess.extension_states_on_branch()
     if !init_states.is_empty() {
@@ -259,6 +260,15 @@ pub fn run_interactive(
                             }
                             .SwitchBranch { leaf_id } => {
                                 ask(cmd_ch, jobs, .SwitchBranch { leaf_id })
+                                .Redraw
+                            }
+                            .PreviewRewind { entry_id, oid } => {
+                                ask(cmd_ch, jobs, .PreviewRewind { entry_id, oid })
+                                .Redraw
+                            }
+                            .ConfirmRewind { entry_id, oid, scope, saved_prompt } => {
+                                st.busy = true
+                                ask(cmd_ch, jobs, .ExecuteRewind { entry_id, oid, scope, saved_prompt })
                                 .Redraw
                             }
                             .StartTurn { text } => {

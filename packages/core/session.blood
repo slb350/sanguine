@@ -118,6 +118,21 @@ pub fn SessionTree.insert_existing(mut t: SessionTree, move entry: SessionEntry)
     }
 }
 
+/// Drops uncommitted entries appended at or after `len` (used for transactional rollback).
+pub fn SessionTree.truncate_to(mut t: SessionTree, len: u64) {
+    if len >= t.entries.len() {
+        return
+    }
+    while t.entries.len() > len {
+        if (try t.entries.pop()) is .Err(_) { break }
+    }
+    let rebuilt: Map<str, u64> = Map.new()
+    for i in 0..t.entries.len() {
+        rebuilt.insert(t.entries[i].id.clone(), i)
+    }
+    t.index = move rebuilt
+}
+
 /// Entries from the root to `leaf_id`, oldest first.
 pub fn SessionTree.branch_path(t: SessionTree, leaf_id: str) -> Vec<SessionEntry> fails { NotFound } {
     if !t.index.contains(leaf_id) {

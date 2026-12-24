@@ -4,6 +4,7 @@ namespace sanguine.tui
 pub enum OverlayKind {
     None
     Tree
+    Rewind
     ContextHud
     ModelPicker
     Interop
@@ -36,6 +37,10 @@ pub enum UiMsg {
     StatusNotice { text: str }
     ModelUpdated { selector: str, n_ctx: u64 }
     CompactionUpdated { note: str }
+    CheckpointRows { rows: Vec<CheckpointRow> }
+    RewindDiffLoaded { oid: str, diff: str }
+    RewindApplied { leaf_id: str, scope: sanguine.core.RewindScope, transcript: Vec<TranscriptItem>, prompt: Option<str> }
+    RewindFailed { message: str, restore_prompt: str }
     OpenTrustModal { hash: str, reason: str }
     ToggleFullscreen
     Quit
@@ -54,6 +59,12 @@ pub struct AppState {
     pub all_models: Vec<str>
     pub filtered_models: Vec<str>
     pub tree_rows: Vec<sanguine.core.TreeRowSnapshot>
+    pub checkpoint_rows: Vec<CheckpointRow> = []
+    pub rewind_picker_idx: u64 = 0
+    pub rewind_diff_oid: str = ""
+    pub rewind_diff_text: str = ""
+    pub rewind_saved_prompt: str = ""
+    pub pending_rewind_preview: Option<(str, str)> = .None
     pub fullscreen: bool
     pub overlay: OverlayKind
     pub transcript: Vec<TranscriptItem>
@@ -191,6 +202,18 @@ pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
     }
     s.clear_ext_slot(.Modal)
     dismissed
+}
+
+pub fn AppState.replace_transcript(mut s: AppState, move items: Vec<TranscriptItem>) {
+    s.transcript.clear()
+    s.display_lines.clear()
+    s.vlist = tui.VList.new(256)
+    s.vlist.set_follow_tail(true, s.viewport_rows)
+    for it in move items {
+        s.push_transcript_line(it.role, it.body)
+    }
+    s.flushed_transcript_count = s.transcript.len()
+    s.flushed_display_line_count = s.display_lines.len()
 }
 
 pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {

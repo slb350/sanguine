@@ -1,0 +1,378 @@
+namespace sanguine.tui
+
+priv struct RewindStubCkptState {
+    pub diff_text: str = "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-after\n+before\n"
+    pub fail_restore: bool = false
+    pub restore_calls: Vec<(str, str)> = []
+    pub rollback_calls: Vec<(str, str)> = []
+}
+
+priv layer RewindStubCheckpoints(
+    st: std.sync.Shared<std.sync.Mutex<RewindStubCkptState>>,
+): sanguine.core.CheckpointStore {
+    fn snapshot_before_mutation(
+        _session_id: str,
+        _cwd: str,
+        _tool_name: str,
+        _args_json: str,
+        _note: str,
+    ) -> Option<str> fails { sanguine.core.CheckpointError } {
+        .Some("oid-auto")
+    }
+
+    fn diff_preview(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } {
+        std.sync.Shared.with_mutex(st) { s => s.diff_text.clone() }
+    }
+
+    fn restore_with_rollback(cwd: str, oid: str) -> str fails { sanguine.core.CheckpointError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s =>
+            s.restore_calls.push((cwd.clone(), oid.clone()))
+            s.fail_restore
+        }
+        if should_fail {
+            fail sanguine.core.CheckpointError { message: "disk full while restoring" }
+        }
+        "safe1"
+    }
+
+    fn rollback_to_safety(cwd: str, safety_oid: str) fails { sanguine.core.CheckpointError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.rollback_calls.push((cwd.clone(), safety_oid.clone()))
+        }
+    }
+}
+
+priv const REWIND_EXT_PY: str = "import sys, json\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    k = m['method']\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {}})\n    elif k == 'state.restore':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'restored:' + m['params']['state_json']}})\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'ok': True}})\n    elif k == 'hook.fire':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'action': 'continue'}})\n"
+
+priv fn write_rewind_ext(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.path.join(root, "home/.sanguine/extensions/rstat")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"rstat\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 5000\n")?
+    std.sys.write_text(std.path.join(dir, "main.py"), REWIND_EXT_PY)?
+}
+
+priv fn run_rewind_worker_cmd(
+    move sess: sanguine.agent.AgentSession,
+    ext_root: str,
+    move cmd: WorkerCmd,
+    ckpt_st: std.sync.Shared<std.sync.Mutex<RewindStubCkptState>>,
+) -> (sanguine.agent.AgentSession, Vec<UiMsg>) needs {
+    std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+    std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys,
+} {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let ext_dirs: Vec<str> = if ext_root.is_empty() { [] } else { [std.path.join(ext_root, "home/.sanguine/extensions")] }
+    let (host, _) = sanguine.ext.ExtensionHost.load(ext_dirs.view_of(), !ext_root.is_empty())
+    let ext = std.sync.Shared.new_mutex(move host)
+    defer std.sync.Shared.release_mutex_with(move ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let rx = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move rx)
+    let jobs = new_job_state()
+    defer release_job_state(move jobs)
+    let shared_sess = std.sync.Shared.new_mutex(move sess)
+    let ctx = WorkerCtx {
+        sess: shared_sess.share(),
+        ext: ext.share(),
+        skills: std.sync.Shared.new_mutex(sanguine.ext.SkillIndex.empty()),
+        mcp: std.sync.Shared.new_mutex(sanguine.ext.McpManager.empty()),
+        jobs: jobs.share(),
+        live_mode: std.sync.Shared.new_atomic<u8>(0u8),
+        ui: rx.sink(),
+        waker: wch.waker(),
+        cfg: sanguine.llm.SanguineConfig.default(),
+        extras: InteractiveExtras {
+            interop_report: "",
+            trust_file: "",
+            trust_repo_root: "",
+            trust_repo_hash: "",
+            trust_repo_reason: "",
+            needs_trust_prompt: false,
+        },
+    }
+    defer WorkerCtx.release(move ctx)
+    let cmds = std.sync.Channel.unbounded<Ask>()
+    defer std.sync.Channel.release(move cmds)
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let quit = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move quit)
+
+    let msgs: Vec<UiMsg> = []
+    provide {
+        sanguine.core.ArtifactStore.Fs("/tmp/sanguine-rewind-art"),
+        sanguine.core.ApprovalGate.AutoAllow,
+        RewindStubCheckpoints(ckpt_st),
+        ExtOnlyTools(ext),
+        sanguine.auth.AuthResolver.Captured([]),
+        sanguine.ext.ExtensionHookBus(ext),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        scope {
+            let worker = fork { run_worker(ctx, cmds, inbox, quit.token()) }
+            let _ = cmds.send(Ask { cmd: move cmd, asked_at: 0u64 })
+            loop {
+                let .Ok(m) = (try rx.recv()) else { break }
+                let done = m is .WorkerIdle
+                msgs.push(move m)
+                if done { break }
+            }
+            let _ = cmds.send(Ask { cmd: .Shutdown, asked_at: 0u64 })
+            std.sync.Channel.close(cmds)
+            let _ = std.tasks.Task.join(move worker)
+            while rx.try_recv() is .Ok(m) {
+                msgs.push(move m)
+            }
+        }
+    }
+    let out_sess = std.sync.Shared.with_mutex(shared_sess) { s =>
+        let cloned = sanguine.agent.AgentSession.new(
+            s.id, s.cwd, s.session_path, s.model_spec.clone(), s.thinking, s.mode, s.api_key,
+        )
+        let jsonl = s.tree.to_jsonl()
+        if (try sanguine.core.SessionTree.from_jsonl(jsonl)) is .Ok(rep) {
+            cloned.tree = move rep.tree
+        }
+        cloned.active_leaf = s.active_leaf.clone()
+        cloned
+    }
+    std.sync.Shared.release_mutex(move shared_sess)
+    (move out_sess, move msgs)
+}
+
+test "slash /rewind opens Rewind overlay with checkpoints Up/Down requests diff preview and keys 1 2 3 pick scope" {
+    let st = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+    st.checkpoint_rows = [
+        CheckpointRow { entry_id: "00000005", before_id: "00000002", oid: "aaaa1111", note: "second edit" },
+        CheckpointRow { entry_id: "00000003", before_id: "00000001", oid: "bbbb2222", note: "first edit" },
+    ]
+    let _ = st.input.paste("/rewind")
+    let out_open = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.overlay == .Rewind
+    assert out_open == .PreviewRewind { entry_id: "00000005", oid: "aaaa1111" }
+
+    // Down moves to second row and requests diff preview
+    let out_down = handle_terminal_event(mut st, .Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.rewind_picker_idx == 1u64
+    assert out_down == .PreviewRewind { entry_id: "00000003", oid: "bbbb2222" }
+
+    // Up moves back to first row
+    let out_up = handle_terminal_event(mut st, .Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.rewind_picker_idx == 0u64
+    assert out_up == .PreviewRewind { entry_id: "00000005", oid: "aaaa1111" }
+
+    // Key '1' picks ConversationOnly
+    let out_1 = handle_terminal_event(mut st, .Key { code: '1', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.overlay == .None
+    assert out_1 == .ConfirmRewind { entry_id: "00000005", oid: "aaaa1111", scope: .ConversationOnly, saved_prompt: "" }
+
+    // Reopen with /rewind <node_id> pre-selects matching row, key '2' picks FilesOnly
+    let _ = st.input.paste("/rewind 00000003")
+    let out_node = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.overlay == .Rewind && st.rewind_picker_idx == 1u64
+    assert out_node == .PreviewRewind { entry_id: "00000003", oid: "bbbb2222" }
+    let out_2 = handle_terminal_event(mut st, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_2 == .ConfirmRewind { entry_id: "00000003", oid: "bbbb2222", scope: .FilesOnly, saved_prompt: "" }
+
+    // Key '3' picks Both
+    st.overlay = .Rewind
+    st.rewind_picker_idx = 0u64
+    let out_3 = handle_terminal_event(mut st, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_3 == .ConfirmRewind { entry_id: "00000005", oid: "aaaa1111", scope: .Both, saved_prompt: "" }
+}
+
+test "UiMsg.RewindFailed restores user in-progress prompt text and leaves transcript untouched" {
+    let st = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+    st.push_transcript_line("user", "earlier question")
+    st.push_transcript_line("assistant", "earlier answer")
+    let before_transcript = st.transcript.clone()
+
+    let _ = handle_msg(mut st, .RewindFailed {
+        message: "permission denied on target",
+        restore_prompt: "keep my unsent prompt draft",
+    })
+    assert st.input.text() == "keep my unsent prompt draft"
+    assert st.status_notice.contains("permission denied on target")
+    assert st.transcript == before_transcript
+}
+
+test "a conversation rewind lands before the prompt and gives it back" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-rewind-conv-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_rc", tmp.path(), std.path.join(tmp.path(), "s.jsonl"), spec, lvl, .Auto, "")
+
+        // Turn 0 baseline
+        let _ = sess.sync_context([], 1u64)
+        let u0 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("baseline prompt") })
+        let a0 = sess.tree.append(.Some(u0), 3u64, .Message { msg: sanguine.core.Message.assistant_text("baseline reply") })
+        sess.active_leaf = .Some(a0.clone())
+
+        // Turn 1: prompt + tool call + Checkpoint(before_id = a0) + tool result + mid-turn steer + second edit
+        let u1 = sess.tree.append(.Some(a0.clone()), 4u64, .Message { msg: sanguine.core.Message.user_text("original turn prompt") })
+        let a1 = sess.tree.append(.Some(u1), 5u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "e1", name: "edit", args_json: "{\"path\":\"x.txt\"}" }] } })
+        let ck = sess.tree.append(.Some(a1), 6u64, .Checkpoint { oid: "oid-t1", before_id: a0.clone(), note: "original turn prompt" })
+        let t1 = sess.tree.append(.Some(ck.clone()), 7u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "e1", content: [.Text { text: "edited 1" }], is_error: false }] } })
+        let steer = sess.tree.append(.Some(t1), 8u64, .Message { msg: sanguine.core.Message.user_text("mid-turn steer text") })
+        let a2 = sess.tree.append(.Some(steer), 9u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "e2", name: "edit", args_json: "{\"path\":\"y.txt\"}" }] } })
+        let t2 = sess.tree.append(.Some(a2), 10u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "e2", content: [.Text { text: "edited 2" }], is_error: false }] } })
+        sess.active_leaf = .Some(t2)
+        let _ = sess.persist()
+
+        let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {})
+        defer std.sync.Shared.release_mutex(move ckpt_st)
+
+        let (after_sess, msgs) = run_rewind_worker_cmd(
+            move sess,
+            "",
+            .ExecuteRewind { entry_id: ck, oid: "oid-t1", scope: .ConversationOnly, saved_prompt: "" },
+            ckpt_st,
+        )
+
+        // Next request must contain baseline, and neither the turn's prompt, steer, nor tool calls
+        let (req, _) = sanguine.agent.build_request(after_sess.active_branch().view_of(), 64_000u64)
+        let rendered = std.json.encode(req.messages)
+        assert rendered.contains("baseline prompt")
+        assert !rendered.contains("original turn prompt")
+        assert !rendered.contains("mid-turn steer text")
+        assert !rendered.contains("edited 1") && !rendered.contains("edited 2")
+
+        // Apply UiMsgs to AppState -> input line holds the original prompt, NOT the steer!
+        let ui = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+        for m in move msgs {
+            let _ = handle_msg(mut ui, move m)
+        }
+        assert ui.input.text() == "original turn prompt"
+    }
+}
+
+test "a files-only rewind tells the model" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-rewind-files-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_rf", tmp.path(), std.path.join(tmp.path(), "s.jsonl"), spec, lvl, .Auto, "")
+        let _ = sess.sync_context([], 1u64)
+        let before = sess.active_leaf.clone() ?? ""
+        let u1 = sess.tree.append(.Some(before.clone()), 2u64, .Message { msg: sanguine.core.Message.user_text("edit src/lib.blood") })
+        let ck = sess.tree.append(.Some(u1), 3u64, .Checkpoint { oid: "oid-f1", before_id: before, note: "edit src/lib.blood" })
+        let a1 = sess.tree.append(.Some(ck.clone()), 4u64, .Message { msg: sanguine.core.Message.assistant_text("done editing") })
+        sess.active_leaf = .Some(a1)
+        let _ = sess.persist()
+
+        let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {
+            diff_text: "--- a/src/lib.blood\n+++ b/src/lib.blood\n@@ -1 +1 @@\n-new\n+old\n--- a/extra.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-temp\n",
+        })
+        defer std.sync.Shared.release_mutex(move ckpt_st)
+
+        let (after_sess, _) = run_rewind_worker_cmd(
+            move sess,
+            "",
+            .ExecuteRewind { entry_id: ck, oid: "oid-f1", scope: .FilesOnly, saved_prompt: "" },
+            ckpt_st,
+        )
+
+        let (req, _) = sanguine.agent.build_request(after_sess.active_branch().view_of(), 64_000u64)
+        assert !req.messages.is_empty()
+        let last_txt = req.messages[req.messages.len() - 1u64].first_text()
+        assert last_txt.contains("<context-update>")
+        assert last_txt.contains("src/lib.blood")
+        assert last_txt.contains("extra.txt")
+    }
+}
+
+test "worker ExecuteRewind Both restores files moves branch and replays extension_state" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-rewind-both-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_rewind_ext(tmp.path())?
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_rb", tmp.path(), std.path.join(tmp.path(), "s.jsonl"), spec, lvl, .Auto, "")
+        let _ = sess.sync_context([], 1u64)
+        sess.append_extension_state("rstat", "{\"step\":1}", 2u64)
+        let before = sess.active_leaf.clone() ?? ""
+        let u1 = sess.tree.append(.Some(before.clone()), 3u64, .Message { msg: sanguine.core.Message.user_text("step 2 edit") })
+        let ck = sess.tree.append(.Some(u1), 4u64, .Checkpoint { oid: "oid-both", before_id: before, note: "step 2 edit" })
+        sess.active_leaf = .Some(ck.clone())
+        sess.append_extension_state("rstat", "{\"step\":2}", 5u64)
+        let _ = sess.persist()
+
+        let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {})
+        defer std.sync.Shared.release_mutex(move ckpt_st)
+
+        let (after_sess, msgs) = run_rewind_worker_cmd(
+            move sess,
+            tmp.path(),
+            .ExecuteRewind { entry_id: ck, oid: "oid-both", scope: .Both, saved_prompt: "" },
+            ckpt_st,
+        )
+
+        let restores = std.sync.Shared.with_mutex(ckpt_st) { s => s.restore_calls.clone() }
+        assert restores.len() == 1u64 && restores[0].1 == "oid-both"
+        assert after_sess.extension_states_on_branch() == [("rstat", "{\"step\":1}")]
+        assert msgs.any({ m => m is .RewindApplied { scope: .Both, .. } })
+        assert msgs.any({ m => m is .ExtToast { text, .. } && text == "restored:{\"step\":1}" })
+    }
+}
+
+test "worker ExecuteRewind rolls back files active_leaf and restores prompt when file restore or session persist fails" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-rewind-fail-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_rewind_ext(tmp.path())?
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+        // Case 1: CheckpointStore.restore_with_rollback fails -> active_leaf unmoved, no state.restore, RewindFailed sent
+        let sess1 = sanguine.agent.AgentSession.new("s_rf1", tmp.path(), std.path.join(tmp.path(), "s1.jsonl"), spec.clone(), lvl, .Auto, "")
+        let _ = sess1.sync_context([], 1u64)
+        sess1.append_extension_state("rstat", "{\"v\":1}", 2u64)
+        let before1 = sess1.active_leaf.clone() ?? ""
+        let u1 = sess1.tree.append(.Some(before1.clone()), 3u64, .Message { msg: sanguine.core.Message.user_text("bad edit") })
+        let ck1 = sess1.tree.append(.Some(u1), 4u64, .Checkpoint { oid: "oid-fail", before_id: before1, note: "bad edit" })
+        sess1.active_leaf = .Some(ck1.clone())
+        let _ = sess1.persist()
+
+        let ckpt_fail = std.sync.Shared.new_mutex(RewindStubCkptState { fail_restore: true })
+        defer std.sync.Shared.release_mutex(move ckpt_fail)
+
+        let (after1, msgs1) = run_rewind_worker_cmd(
+            move sess1,
+            tmp.path(),
+            .ExecuteRewind { entry_id: ck1.clone(), oid: "oid-fail", scope: .Both, saved_prompt: "keep draft 1" },
+            ckpt_fail,
+        )
+        assert after1.active_leaf == .Some(ck1)
+        assert !msgs1.any({ m => m is .ExtToast { text, .. } && text.starts_with("restored:") })
+        assert msgs1.any({ m => m is .RewindFailed { restore_prompt, .. } && restore_prompt == "keep draft 1" })
+
+        // Case 2: restore_with_rollback succeeds ("safe1"), then sess.persist() fails -> rollback_to_safety("safe1"), active_leaf + tree reverted!
+        let bad_dir = std.path.join(tmp.path(), "blocked")
+        std.sys.Fs.write(bad_dir, b"not-a-directory".to_vec())?
+        let unwritable_path = std.path.join(bad_dir, "sub/s2.jsonl")
+        let sess2 = sanguine.agent.AgentSession.new("s_rf2", tmp.path(), unwritable_path, spec, lvl, .Auto, "")
+        let _ = sess2.sync_context([], 1u64)
+        let before2 = sess2.active_leaf.clone() ?? ""
+        let u2 = sess2.tree.append(.Some(before2.clone()), 2u64, .Message { msg: sanguine.core.Message.user_text("edit 2") })
+        let ck2 = sess2.tree.append(.Some(u2), 3u64, .Checkpoint { oid: "oid-persist-fail", before_id: before2, note: "edit 2" })
+        sess2.active_leaf = .Some(ck2.clone())
+        let orig_len = sess2.tree.len()
+
+        let ckpt_ok = std.sync.Shared.new_mutex(RewindStubCkptState { fail_restore: false })
+        defer std.sync.Shared.release_mutex(move ckpt_ok)
+
+        let (after2, msgs2) = run_rewind_worker_cmd(
+            move sess2,
+            "",
+            .ExecuteRewind { entry_id: ck2.clone(), oid: "oid-persist-fail", scope: .Both, saved_prompt: "keep draft 2" },
+            ckpt_ok,
+        )
+        let rollbacks = std.sync.Shared.with_mutex(ckpt_ok) { s => s.rollback_calls.clone() }
+        assert rollbacks.len() == 1u64 && rollbacks[0].1 == "safe1"
+        assert after2.active_leaf == .Some(ck2)
+        assert after2.tree.len() == orig_len
+        assert msgs2.any({ m => m is .RewindFailed { restore_prompt, .. } && restore_prompt == "keep draft 2" })
+    }
+}

@@ -21,6 +21,8 @@ pub enum EventOutcome {
     SwitchMode { mode: sanguine.core.ExecutionMode }
     SwitchModel { selector: str }
     SwitchBranch { leaf_id: str }
+    PreviewRewind { entry_id: str, oid: str }
+    ConfirmRewind { entry_id: str, oid: str, scope: sanguine.core.RewindScope, saved_prompt: str }
     Approval { id: u64, decision: sanguine.core.ApprovalDecision }
 }
 
@@ -100,6 +102,32 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         }
         .CompactionUpdated { note } => {
             s.last_compaction_note = sanitize_display_text(note)
+            .Redraw
+        }
+        .CheckpointRows { rows } => {
+            s.checkpoint_rows = move rows
+            .Redraw
+        }
+        .RewindDiffLoaded { oid, diff } => {
+            if s.rewind_diff_oid == oid {
+                s.rewind_diff_text = diff
+            }
+            .Redraw
+        }
+        .RewindApplied { scope, transcript, prompt, .. } => {
+            if scope != .FilesOnly {
+                s.replace_transcript(move transcript)
+            }
+            if prompt is .Some(p) && !p.is_empty() {
+                s.take_back(p)
+            }
+            .Redraw
+        }
+        .RewindFailed { message, restore_prompt } => {
+            s.status_notice = "rewind failed: ${sanitize_display_text(message)}"
+            if !restore_prompt.is_empty() {
+                s.take_back(restore_prompt)
+            }
             .Redraw
         }
         .OpenTrustModal { hash, reason } => {
@@ -221,6 +249,57 @@ pub fn handle_terminal_event(
                     }
                     return .None
                 }
+                .Rewind => {
+                    if code == terminal.KEY_ESCAPE {
+                        st.overlay = .None
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_UP {
+                        if st.rewind_picker_idx > 0 {
+                            st.rewind_picker_idx -= 1
+                            let row = st.checkpoint_rows[st.rewind_picker_idx]
+                            st.rewind_diff_oid = row.oid.clone()
+                            st.rewind_diff_text = "loading diff preview..."
+                            return .PreviewRewind { entry_id: row.entry_id.clone(), oid: row.oid.clone() }
+                        }
+                        return .Redraw
+                    }
+                    if code == terminal.KEY_DOWN {
+                        if st.rewind_picker_idx + 1 < st.checkpoint_rows.len() {
+                            st.rewind_picker_idx += 1
+                            let row = st.checkpoint_rows[st.rewind_picker_idx]
+                            st.rewind_diff_oid = row.oid.clone()
+                            st.rewind_diff_text = "loading diff preview..."
+                            return .PreviewRewind { entry_id: row.entry_id.clone(), oid: row.oid.clone() }
+                        }
+                        return .Redraw
+                    }
+                    let chosen_scope: Option<sanguine.core.RewindScope> = if code == '1' {
+                        .Some(.ConversationOnly)
+                    } else if code == '2' {
+                        .Some(.FilesOnly)
+                    } else if code == '3' || code == terminal.KEY_ENTER {
+                        .Some(.Both)
+                    } else {
+                        .None
+                    }
+                    if chosen_scope is .Some(scope) {
+                        st.overlay = .None
+                        if st.rewind_picker_idx < st.checkpoint_rows.len() {
+                            let row = st.checkpoint_rows[st.rewind_picker_idx]
+                            let saved = st.rewind_saved_prompt.clone()
+                            st.rewind_saved_prompt = ""
+                            return .ConfirmRewind {
+                                entry_id: row.entry_id.clone(),
+                                oid: row.oid.clone(),
+                                scope,
+                                saved_prompt: saved,
+                            }
+                        }
+                        return .Redraw
+                    }
+                    return .None
+                }
                 .ModelPicker => {
                     if code == terminal.KEY_ESCAPE {
                         st.overlay = .None
@@ -300,6 +379,12 @@ pub fn handle_terminal_event(
                     let instructions = inst.clone()
                     st.pending_compact = .None
                     return .Compact { instructions }
+                }
+                if st.pending_rewind_preview is .Some(pair) {
+                    let entry_id = pair.0.clone()
+                    let oid = pair.1.clone()
+                    st.pending_rewind_preview = .None
+                    return .PreviewRewind { entry_id, oid }
                 }
                 if st.pending_skill_load is .Some(sname) {
                     let skill_name = sname.clone()

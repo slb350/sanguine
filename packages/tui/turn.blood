@@ -184,7 +184,10 @@ pub fn WorkerCtx.run_compact(
         std.sync.Sink.close(ev_sink)
         let _ = std.tasks.Task.join(move shown)
     }
-    let note = std.sync.Shared.with_mutex(w.sess) { s => s.last_compaction_note.clone() }
+    let (note, ckpts) = std.sync.Shared.with_mutex(w.sess) { s =>
+        (s.last_compaction_note.clone(), build_checkpoint_rows(s))
+    }
+    w.tell(.CheckpointRows { rows: ckpts })
     if !note.is_empty() {
         w.tell(.CompactionUpdated { note })
     }
@@ -224,7 +227,10 @@ pub fn WorkerCtx.run_prompt(
         std.sync.Sink.close(ev_sink)
         let _ = std.tasks.Task.join(move shown)
     }
-    let note = std.sync.Shared.with_mutex(w.sess) { s => s.last_compaction_note.clone() }
+    let (note, ckpts) = std.sync.Shared.with_mutex(w.sess) { s =>
+        (s.last_compaction_note.clone(), build_checkpoint_rows(s))
+    }
+    w.tell(.CheckpointRows { rows: ckpts })
     if !note.is_empty() {
         w.tell(.CompactionUpdated { note })
     }

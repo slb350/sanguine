@@ -26,6 +26,8 @@ pub enum WorkerCmd {
     SwitchMode { mode: sanguine.core.ExecutionMode }
     SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel }
     SwitchBranch { leaf_id: str }
+    PreviewRewind { entry_id: str, oid: str }
+    ExecuteRewind { entry_id: str, oid: str, scope: sanguine.core.RewindScope, saved_prompt: str }
     Reload
     Compact { instructions: str }
     LoadSkill { name: str }
@@ -279,6 +281,7 @@ priv fn WorkerCtx.handle(w: WorkerCtx, ask: Ask) -> u64 needs {
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
     sanguine.auth.AuthResolver,
+    sanguine.core.CheckpointStore,
 } {
     let now = esc_presses(w.jobs)
     match ask.cmd {
@@ -299,6 +302,7 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
     std.sys.Clock,
     std.tasks.Tasks,
     sanguine.curl.CurlSys,
+    sanguine.core.CheckpointStore,
 } {
     match cmd {
         // `worker_loop` and `handle` deal with these.
@@ -324,14 +328,19 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
         }
         .SwitchBranch { leaf_id } => {
             let ts = sanguine.core.wall_ms()
-            let (rows, states) = std.sync.Shared.with_mutex(w.sess) { mut s =>
+            let (rows, ckpts, states) = std.sync.Shared.with_mutex(w.sess) { mut s =>
                 let _ = s.select_branch(leaf_id, ts)
                 let _ = s.persist()
-                (sanguine.agent.build_tree_rows(s), s.extension_states_on_branch())
+                (sanguine.agent.build_tree_rows(s), build_checkpoint_rows(s), s.extension_states_on_branch())
             }
             std.sync.Shared.with_mutex(w.ext) { mut h => h.replay_state(states.view_of(), .Some(tok)) }
             w.tell(.AgentEv { ev: .TreeUpdate { rows } })
+            w.tell(.CheckpointRows { rows: ckpts })
             w.notice("switched branch to $leaf_id")
+        }
+        .PreviewRewind { oid, .. } => w.preview_rewind(oid)
+        .ExecuteRewind { entry_id, oid, scope, saved_prompt } => {
+            w.execute_rewind(entry_id, oid, scope, saved_prompt, tok)
         }
         .LoadSkill { name } => w.load_skill(name)
     }
