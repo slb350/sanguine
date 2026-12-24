@@ -70,7 +70,7 @@ pub fn AppState.take_back_with_images(
 ) {
     if s.input.text().is_empty() && s.pending_images.is_empty() {
         if !text.is_empty() {
-            let _ = s.input.paste(text)
+            put_in_prompt(mut s, text)
         }
         for img in images {
             s.pending_images.push(img.clone())

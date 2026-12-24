@@ -225,12 +225,18 @@ pub fn handle_terminal_event(
             let off = span.off.to_u64()
             let end = off + span.len.to_u64()
             if end <= raw_rx.len {
-                let raw_txt = std.text.from_utf8_lossy(raw_rx[off..end])
-                let clean = sanitize_display_text(raw_txt)
-                let _ = st.input.paste(clean)
+                put_in_prompt(mut st, std.text.from_utf8_lossy(raw_rx[off..end]))
                 st.refocus_prompt = true
                 note_typing(mut st)
             }
+            .Redraw
+        }
+        .Unknown { span } => {
+            let off = span.off.to_u64()
+            let end = off + span.len.to_u64()
+            // The library drops a paste that is too long or has a Ctrl+C in it, and only the marker at its end says that there was one.
+            if end > raw_rx.len || !std.bytes.ends_with(raw_rx[off..end], b"\x1b[201~") { return .None }
+            st.notify("the paste was dropped: it can have at most 1 MiB, and no Ctrl+C character", .Warning)
             .Redraw
         }
         .Key { code: typed, mods, kind, key, us_key } => {
@@ -351,7 +357,7 @@ pub fn handle_terminal_event(
                             let (saved_p, saved_imgs): (str, Vec<sanguine.core.ContentBlock>) = if scope == .FilesOnly {
                                 ("", [])
                             } else {
-                                let draft_txt = st.input.text()
+                                let draft_txt = with_pastes(st, st.input.text())
                                 st.input.clear()
                                 let draft_imgs = std.mem.take(mut st.pending_images)
                                 st.rewind_saved_prompt = draft_txt.clone()
@@ -446,7 +452,7 @@ pub fn handle_terminal_event(
                 if st.pastes_in_flight > 0u64 && !is_slash_command_candidate(txt.trim()) {
                     // One prompt waits for the image. The next stays in the input line.
                     if st.held_submit is .None {
-                        st.held_submit = .Some((txt, as_followup))
+                        st.held_submit = .Some((with_pastes(st, txt.trim()), as_followup))
                         st.input.clear()
                     }
                     st.notify("waiting for clipboard image before sending...")

@@ -66,11 +66,11 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
 - **Result:**
   - `{"action": "continue"}`
   - `{"action": "deny", "reason": "..."}` (`tool_call`, `tool_result`, `pre_request`, and `pre_compact` veto)
-  - `{"action": "rewrite_args", "args_json": "{...}"}` (`tool_call` only; `args_json` is a JSON-encoded object string)
+  - `{"action": "rewrite_args", "args_json": "{...}"}` (`tool_call` only; `args_json` is a JSON-encoded object string that gives no key twice, or the call is refused). The user sees these arguments, and the session file keeps them in plain text, so don't put a secret in them.
   - `{"action": "replace_output", "text": "..."}` (`tool_result` only; replaces model-visible output, clears `diff_preview`, and feeds the updated `output` into any downstream `tool_result` hooks)
   - `{"action": "compact_hints", "pinned_items": ["..."], "guidance": "..."}` (`pre_compact` only; aliases `"pin"` and `"hints"` are also accepted; `pinned_items` and `guidance` are merged across subscribing extensions and injected verbatim into Tier 1 extraction and the surviving compaction briefing)
 
-A tool call whose arguments give a key twice, at any depth, is refused before the hooks see it, so what a `tool_call` hook reads is what the tool gets.
+A tool call whose arguments give a key twice, at any depth, or two parameters that differ only in capitals, is refused before the hooks see it. Arguments that a hook rewrites are checked after the last hook, and the call is refused in the same way. So a `tool_call` hook reads the parameters that the tool gets, unless a later hook rewrites them: it is not asked again. Extensions are asked in the order of their folder names within each directory, so give one that guards calls a name that comes last.
 
 Only `tool_call`, `tool_result`, `pre_request`, and `pre_compact` are awaited sequentially and can deny or influence execution (`tool_call` -> `rewrite_args`, `tool_result` -> `replace_output`, `pre_compact` -> `compact_hints` / `deny`; a `fail_closed` `tool_result` deny or failure withholds raw output and `diff_preview` from the model and stores no artifact). For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
 
@@ -81,7 +81,7 @@ Only `tool_call`, `tool_result`, `pre_request`, and `pre_compact` are awaited se
 A tool registered after the session's first request, for example by `/reload`, is announced to the model in a message and arrives here like any other call. Tools listed in `parallel_safe_tools` in `extension.toml` that declare `"mutating": false` may run concurrently with other parallel-safe tools in waves of up to 16 calls; each extension uses its own connection lock so parallel calls across extensions never serialize on the host mutex.
 
 ### `$/cancelRequest`
-A notification, sent when the user presses `Esc` during `tool.call`, `command.run`, `ui.event`, or a `tool_call`, `tool_result`, or `pre_request` hook, or quits during one of those. Other hooks only report something, so they run to their end, and Sanguine stops waiting for them. A call that the extension hasn't started to receive is withdrawn without one.
+A notification, sent when the user presses `Esc` during `tool.call`, `command.run`, `ui.event`, or a `tool_call`, `tool_result`, `pre_request`, or `pre_compact` hook, or quits during one of those. Other hooks only report something, so they run to their end, and Sanguine stops waiting for them. A call that the extension hasn't started to receive is withdrawn without one.
 - **Params:** `{"id": <id of the request to stop>}`
 
 Stop the work if you can, and answer the request either way. The content of that reply is ignored, but until it arrives, `host.steer` and `host.follow_up` prompts are held back. They are dropped with a toast if that reply comes next or the call's `timeout_ms` runs out, and run if a reply to a later request comes first. An extension that is still busy with a cancelled call may miss the deadline of the next one once before it is stopped.
@@ -109,7 +109,7 @@ Extensions may emit notifications *at any time* (including mid-request during `i
 - **`ui.set_widget`:** `{"slot": "status_item" | "above_input" | "below_transcript" | "modal" | "tool_renderer", "node": <WidgetNode | null>}` *(passing `null` clears the slot)*. Updates appear immediately, even during `tool.call`. A `tool_renderer` widget is shown while a tool runs and removed when it ends.
 - **`ui.toast`:** `{"text": "..."}`
 - **`session.append_state`:** `{"state_json": "..."}` *(persisted on the active `.jsonl` branch, including state sent while handling `session_end`)*
-- **`host.steer` / `host.follow_up`:** `{"text": "..."}`. Sent while no turn is running, each one starts a turn of its own, in order.
+- **`host.steer` / `host.follow_up`:** `{"text": "..."}`. Sent while nothing is running, each one starts a turn of its own, in order. During a turn or `/compact`, a follow-up waits for a turn of its own, and a steer goes into the next request with all the others that wait. From `turn_start`, `context_build`, `pre_compact`, `post_compact` and `pre_request` that is the request being prepared. A steer from `post_request` or `turn_end` after the last reply of a turn starts another turn, so an extension that sends one every time never stops.
 
 ---
 

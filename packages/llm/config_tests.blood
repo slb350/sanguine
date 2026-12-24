@@ -80,6 +80,8 @@ test "an error does not repeat what may be a key" {
         let why = config_error(src)
         assert why.contains(place) && !why.contains("sk-1")
     }
+    // A name that nobody would take for a key helps to find the line.
+    for name in ["tier3_pct", "defaultModel"] { assert config_error("${name} = 1\n").contains("`${name}`") }
 }
 
 test "base_url has to be a web address, and one that is not is named without what it says" {

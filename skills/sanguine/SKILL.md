@@ -57,7 +57,7 @@ Run:
 3. Sanguine indexes ONLY `name`, `description`, and `path` on Turn 1; full bodies load on demand via `load_skill` or `/skill:<name>`.
 
 ## Adding Lazy MCP Servers (including CUA)
-- Add servers under `mcpServers` in `~/.sanguine/mcp.json`: stdio with `command`, `args`, `env`, and `cwd`, or Streamable HTTP with `url`, `headers`, `bearerEnv`, and `oauthProvider`. Both take `timeoutMs`, and `"eager": true` connects at startup.
+- Add servers under `mcpServers` in `~/.sanguine/mcp.json`: stdio with `command`, `args`, `env`, and `cwd`, or Streamable HTTP with `url`, `headers`, `bearerEnv`, and `oauthProvider`. Both take `timeoutMs`, and `"eager": true` connects at startup. A stdio server gets at least 5 seconds to start, even if `timeoutMs` is shorter.
 - For `"oauthProvider": "<name>"`, list the server's host in `allowed_hosts` under `[oauth.<name>]` in `config.toml`. Tokens are not sent to any other host, except to a server on this computer.
 - After a call to a server has failed, `mcp_enable` connects to it again.
 - MCP servers remain lazy (zero schemas injected on Turn 1) until discovered via `mcp_search` and connected via `mcp_enable`.
@@ -80,7 +80,7 @@ Set these in `~/.sanguine/config.toml`; they apply the next time Sanguine starts
 preset = "auto"        # auto (follows the terminal), crimson, crimson-light, neutral
 accent = "#ff3355"     # any of the keys below, as #rrggbb or #rgb
 ```
-Keys: `background`, `surface`, `selected`, `text`, `muted`, `faint`, `accent`, `highlight`, `success`, `warning`, `error`, `border`. An unknown key or a wrong value, here or anywhere else in the file, stops Sanguine from starting, with a message that names it.
+Keys: `background`, `surface`, `selected`, `text`, `muted`, `faint`, `accent`, `highlight`, `success`, `warning`, `error`, `border`. An unknown key or a wrong value, here or anywhere else in the file, stops Sanguine from starting, with a message that says where it is. A `decision_model` that doesn't exist only gives a warning. `sanguine doctor` reports either with exit code 1.
 
 ## Built-In Interactive Power Commands
 - `/theme [name]` — switch preset for this run, or show the current one
@@ -88,3 +88,4 @@ Keys: `background`, `surface`, `selected`, `text`, `muted`, `faint`, `accent`, `
 - `/compact [instructions]` — manual Tier 1 + Tier 2 reversible compaction (automatic Tier 0 masking runs at 55% `n_ctx` and Tier 1/2 at 75%; after compaction, `recall_session` searches or expands earlier turns)
 - `/rewind [node_id]` — live unified diff preview and transactional rollback (`[1]` Conversation, `[2]` Files, `[3/Enter]` Both) backed by byte-exact shadow-git snapshots (or non-git per-file backups)
 - `Ctrl+V` / `/paste` and `/clear-images` — macOS clipboard PNG/TIFF image paste into multimodal user turns (including mid-turn steers and follow-ups)
+- Pasted text of several lines shows in the prompt as a mark such as `[paste #1, 12 lines]`, and the model gets the text. Deleting the mark leaves the paste out, and changing it makes it ordinary text.

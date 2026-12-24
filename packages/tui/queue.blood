@@ -56,6 +56,9 @@ priv fn is_slash_command_candidate(trimmed: str) -> bool {
     first_end > 1
 }
 
+/// The name that comes after the first `at` bytes of a command.
+priv fn name_after(s: AppState, cmd: str, at: u64) -> str { with_pastes(s, cmd[at..cmd.len()].clone()).trim() }
+
 pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     s.pending_quit = false
     s.pending_unknown_slash = false
@@ -90,7 +93,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
             s.notify("no checkpoints yet (recorded automatically before the first file mutation in a turn)")
             return true
         }
-        let arg = if cmd.len() > 7 { cmd[7..cmd.len()].trim() } else { "" }
+        let arg = name_after(s, cmd, 7)
         let idx: u64 = 0u64
         if !arg.is_empty() {
             let found: Option<u64> = for i in 0..s.checkpoint_rows.len() {
@@ -123,18 +126,19 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/model" || cmd.starts_with("/model ") {
-        let q = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        let q = name_after(s, cmd, 6)
         s.filtered_models = filter_models_fuzzy(s.all_models.view_of(), q)
         s.model_picker_idx = 0
         s.overlay = .ModelPicker
         return true
     }
     if cmd == "/theme" || cmd.starts_with("/theme ") {
-        s.pick_theme(if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" })
+        let name = name_after(s, cmd, 6)
+        s.pick_theme(name)
         return true
     }
     if cmd == "/mode" || cmd.starts_with("/mode ") {
-        let arg = if cmd.len() > 5 { cmd[5..cmd.len()].trim() } else { "" }
+        let arg = name_after(s, cmd, 5)
         if arg.is_empty() {
             s.notify("current mode: ${s.mode.label()} (use /mode auto|sdd|manual)")
             return true
@@ -157,7 +161,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
             s.notify("finish or cancel (Esc) the active turn first", .Warning)
             return true
         }
-        let inst = if cmd.len() > 8 { cmd[8..cmd.len()].trim() } else { "" }
+        let inst = with_pastes(s, cmd[8..cmd.len()].trim())
         s.pending_compact = .Some(inst)
         s.notify("compacting session...")
         return true
@@ -190,7 +194,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd.starts_with("/skill:") {
-        let name = cmd[7..cmd.len()].trim()
+        let name = name_after(s, cmd, 7)
         if name.is_empty() {
             s.notify("usage: /skill:<name>", .Warning)
         } else {
@@ -200,7 +204,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/skill" || cmd.starts_with("/skill ") {
-        let name = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
+        let name = name_after(s, cmd, 6)
         if name.is_empty() {
             s.notify("usage: /skill:<name>", .Warning)
         } else {
@@ -220,7 +224,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         cmd.len()
     }
     let head = cmd[0..sp_idx]
-    let tail = if sp_idx < cmd.len() { cmd[sp_idx..cmd.len()].trim() } else { "" }
+    let tail = with_pastes(s, cmd[sp_idx..cmd.len()].trim())
     for ec in s.ext_commands {
         if ec == head {
             s.pending_ext_command = .Some((head.clone(), tail))
@@ -245,24 +249,30 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
         }
         return .SlashHandled
     }
+    let full = with_pastes(s, trimmed)
+    send_prompt(mut s, full, as_followup)
+}
+
+/// Sends a prompt that has the text of its pastes in it. That may begin with a `/`, and is still not a command.
+priv fn send_prompt(mut s: AppState, move text: str, as_followup: bool) -> InputSubmitAction {
     // What comes of it is at the end.
     s.scroll_top = .None
     let images = std.mem.take(mut s.pending_images)
     if !images.is_empty() && !s.model_supports_images {
         s.notify("${s.pinned_model} does not declare image input support; sending text placeholder instead", .Warning)
     }
-    let shown = format_prompt_transcript(trimmed, images.view_of())
+    let shown = format_prompt_transcript(text, images.view_of())
     if s.busy {
-        s.queue_prompt(QueuedLine { text: trimmed.clone(), shown, steer: !as_followup })
+        s.queue_prompt(QueuedLine { text: text.clone(), shown, steer: !as_followup })
         return if as_followup {
-            .QueueFollowUp { text: trimmed, images: move images }
+            .QueueFollowUp { text, images: move images }
         } else {
-            .QueueSteer { text: trimmed, images: move images }
+            .QueueSteer { text, images: move images }
         }
     }
     s.push_transcript_line("user", shown)
-    s.sent = .Some(trimmed.clone())
-    .StartTurn { text: trimmed, images: move images }
+    s.sent = .Some(text.clone())
+    .StartTurn { text, images: move images }
 }
 
 priv fn AppState.queue_prompt(mut s: AppState, move q: QueuedLine) {
@@ -349,7 +359,7 @@ pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
     if s.held_submit is .Some((held_txt, _)) {
         let restored = held_txt.clone()
         s.held_submit = .None
-        if s.input.text().is_empty() { let _ = s.input.paste(restored) } else { s.take_back_with_images(restored, []) }
+        if s.input.text().is_empty() { put_in_prompt(mut s, restored) } else { s.take_back_with_images(restored, []) }
         s.notify("cancelled pending send")
         return .Empty
     }
@@ -370,7 +380,8 @@ pub fn drain_held_submit(mut st: AppState) -> EventOutcome {
         return .None
     }
     st.held_submit = .None
-    let act = submit_input(mut st, held_txt, as_followup)
+    st.status_notice = ""
+    let act = send_prompt(mut st, held_txt, as_followup)
     match move act {
         .StartTurn { text, images } => .StartTurn { text, images }
         .QueueSteer { text, images } => .QueueSteer { text, images }

@@ -20,23 +20,25 @@ Transcript and sessions:
 
 - Unfolded tool output is what the model got. It used to end after 360 bytes, before the line that says why a command failed. What a command printed shows as a terminal has it in the end, without window titles and overwritten text such as a progress bar.
 - In fullscreen, a streaming reply scrolls with the rest of the transcript. It used to show only its last 8 rows. `Ctrl+O`, `Ctrl+F` and a new window width keep the place you scrolled to, and sending a prompt goes to the end.
-- Prompts sent during a turn wait above the input, steers first, until the model gets them. Every steer now goes into the next request, the first one of a turn included, and follow-ups keep their order when a turn fails.
-- The text of a reply that broke off, after `Esc` or a lost connection, stays in the session, so the model knows what it had said.
+- Prompts sent during a turn wait above the input, steers first, until the model gets them. Every steer now goes into the next request, the first one of a turn included. Steers that waited when a turn failed or while `/compact` ran go into the next turn together, follow-ups keep their order, and `Esc` gives back in order what was not sent.
+- The text of a reply that broke off, after `Esc`, a lost connection or a context overflow that a compaction did not solve, stays in the session, so the model knows what it had said.
 - A resumed session shows its tool calls, diffs and whole replies, and its use of the context window from the start. A call that never finished says so. Inline, `--continue`, `/tree` and `/rewind` show the last exchange.
 - `/tree` rows for tool messages name the tools called or show the first line returned. They were blank.
 - With follow-ups waiting, each turn goes to the scrollback when it ends, not all of them after the last.
 
 Command line:
 
-- `-p` separates the replies of different steps with a blank line, sends warnings to stderr, and exits with 1 when the model refuses or sends nothing.
-- `sanguine doctor` exits with 1 when the config can't be used.
+- `-p` separates the replies of different steps with a blank line and sends warnings to stderr, each one once. It exits with 1 when the model refuses, and when it ends without a reply and no tool call worked. If one did, it exits with 0 and says on stderr that there was no reply.
+- `sanguine doctor` exits with 1 when the config can't be used or names a model that doesn't exist.
 
 Fixed:
 
-- A paste that was still arriving when a turn ended lost its first part, and each remaining line went to the model as a prompt of its own. The terminal now stays open from one turn to the next (`packages/tui/screen_loop.blood`).
+- Pasted text lost its line breaks and tabs before it reached the model. Several lines now stand in the prompt as a mark such as `[paste #1, 12 lines]`, and the model gets them as they were copied, without escape sequences and control characters. A prompt that comes back, after `Esc` or with `/rewind`, keeps its line breaks too (`packages/tui/pastes.blood`).
+- A paste that was still arriving when a turn ended, that took longer than five seconds, or that came together with `Ctrl+F` lost its first part, and each remaining line went to the model as a prompt of its own. The terminal now stays open from one turn to the next, a switch between inline and fullscreen waits for the end of the paste, and a paste may stall for 30 seconds (`packages/tui/screen_loop.blood`).
+- A paste of more than 1 MiB vanished without a word. A warning now says that it was dropped.
 - Inline, the first frame after each turn moved up 15 rows before clearing, which wiped most of the turn just printed and, at startup, the shell output above the prompt.
 - A letter typed for the prompt could answer an approval or trust question, even one that was not on the screen yet. Letters count only when half a second has passed since the question was drawn and since the last typing.
-- A tool call whose arguments give a key twice is refused. An extension that guards commands could check one value while the tool used the other.
+- A tool call whose arguments give a key twice is refused, also when an extension rewrote them. Two parameters that differ only in capitals count as the same key. An extension that guards commands could check one value while the tool used the other.
 - An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
 - Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
 - Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay.
@@ -47,10 +49,20 @@ Fixed:
 - `Ctrl` shortcuts work on keyboard layouts without Latin letters, in terminals with the Kitty keyboard protocol.
 - Tool output no longer replaces the notice line.
 - The `/rewind` preview and the diff of an edit were empty for files that are not UTF-8.
-- `grep` on a single file left out its name.
+- `grep` and `find` on a single file left out its name. `grep` also said `(no matches)` for files that it had skipped. It now searches files that are not UTF-8, refuses a single file that is binary or over 2 MiB, and names the files that it left out of a folder because they are too large or unreadable.
+- A first prompt that took up more than 75% of the context window was shortened before the model had read it. An automatic compaction now leaves alone what the model has not answered, and a briefing keeps both ends of a long prompt.
+- A steer that an extension sends from `pre_compact`, `post_compact` or `pre_request` goes into the request being prepared. It used to start a turn of its own, and one sent from every `pre_request` never let the session stop.
+- `/rewind` gives back all the prompts that the turn began with. It gave back only the first.
+- A prompt stopped with `Esc` or by quitting while a `turn_start` hook runs no longer goes into the session. `Esc` puts it back into the input line.
+- After a context overflow in the middle of a reply, the new reply is set apart from the first one. It went on in the same line, even inside a code block.
+- When a reply broke off, the transcript showed a raw `TransportError` value. It now says what happened in a sentence.
 - A prompt that an extension queued during `/compact` was lost, and `/compact` reported a failure when there was nothing to compact.
-- An unknown setting in `config.toml`, a value of the wrong kind, or a model name that no model can have is an error that names it. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
+- An unknown setting in `config.toml`, a value of the wrong kind, a `base_url` that is no http or https address, or a model name that no model can have is an error that says where it is, without repeating what may be an API key. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
 - `sanguine doctor` and `sanguine interop inspect` printed escape codes from the files they read to the terminal, which let a repository hide its own entries.
+- `sanguine models refresh` printed the program that `api_key_cmd` names, which is the key itself if somebody put it there. A missing key now comes with the reason, such as the exit code of `api_key_cmd`.
+- `sanguine interop inspect` shows only the host of an MCP address, since some services put the key in the path. A key variable written as `${NAME}` in `pi`'s `models.json` is found.
+- `sanguine interop import` gave the same message for a missing source and a refused target. It now says what was in the way.
+- A stdio MCP server gets at least 5 seconds to start, even if `timeoutMs` is shorter.
 
 ## v0.4.0-m3b (2026-12-23)
 

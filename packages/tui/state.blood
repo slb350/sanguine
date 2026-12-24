@@ -152,6 +152,8 @@ pub struct AppState {
     pub pending_paste_image: bool = false
     pub pastes_in_flight: u64 = 0
     pub held_submit: Option<(str, bool)> = .None
+    /// The mark that the prompt shows for each paste of several lines, and the text of the paste. They stay for the whole run, because a prompt can come back long after it was sent.
+    pub paste_marks: Vec<(str, str)> = []
     pub pending_images: Vec<sanguine.core.ContentBlock> = []
     pub model_supports_images: bool = true
     pub pending_skill_load: Option<str> = .None

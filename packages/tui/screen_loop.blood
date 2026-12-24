@@ -7,6 +7,8 @@ priv const REDRAW_NS: u64 = 16_000_000
 priv const NS_PER_MS: u64 = 1_000_000
 /// How long a terminal gets to say what its background is.
 priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
+/// How long a paste may stall. There is a limit because a paste whose end got lost would swallow every key.
+priv const PASTE_WAIT_NS: u64 = 30_000_000_000
 
 /// Why a screen ended.
 @derive(Copy, Eq, Show)
@@ -111,6 +113,16 @@ priv fn run_screen(
     if terminal.Host.close(move h) == 0 { end } else { .Lost }
 }
 
+/// Decodes what `poll_host` has read. The library gives a paste five seconds from its start. A long one over a slow connection takes more, and the rest of it would be typed, with an Enter after every line, so the time starts over whenever some of it arrives.
+priv fn take_input(mut rt: tui.Runtime<UiMsg>, now: u64, mut events: Vec<terminal.Event>) {
+    let arrived = rt.rx.len() > rt.keys.observed
+    rt.step_host_bytes(b"", false, now, mut events)
+    if arrived && rt.keys.cursor.mode is .Paste { body, seen, .. } {
+        rt.keys.deadline = now + PASTE_WAIT_NS
+        rt.keys.cursor.mode = .Paste { body, deadline: rt.keys.deadline, seen }
+    }
+}
+
 priv fn handle_screen(
     mut rt: tui.Runtime<UiMsg>,
     mut st: AppState,
@@ -141,8 +153,9 @@ priv fn handle_screen(
             // A turn that has ended goes to the scrollback before the next message can replace it.
             more = handled == MESSAGES_A_FRAME || st.turn_ended
         }
-        // Checked here so that keys that came together with Ctrl+F have been handled.
-        if st.fullscreen != fullscreen { return .Switched }
+        // Checked here so that keys that came together with Ctrl+F have been handled. While there is a deadline, a paste or a key has not come to its end, and the next screen would take the rest of it for something else.
+        let leaving = st.fullscreen != fullscreen
+        if leaving && rt.keys.deadline == 0 { return .Switched }
         if !h.is_tty() || !h.apply(mut rt.modes) { return .Lost }
         if !st.look_reported && !st.look_overdue && h.now() >= give_up {
             st.look_overdue = true
@@ -152,7 +165,8 @@ priv fn handle_screen(
         }
         // 0 is no deadline.
         let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }
-        if rt.is_dirty() || st.turn_ended {
+        // A frame would be laid out for the next screen, and a finished turn would be lost with this one.
+        if !leaving && (rt.is_dirty() || st.turn_ended) {
             fit_region(mut rt, inline_rows, h.size())
             if !show_frame(mut rt, mut st, mut last, mut h) { return .Lost }
             if rt.is_dirty() { next = h.now() + REDRAW_NS }
@@ -164,7 +178,7 @@ priv fn handle_screen(
         let now = h.now()
         st.now_ms = now / NS_PER_MS
         events.clear()
-        rt.step_host_bytes(b"", false, now, mut events)
+        take_input(mut rt, now, mut events)
         h.sync_input_deadline(rt.keys.deadline)
         for ev in events {
             if rt.layout_dirty {

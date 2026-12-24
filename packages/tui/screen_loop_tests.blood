@@ -7,6 +7,8 @@ priv enum AtTerminal {
     Tell { msgs: Vec<UiMsg> }
     /// Until the program has written this since the step before.
     See { text: str }
+    /// So that what comes next is not read together with what came before.
+    Pause { ms: u64 }
     /// The window gets this many columns and rows, and the program is told so or has to look.
     Size { cols: u16, rows: u16, told: bool = true }
 }
@@ -48,6 +50,7 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
     let at: u64 = 0
     let from: u64 = 0
     let give_up = std.sys.Clock.now() + PATIENCE_NS
+    let since = std.sys.Clock.now()
     while !done.is_cancelled() {
         if std.os.term_poll(user, std.os.POLLIN, 10) == 1 {
             let n: i64 = (try std.os.Libc.read(user, mut chunk)).ok() ?? 0i64
@@ -57,6 +60,7 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
         if at == steps.len() { continue }
         let waits = match steps[at] {
             .See { text } => !std.text.from_utf8_lossy(seen.view_of()[from..seen.len()]).contains(text)
+            .Pause { ms } => std.sys.Clock.now() < since + ms * 1_000_000
             _ => false
         }
         // Whatever a step waited for in vain, the test finds missing at the end.
@@ -67,13 +71,14 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
                 for msg in msgs { let _ = ui.send(msg.clone()) }
                 waker.wake()
             }
-            .See { .. } => {}
+            .See { .. } | .Pause { .. } => {}
             .Size { cols, rows, told } => {
                 let _ = try set_size(user, cols, rows)
                 if told { let _ = try std.os.Libc.write(user, std.bytes.of_str("\u{1b}[48;${rows};${cols};0;0t").view_of()) }
             }
         }
         from = seen.len()
+        since = std.sys.Clock.now()
         at += 1
     }
     std.text.from_utf8_lossy(seen.view_of())
@@ -119,10 +124,9 @@ test "a paste that is still arriving when a turn ends stays one paste" {
         let (end, seen) = shown_on_pty(mut st, [
             .See { text: "Ask" }, .Type { text: "\u{1b}[200~do not run this:\n" },
             .Tell { msgs: [.SystemLine { text: "the whole answer" }, .WorkerIdle] }, .See { text: "the whole answer" },
-            .Type { text: "delete everything\nlast line\u{1b}[201~" }, .See { text: "last line" }, .Type { text: "\u{3}" },
+            .Type { text: "delete everything\nlast line\u{1b}[201~" }, .See { text: "[paste #1, 3 lines]" }, .Type { text: "\u{3}" },
         ])?
-        assert end == .Quit
-        assert st.input.text().contains("do not run this:") && st.input.text().contains("delete everything") && st.input.text().contains("last line")
+        assert end == .Quit && with_pastes(st, st.input.text()) == "do not run this:\ndelete everything\nlast line"
         assert count_of(seen, "\u{1b}[?2004h") == 1
     }
 }
@@ -154,6 +158,40 @@ test "keys that come together with Ctrl+F are kept" {
             let (end, _) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{6}abc" }])?
             assert end == .Switched && st.fullscreen != fullscreen && st.input.text() == "abc"
         }
+    }
+}
+
+test "a switch between inline and fullscreen waits for the end of a paste" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for fullscreen in [false, true] {
+            for switch_key in ["\u{6}", "/fullscreen\r"] {
+                let st = layout_state(fullscreen)
+                let (end, _) = shown_on_pty(mut st, [
+                    .See { text: "Ask" }, .Type { text: "${switch_key}\u{1b}[200~one\r" }, .Pause { ms: 100 },
+                    .Tell { msgs: [.SystemLine { text: "the whole answer" }, .WorkerIdle] }, .Pause { ms: 100 }, .Type { text: "two\rthree\u{1b}[201~" },
+                ])?
+                assert end == .Switched && st.fullscreen != fullscreen
+                assert with_pastes(st, st.input.text()) == "one\ntwo\nthree" && st.sent is .None
+                // What is written to the fullscreen that is about to close never gets to the scrollback.
+                assert !fullscreen || st.flushed_transcript_count == 0
+            }
+        }
+    }
+}
+
+test "a paste may take long and stall for a while, but not for ever" {
+    for (gap, whole) in [(20_000_000_000u64, true), (40_000_000_000u64, false)] {
+        let rt = runtime(false)
+        let events: Vec<terminal.Event> = []
+        let now: u64 = 1
+        for piece in ["\u{1b}[200~one\r", "two\r", "three\r", "\u{1b}[201~"] {
+            // A message in between wakes the loop too, and is no sign that the paste goes on.
+            take_input(mut rt, now + gap / 2, mut events)
+            now += gap
+            rt.rx.push_str(piece)
+            take_input(mut rt, now, mut events)
+        }
+        assert (events.len() == 1 && events[0] is .Paste { .. }) == whole
     }
 }
 
