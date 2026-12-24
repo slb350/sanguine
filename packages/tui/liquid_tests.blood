@@ -1,0 +1,288 @@
+namespace sanguine.tui
+
+/// The code points of the lowest and the highest block of the line.
+priv const LOWEST: u32 = 0x2581
+priv const HIGHEST: u32 = 0x2588
+
+/// A state that uses `pct` percent of its context of 64k tokens.
+priv fn liquid_state(fullscreen: bool, pct: u64) -> AppState {
+    let st = layout_state(fullscreen)
+    st.use_context(pct)
+    st
+}
+
+priv fn AppState.use_context(mut st: AppState, pct: u64) { st.budget.total_tokens = st.budget.n_ctx * pct / 100 }
+
+/// Draws `frames` frames of `st` on `app`, one every 80 ms.
+priv fn draw_frames(mut app: tui.TestApp<UiMsg>, mut st: AppState, frames: u64) {
+    for _ in 0..frames {
+        app.tick(STEP_NS)
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    }
+}
+
+/// `st` on a new screen after `frames` frames.
+priv fn screen_of(mut st: AppState, frames: u64, cols: u16 = 100u16, rows: u16 = 16u16) -> tui.TestApp<UiMsg> {
+    let app = tui.TestApp.new<UiMsg>(cols, rows)
+    draw_frames(mut app, mut st, frames)
+    app
+}
+
+/// The row above the prompt. `/theme` and questions have rows of their own above it, so the status line says where it is.
+priv fn line_row(app: tui.TestApp<UiMsg>) -> u64 { row_of(app.text(), "glm-5.4") - 2 }
+
+priv fn line_of(app: tui.TestApp<UiMsg>) -> Vec<std.text.Char> { [c for c in app.row(line_row(app)).chars()] }
+
+test "an idle screen has nothing left to draw, not even ten seconds later" {
+    let st = liquid_state(false, 46)
+    let app = screen_of(mut st, 1)
+    assert st.liquid.next_at() == 0
+    app.tick(10_000_000_000)
+    assert app.draw { mut v => draw_frame(mut st, mut v) } == 0
+}
+
+test "the line has a block in every column up to ten before the edge, or a quarter of a narrow window" {
+    for (cols, spare) in [(100u16, 10u64), (20u16, 5u64)] {
+        let st = liquid_state(false, 0)
+        st.busy = true
+        let line = line_of(screen_of(mut st, 20, cols))
+        assert (cols, line.len()) == (cols, cols.to_u64() - spare) && line.all({ c => c >= LOWEST && c <= HIGHEST })
+    }
+}
+
+test "a frame that is not due yet, or a second pass at the same time, changes nothing" {
+    let st = liquid_state(false, 18)
+    let app = screen_of(mut st, 1)
+    // The tide and the level are both on their way.
+    st.busy = true
+    st.use_context(48)
+    draw_frames(mut app, mut st, 5)
+    let was = st.liquid
+    app.tick(STEP_NS / 2)
+    for _ in 0..2u64 {
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        assert st.liquid == was
+    }
+    draw_frames(mut app, mut st, 1)
+    assert st.liquid != was
+}
+
+test "the wave never jumps, also when its loop starts over" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    let app = screen_of(mut st, 25, 200u16)
+    assert st.liquid.tide.x == 1.0
+    let was = [st.liquid.height_at(col, 200) for col in 0..200u64]
+    let highest: u64 = 0
+    for _ in 0..110u64 {
+        draw_frames(mut app, mut st, 1)
+        let heights = [st.liquid.height_at(col, 200) for col in 0..200u64]
+        assert heights != was && heights[189] == 1 && heights[190] == 0
+        for col in 0..190u64 {
+            assert heights[col] <= was[col] + 1 && was[col] <= heights[col] + 1
+            highest = std.num.max<u64>(highest, heights[col])
+        }
+        was = heights
+    }
+    assert highest >= 5
+}
+
+test "while an approval waits the line is flat and still, and then the waves come back" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    ask_bash(mut st, "{}")
+    let app = screen_of(mut st, 26)
+    assert line_of(app).len() == 90 && line_of(app).all({ c => c == LOWEST }) && st.liquid.next_at() == 0
+    let _ = handle_msg(mut st, .WithdrawApproval { id: 1 })
+    draw_frames(mut app, mut st, 25)
+    assert line_of(app).any({ c => c > LOWEST }) && st.liquid.next_at() != 0
+}
+
+test "the worker doesn't wait for the answer about the folder, so the waves go on behind that question" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    st.overlay = .RepoTrust
+    let app = screen_of(mut st, 25, 100u16, 24u16)
+    assert app.text().contains("working") && st.liquid.tide.x == 1.0
+}
+
+test "the line is gone a second after the worker is done, and nothing is left to draw" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    let app = screen_of(mut st, 20)
+    assert !line_of(app).is_empty()
+    let _ = handle_msg(mut st, .WorkerIdle {})
+    draw_frames(mut app, mut st, 12)
+    assert line_of(app).is_empty() && st.liquid.next_at() == 0
+}
+
+test "a job of a moment doesn't make the line flash" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    let app = screen_of(mut st, 2)
+    let _ = handle_msg(mut st, .WorkerIdle {})
+    for _ in 0..12u64 {
+        assert line_of(app).is_empty()
+        draw_frames(mut app, mut st, 1)
+    }
+    assert st.liquid.next_at() == 0
+}
+
+test "nothing else on the screen shifts when the line comes" {
+    for fullscreen in [false, true] {
+        for lines in [0u64, 30] {
+            let st = liquid_state(fullscreen, 46)
+            for i in 0..lines { st.push_transcript_line("system", "row-${i}") }
+            let app = screen_of(mut st, 1)
+            let rows = [row_of(app.text(), part) for part in ["┃", "glm-5.4", "% of 64k"]]
+            st.busy = true
+            draw_frames(mut app, mut st, 20)
+            assert !line_of(app).is_empty()
+            assert (fullscreen, lines, [row_of(app.text(), part) for part in ["┃", "glm-5.4", "% of 64k"]]) == (fullscreen, lines, rows)
+        }
+    }
+}
+
+test "the first frame shows the gauge at its level" {
+    let st = liquid_state(false, 46)
+    assert screen_of(mut st, 1).row(3).contains("████▌░░░░░  46% of 64k") && st.liquid.next_at() == 0
+}
+
+test "after a jump of the context the gauge goes a little too far and rests on its target" {
+    let st = liquid_state(false, 18)
+    let app = screen_of(mut st, 1)
+    st.use_context(48)
+    let peak: u16 = 0
+    for _ in 0..38u64 {
+        draw_frames(mut app, mut st, 1)
+        peak = std.num.max<u16>(peak, st.liquid.gauge())
+    }
+    assert peak >= 493 && peak <= 580 && st.liquid.gauge() == 480 && st.liquid.next_at() == 0
+}
+
+test "the gauge shows the first token, and stays full on its way past the end" {
+    assert gauge_level(sanguine.agent.ContextBudget { n_ctx: 128_000 }) == 0.0
+    assert gauge_level(sanguine.agent.ContextBudget { n_ctx: 0, total_tokens: 900 }) == 0.0
+    let st = liquid_state(false, 0)
+    st.budget.total_tokens = 1
+    assert screen_of(mut st, 1).row(3).contains("▏░░░░░░░░░  0% of 64k")
+    st.use_context(900)
+    let app = screen_of(mut st, 1)
+    let past = false
+    for _ in 0..38u64 {
+        draw_frames(mut app, mut st, 1)
+        if st.liquid.level is .Some(g) { past = past || g.x > 1000.0 }
+        assert st.liquid.gauge() <= 1000
+    }
+    assert past && app.row(3).contains("██████████  100% of 64k")
+    // A provider can report any number.
+    st.apply_agent_event(.TurnUsage { usage: sanguine.core.TokenUsage { input_tokens: std.u64.MAX, output_tokens: std.u64.MAX } })
+    draw_frames(mut app, mut st, 1)
+    assert app.row(3).contains("100% of 64k")
+}
+
+test "the gauge has the accent color, and the colors of the two limits from them on" {
+    let limits = liquid_state(false, 0)
+    let first = limits.compaction_tier0_pct
+    let second = limits.compaction_tier1_pct
+    for (pct, tint) in [(first - 1, Tint.Accent), (first, .Warning), (second - 1, .Warning), (second, .Error)] {
+        let st = liquid_state(false, pct)
+        let app = screen_of(mut st, 1)
+        let col = cells(app.row(3).split("█")[0].clone())
+        assert (pct, terminal.cell_style(app.rt.grid, col, 3).fg) == (pct, tint_color(resolve_theme(st.active_theme(), st.look, true), tint).to_term())
+    }
+}
+
+test "the footer has a gauge from 70 columns on, and status items of extensions don't move its end" {
+    for (cols, has_gauge) in [(69u16, false), (70u16, true)] {
+        let st = liquid_state(false, 46)
+        let app = screen_of(mut st, 1, cols)
+        let plain = app.row(3).clone()
+        st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .StatusItem, node: .Some(.Text { text: std.text.repeat("status ", 30) }) })
+        draw_frames(mut app, mut st, 1)
+        let item = app.row(3).clone()
+        assert item.contains("status") && item.contains("…")
+        // In columns, because the ellipsis has three bytes.
+        for row in [plain.clone(), item] { assert (cols, row.contains("█"), cells(row), cells(row.split("46% of 64k")[0].clone())) == (cols, has_gauge, cells(plain), cells(plain.split("46% of 64k")[0].clone())) }
+    }
+}
+
+test "nothing moves without animations, with 16 colors or fewer, or while the screen loop says so" {
+    for what in ["animations = false", "animations = false and /theme", "still", "16 colors", "no colors"] {
+        let st = liquid_state(false, 18)
+        st.theme_config.animations = !what.starts_with("animations = false")
+        if what.ends_with("/theme") { st.pick_theme("neutral") }
+        assert st.active_theme().animations == st.theme_config.animations
+        st.liquid.still = what == "still"
+        st.busy = true
+        let app = if what == "no colors" { tui.TestApp.new_mono<UiMsg>(100u16, 16u16) } else { tui.TestApp.new<UiMsg>(100u16, 16u16) }
+        if what == "16 colors" { app.rt.set_theme(tui.Theme.from(.Dark, .C16)) }
+        draw_frames(mut app, mut st, 25)
+        assert (what.clone(), line_of(app).len()) == (what.clone(), 0)
+        // The gauge shows where it belongs at once, and with 16 colors or fewer also where it ends.
+        st.use_context(48)
+        draw_frames(mut app, mut st, 1)
+        assert app.text().contains(if what == "no colors" { "#####-----" } else { "████▊░░░░░" })
+        assert (what.clone(), st.liquid.next_at()) == (what.clone(), 0)
+    }
+}
+
+test "the line is gone at once when nothing may move, and rises again afterwards" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    let app = screen_of(mut st, 20)
+    for still in [false, true, false] {
+        st.liquid.still = still
+        draw_frames(mut app, mut st, if still { 1 } else { 20 })
+        assert (still, line_of(app).is_empty(), st.liquid.next_at() == 0) == (still, still, still)
+    }
+}
+
+test "after a pause the wave goes on from where it was" {
+    let st = liquid_state(false, 0)
+    st.busy = true
+    let app = screen_of(mut st, 25)
+    let was = st.liquid
+    app.tick(10_000_000_000)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert st.liquid.flow == was.flow + STEP_SECONDS
+}
+
+test "what the window has no room for doesn't move, so nothing wakes the loop for it" {
+    // Too low for the line, too narrow for the gauge, and too low for both.
+    for (cols, rows, line, gauge) in [(100u16, 3u16, false, true), (69u16, 16u16, true, false), (100u16, 2u16, false, false)] {
+        let st = liquid_state(false, 18)
+        st.busy = true
+        let app = screen_of(mut st, 20, cols, rows)
+        assert (cols, rows, st.liquid.next_at() != 0) == (cols, rows, line)
+        let _ = handle_msg(mut st, .WorkerIdle {})
+        draw_frames(mut app, mut st, 12)
+        st.use_context(48)
+        draw_frames(mut app, mut st, 2)
+        assert (cols, rows, st.liquid.next_at() != 0) == (cols, rows, gauge)
+    }
+    // A gauge that comes back doesn't fill up from the start.
+    let l = Liquid {}
+    l.move_on(1, 0.0, .None, true)
+    l.move_on(1 + STEP_NS, 0.0, .Some(480.0), true)
+    assert l.gauge() == 480 && l.next_at() == 0
+}
+
+test "the line mixes the accent of the theme into the color of the empty gauge" {
+    let own = liquid_state(false, 0)
+    own.theme_config = sanguine.llm.ThemeConfig { colors: [sanguine.llm.ThemeColor { slot: .Accent, rgb: 0x123456 }] }
+    let neutral = liquid_state(false, 0)
+    neutral.pick_theme("neutral")
+    for st in [own.clone(), neutral] {
+        let state = st.clone()
+        state.busy = true
+        let app = screen_of(mut state, 25)
+        let th = resolve_theme(state.active_theme(), state.look, true)
+        let line = line_of(app)
+        for col in 0..line.len() {
+            let color = liquid_color(th, (line[col] - LOWEST).to_u64() + 1)
+            assert terminal.cell_style(app.rt.grid, col, line_row(app)).fg == color.to_term() && color != th.selected && color != th.accent.foreground
+        }
+    }
+    assert resolve_theme(own.active_theme(), own.look, true).accent.foreground == tui.Color.hex(0x123456)
+}

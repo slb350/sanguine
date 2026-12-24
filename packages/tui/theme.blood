@@ -41,6 +41,9 @@ pub struct TerminalLook {
     pub wraps_paint: bool = false
 }
 
+/// Whether the terminal has more than its own palette of 16 colors.
+priv fn has_shades(look: TerminalLook) -> bool { !(look.depth is .C16 | .Mono) }
+
 /// Takes in what the library has found out about the terminal: its theme `own` follows the background and the color depth. `cols` is the width to lay text out for.
 priv fn note_terminal(mut s: AppState, own: tui.Theme, cols: u64, width_method: ui.tokens.WidthMethod) {
     s.look = TerminalLook { light: own.mode is .Light, depth: own.depth, known: s.look_reported || !s.look_overdue, ..s.look }
@@ -56,7 +59,7 @@ priv fn resolve_theme(cfg: sanguine.llm.ThemeConfig, look: TerminalLook, inline:
     }
     let th = tui.Theme.from(if dark { .Dark } else { .Light }, look.depth)
     // With 16 colors or fewer, the library's theme uses the terminal's own palette.
-    if !(look.depth is .C16 | .Mono) {
+    if has_shades(look) {
         if cfg.preset != .Neutral {
             for c in if dark { CRIMSON } else { CRIMSON_LIGHT } { apply_color(mut th, c) }
         }
@@ -118,10 +121,15 @@ priv fn short_path(cwd: str, home: str) -> str {
     sanitize_display_text(shown)
 }
 
+/// The color of a part of the line above the prompt that fills `height` eighths of its row: the more it fills, the more of the accent it has.
+priv fn liquid_color(th: tui.Theme, height: u64) -> tui.Color {
+    tui.Color.tint(th.selected, th.accent.foreground, std.num.min<u64>(255, 43 * height).to_u8())
+}
+
 /// The theme settings in effect. Colors set in the config belong to the preset set there, so another one picked with `/theme` shows as it is.
 pub fn AppState.active_theme(s: AppState) -> sanguine.llm.ThemeConfig {
     if s.theme_choice is .Some(preset) && preset != s.theme_config.preset {
-        return sanguine.llm.ThemeConfig { preset }
+        return sanguine.llm.ThemeConfig { preset, animations: s.theme_config.animations }
     }
     s.theme_config.clone()
 }

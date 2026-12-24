@@ -23,7 +23,7 @@ sanguine.core      (caps: []) — messages, .jsonl SessionTree (ObservationMask,
   │     └── strictly read-only discovery of Antigravity (~/.gemini/), pi (~/.pi/agent/), Codex (~/.codex/)
   ├── sanguine.tools   (deps: core, diff, git, pty, regex, walk) — prefix-free read, read_artifact, write, edit, bash, grep, find, LiveCheckpoints (shadow-git + non-git backup blobs), MacOsClipboardImage
   ├── sanguine.agent   (deps: core, llm, compaction; caps: [.Fs, .Clock, .Scheduler, .Random]) — append-only context, 16-wide parallel tool waves, output hooks & spilling, scoped bash approvals, auto/manual compaction, turn auto-checkpointing, multimodal turns
-  ├── sanguine.tui     (deps: core, auth, llm, curl, agent, ext, interop, tui, terminal, md, ui.tokens, fuzzy)
+  ├── sanguine.tui     (deps: core, auth, llm, curl, agent, ext, interop, tui, terminal, motion, md, ui.tokens, fuzzy)
   │     └── inline-first + fullscreen TUI, `[theme]` colors, /compact, transactional /rewind overlay, Ctrl+V / /paste image chips, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
   └── sanguine.cli     (entry binary: target/sanguine) — lock-split CompositeTools, LiveCheckpoints, MacOsClipboardImage, auth/interop/docs/models/doctor CLI
 ```
@@ -80,6 +80,8 @@ When the window gets narrower, the terminal wraps the rows of the last frame or 
 `AppState.display_lines` has the rows of the whole transcript. For a new width, or when tool output is folded or unfolded, only the items from the top of the view on are laid out again, and inline only those that the scrollback doesn't have. The first `old_items` items keep their earlier rows until they are about to show. `AppState.place` keeps what the view was scrolled to, as an item and a position in its text, and each fullscreen layout works out `scroll_top` from it.
 
 `draw_frame` works out the colors for every frame, since a terminal may say only later whether it is light and how many colors it has. `resolve_theme` starts from the library's theme and applies the preset, then the user's colors. Every color comes from there, text mostly through a `Tint`.
+
+`AppState.liquid` (`packages/tui/liquid.blood`) has what moves: the wave above the prompt and the level of the gauge in the footer. `draw_frame` moves it on, one step every 80 ms, and `handle_screen` wakes for `Liquid.next_at`. At 0 the loop sleeps until there is input or a message, so what has no room on the screen doesn't move either. The wave ends 10 columns before the edge, or a quarter of a narrow window, because a row that reaches the edge wraps as soon as the window is a column narrower. `show_frame` sets `Liquid.still` where nothing may move inline: for half a second after a change of width; in xterm, rxvt and unknown terminals, which jump to the bottom of the scrollback at any output; and in tmux while an answer is overdue, and after three in a row that took more than 25 ms, until ten in a row have been quick, because a key pressed while a frame waits for tmux waits as well.
 
 ## File Tool Limits
 

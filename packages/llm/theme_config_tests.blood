@@ -41,3 +41,17 @@ test "an unknown preset, an unknown key, a non-string color, a bad color and a n
     assert table.contains("theme") && table.contains("table")
     assert config_error("[theme]\npreset = 7\n").contains("preset")
 }
+
+test "animations is on unless it is false" {
+    assert SanguineConfig.parse_toml("mode = \"auto\"\n")?.theme.animations
+    assert SanguineConfig.parse_toml("[theme]\npreset = \"neutral\"\n")?.theme.animations
+    assert !SanguineConfig.parse_toml("[theme]\nanimations = false\n")?.theme.animations
+    assert SanguineConfig.parse_toml("[theme]\nanimations = true\n")?.theme.animations
+}
+
+test "a wrong value for animations and a misspelled key fail with the right one" {
+    let kind = config_error("[theme]\nanimations = \"no\"\n")
+    assert kind.contains("theme.animations") && kind.contains("true or false") && kind.contains("(got a string)")
+    let unknown = config_error("[theme]\nanimation = true\n")
+    assert unknown.contains("`theme.animation`") && unknown.contains("preset, animations")
+}

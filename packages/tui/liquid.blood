@@ -1,0 +1,93 @@
+namespace sanguine.tui
+
+/// The time between two steps.
+priv const STEP_NS: u64 = 80_000_000
+/// How far a step moves everything on, in seconds. It is the same after a pause, so nothing ever jumps.
+priv const STEP_SECONDS: f32 = 0.08
+/// How long the waves take to come round, in seconds.
+priv const LOOP_SECONDS: f32 = 8.0
+/// The tide at which the line lies flat. Below it there are no waves.
+priv const FLAT: f32 = 0.35
+/// Below this tide there is no line yet. A rising tide needs two steps to get there, so a job of a moment doesn't make the line flash.
+priv const SHOWN: f32 = 0.2
+
+/// What moves on the screen: the line above the prompt, and the gauge in the footer.
+@derive(Copy, Eq, Show)
+pub struct Liquid {
+    /// 0 is no line, `FLAT` a flat one, and at 1 the waves have their full height.
+    priv tide: motion.Value = motion.rest(0.0)
+    /// Where the waves are in their loop, in seconds.
+    priv flow: f32 = 0.0
+    /// The gauge's level in thousandths, while it is on the screen.
+    priv level: Option<motion.Value> = .None
+    /// When everything last moved on.
+    priv moved_at: u64 = 0
+    /// Whether nothing may move for now. The screen loop knows, because that depends on the terminal and the window.
+    priv still: bool = false
+}
+
+/// Whether anything would look different a moment later.
+priv fn Liquid.moves(l: Liquid) -> bool {
+    motion.moving(l.tide) || l.tide.x > FLAT || (l.level is .Some(g) && motion.moving(g))
+}
+
+/// When something moves on next, or 0 if nothing does.
+pub fn Liquid.next_at(l: Liquid) -> u64 {
+    if l.moves() { l.moved_at + STEP_NS } else { 0 }
+}
+
+/// Whether anything may move at all: the config says so, the terminal has the colors to show it, and nothing is in the way for now.
+priv fn animated(s: AppState) -> bool { s.theme_config.animations && has_shades(s.look) && !s.liquid.still }
+
+/// Takes the state of the screen up to `now`: the tide that belongs to it, and the use of the context in thousandths as `level`, or `.None` if the gauge is not on the screen. Without `animated` there is no line, and the gauge shows its level at once.
+pub fn Liquid.move_on(mut l: Liquid, now: u64, tide: f32, level: Option<f32>, animated: bool) {
+    // A gauge that has just come onto the screen doesn't fill up first.
+    if !animated || l.level is .None || level is .None { l.level = if level is .Some(x) { .Some(motion.rest(x)) } else { .None } }
+    if !animated {
+        l.tide = motion.rest(0.0)
+        return
+    }
+    // A second pass of a frame, or one drawn for another reason, changes nothing.
+    if now < l.next_at() { return }
+    // The first step of what was at rest only starts the time.
+    let seconds: f32 = if l.moves() { STEP_SECONDS } else { 0.0 }
+    l.moved_at = now
+    let rising = tide > l.tide.x
+    motion.retarget(mut l.tide, tide)
+    let _ = motion.advance(mut l.tide, if rising { motion.DRIFT.enter } else { motion.DRIFT.exit }, seconds, 0.05)
+    if l.level is .Some(g) && level is .Some(x) {
+        motion.retarget(mut g, x)
+        // The gauge goes a little too far and comes back.
+        let _ = motion.advance(mut g, motion.Spring { duration: 1.1, bounce: 0.5 }, seconds, 6.0)
+        l.level = .Some(g)
+    }
+    if l.tide.x > FLAT { l.flow = (l.flow + seconds) % LOOP_SECONDS }
+}
+
+/// How many eighths of its row the line fills in column `col` of a window with `cols` columns, and 0 from its end on.
+pub fn Liquid.height_at(l: Liquid, col: u64, cols: u64) -> u64 {
+    if l.tide.x < SHOWN { return 0 }
+    // The line ends before the edge of the window. A terminal wraps a row that reaches the edge as soon as the window gets one column narrower, and a piece of the line could then stay in the scrollback.
+    let end = without_spare(cols)
+    if col >= end { return 0 }
+    // The line thins out over its last sixteen columns.
+    let thin = std.num.min<f32>(1.0, (end - col).to_f32() / 16.0)
+    // The factors of `a` are whole numbers, or the wave would jump when the flow starts over.
+    let a = l.flow * motion.TAU / LOOP_SECONDS
+    let c = col.to_f32()
+    let waves = 0.17 * (0.16 * c + 3.0 * a).sin() + 0.10 * (0.37 * c - 5.0 * a + 1.3).sin() + 0.05 * (0.8 * c + 8.0 * a + 4.1).sin()
+    // Waves only stand on a tide that is higher than the flat line.
+    let swell = std.num.clamp<f32>((l.tide.x - FLAT) / (1.0 - FLAT), 0.0, 1.0)
+    std.num.clamp<f32>((0.36 * l.tide.x + swell * waves) * thin * 8.0, 1.0, 8.0).round().to_u64()
+}
+
+/// How full the gauge is, in thousandths. It can be on its way past the end.
+pub fn Liquid.gauge(l: Liquid) -> u16 {
+    if l.level is .Some(g) { std.num.clamp<f32>(g.x, 0.0, 1000.0).round().to_u16() } else { 0 }
+}
+
+/// The use of the context in thousandths: at most all of it, and enough for the gauge to show something as soon as any token is used.
+priv fn gauge_level(b: sanguine.agent.ContextBudget) -> f32 {
+    if b.n_ctx == 0 || b.total_tokens == 0 { return 0.0 }
+    std.num.clamp<f32>(1000.0 * b.total_tokens.to_f32() / b.n_ctx.to_f32(), 13.0, 1000.0)
+}

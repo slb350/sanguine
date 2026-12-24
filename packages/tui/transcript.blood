@@ -72,10 +72,10 @@ priv fn one_span(text: str, tint: Tint) -> StyledLine {
     StyledLine { spans: if text.is_empty() { [] } else { [TextSpan { text: text.clone(), tint }] } }
 }
 
-priv fn wrapped(text: str, cols: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+priv fn wrapped(text: str, cols: u64, method: ui.tokens.WidthMethod, most: u64 = std.u64.MAX) -> Vec<str> {
     let out: Vec<str> = []
     let at: u64 = 0
-    while at <= text.len() {
+    while at <= text.len() && out.len() < most {
         let row = ui.tokens.next_wrapped_line_with(text, cols, mut at, method)
         out.push(text[row.start..row.end].clone())
     }

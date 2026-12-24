@@ -117,6 +117,8 @@ pub struct AppState {
     /// The preset picked with `/theme` for this run, over the configured one.
     pub theme_choice: Option<sanguine.llm.ThemePreset> = .None
     pub look: TerminalLook = TerminalLook {}
+    /// What moves on the screen: the line above the prompt and the gauge in the footer.
+    pub liquid: Liquid = Liquid {}
     /// Whether the terminal has said what its background is.
     pub look_reported: bool = false
     /// Whether the terminal has had the time to do that.
@@ -344,7 +346,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             s.end_calls(false)
         }
         .TurnUsage { usage } => {
-            let total = usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens
+            let total = usage.input_tokens.saturating_add(usage.output_tokens).saturating_add(usage.cache_read_tokens).saturating_add(usage.cache_write_tokens)
             if total > 0 {
                 s.budget.total_tokens = total
             }

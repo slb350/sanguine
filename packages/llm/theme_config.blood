@@ -45,6 +45,8 @@ pub struct ThemeColor {
 pub struct ThemeConfig {
     pub preset: ThemePreset = .Auto,
     pub colors: Vec<ThemeColor> = [],
+    /// Whether the line above the prompt and the gauge in the footer move.
+    pub animations: bool = true
 }
 
 pub fn ThemePreset.parse(name: str) -> Option<ThemePreset> {
@@ -82,10 +84,11 @@ priv fn parse_hex_color(raw: str) -> Option<u32> {
 
 /// The `[theme]` table. Anything it does not understand fails, naming what was wrong.
 priv fn parse_theme_config(v: toml.Value) -> ThemeConfig fails { ConfigError } {
-    let known: Vec<str> = ["preset"]
+    let known: Vec<str> = ["preset", "animations"]
     for (name, _) in THEME_COLOR_KEYS { known.push(name.clone()) }
     let t = config_table(v, "theme", known.view_of())?
     let cfg = ThemeConfig {}
+    if bool_at(t, "animations")? is .Some(on) { cfg.animations = on }
     if t.value.get("preset") is .Some(raw) {
         let named: Option<ThemePreset> = if raw is .Str(name) { ThemePreset.parse(name) } else { .None }
         let .Some(preset) = named else { fail wrong_value("theme.preset", "one of ${ThemePreset.names(", ")}", raw) }

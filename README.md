@@ -92,6 +92,7 @@ Set a preset, and any color you want different from it, in `~/.sanguine/config.t
 [theme]
 preset = "auto"        # auto, crimson, crimson-light or neutral
 accent = "#ff3355"     # #rrggbb or #rgb
+animations = true      # false stops the motion
 ```
 
 `auto` is crimson on a dark terminal and crimson-light on a light one. `/theme crimson-light` switches for the current run.
@@ -106,6 +107,10 @@ accent = "#ff3355"     # #rrggbb or #rgb
 | `border` | rules under panel titles |
 
 Terminals with 256 colors get the nearest match. With 16 colors or fewer, Sanguine uses the terminal's own palette and ignores the colors set here.
+
+While Sanguine works, a slow wave flows along the top of the prompt. It lies flat while an approval question waits for your answer. In windows of 70 columns or more, a gauge in the footer shows how much of the context window is used. `animations = false` stops all motion, for example for a screen reader. Nothing moves with 16 colors or fewer, nor inline in xterm, rxvt, terminals that Sanguine doesn't know, or a tmux that answers slowly, as it can over ssh.
+
+![A turn in Sanguine: a wave above the prompt, and the gauge filling up](docs/images/liquid.gif)
 
 ## Workspace Architecture
 
