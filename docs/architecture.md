@@ -47,6 +47,9 @@ The model's context is append-only. `AgentSession.sync_context` runs before each
 - Two things write a new prefix. Until the model has answered, a changed tool list replaces the old one, so a definition the provider refuses can be corrected. After a switch to another provider, reasoning from the previous one is no longer sent, since the new one can't verify it.
 - A tool call without a result, left by a killed process or a `/tree` jump, is sent with an "interrupted" result. The session file is not changed.
 - Tools added after the prefix are called through `call_tool { name, arguments }`. `unwrap_dispatch` turns that back into a direct call before hooks, approval, and execution see it.
+- A call whose arguments give a key twice, at any depth, is refused before any of those see it, since JSON readers differ in which value they take.
+- `ToolResult.diff`, what an edit changed, and `ToolResult.ran_args`, the arguments that a hook put in place of the model's, are kept for the user and never sent.
+- The text of a reply that broke off is kept as an assistant message (`keep_partial_reply` in `packages/agent/engine.blood`). Its thinking and unfinished tool calls are not.
 - Assistant turns are replayed exactly as received: Anthropic thinking blocks with their signatures even when empty, and OpenAI output items verbatim (`ContentBlock.ProviderItem`) to the provider that produced them. Chat Completions reasoning goes back only to providers with `replay_reasoning` set, which Kimi and Z.ai need. Tool call IDs that Anthropic would reject are rewritten when a request is encoded, the same way every time.
 - `AgentSession.persist` appends new entries to the session file. It writes the whole file again only when the file isn't as it left it. `<id>.lock` next to the file is locked for as long as the session is open, so a second Sanguine refuses to open it.
 
@@ -58,17 +61,19 @@ Sessions written before this change have no `PromptPrefix`. The next request wri
 
 The UI thread only sends commands; the worker in `packages/tui/worker.blood` owns the session, extensions, skills, and MCP servers. `JobState` counts presses of `Esc`, and every command (`Ask`) carries the count from when the user gave it. A press therefore stops whatever was sent before it, running or waiting, and nothing sent after it. Prompts the user typed that haven't been sent go back to the input line. Commands that set something up, such as `/model`, `/tree`, or `/reload`, still run if they were waiting; `Esc` while one runs ends the wait for the extensions or MCP servers it is waiting for at that moment. The UI counts as busy from `WorkerBusy` to `WorkerIdle`, which the worker sends once nothing is left to do, `turn_end` hooks included. Extension widgets and toasts go to the UI through their own task, so they appear while a tool or hook is still running.
 
+Steers go into the next request: `take_steers` empties the inbox right before each one is built, the first of a turn and the one after a compaction included. Follow-ups start turns of their own, in order. When a turn fails, `fail_turn` puts back what it never reached: steers, then the follow-ups that were waiting, then newer ones.
+
 Quitting cancels the scope that `worker_loop` runs in. Every RPC wait checks `std.tasks.scope_cancelled()`, so a stuck extension or MCP server doesn't hold up the exit. Cancel notices to HTTP MCP servers get half a second. `finish_session` runs outside that scope, so `session_end` hooks still complete. OAuth refreshes are not cut short.
 
-`y`, `a`, and `n` answer an approval or trust question only when the prompt is empty, the window has room for the question, and it has been on screen for half a second. Otherwise they are typed into the prompt. With Ctrl, Alt, or Super held they never answer. `Esc` always declines. Questions are numbered, so an answer can't apply to the one that follows, and a question whose call was cancelled is taken down.
+`y`, `a`, and `n` answer an approval or trust question only when the prompt is empty, the window has room for the question, and half a second has passed since the first frame with the question was written and since the last typing. Otherwise they are typed into the prompt. With a modifier other than Shift held they never answer. `Esc` always declines. Questions are numbered, so an answer can't apply to the one that follows, and a question whose call was cancelled is taken down.
 
 ## The Screen
 
 `run_screen` (`packages/tui/screen_loop.blood`) runs the terminal in place of the library's `tui.run`, which has to close the terminal before anything can go to the scrollback. Closing it drops unread keys and the part of a paste that has arrived, and the rest of the paste then counts as typed, with an `Enter` after every line. Only leaving Sanguine and switching between inline and fullscreen close it.
 
-Inline, the screen is a region of up to 16 rows under the terminal's own text. The end of a turn, `WorkerIdle` and the opening of a session set `AppState.turn_ended`, and the next frame blanks the region, writes the new rows of the transcript where it was, and starts it again below them. That happens before the next message is handled, so a branch switch that was waiting for the turn can't replace it first. `AppState.flushed_transcript_count` says how much of the transcript the terminal has.
+Inline, the screen is a region of up to 16 rows under the terminal's own text. The end of a turn, `WorkerIdle` and the opening of a session set `AppState.turn_ended`, and the next frame blanks the region, writes the new rows of the transcript where it was, and starts it again below them. That happens before the next message is handled, so a branch switch that was waiting for the turn can't replace it first. `AppState.flushed_transcript_count` says how much of the transcript needs no writing to the terminal.
 
-`draw_frame` works out the colors for every frame, since a terminal may say only later whether it is light and how many colors it has. `resolve_theme` starts from the library's theme and applies the preset, then the user's colors. Everything drawn gets its color from there through a `Tint`.
+`draw_frame` works out the colors for every frame, since a terminal may say only later whether it is light and how many colors it has. `resolve_theme` starts from the library's theme and applies the preset, then the user's colors. Every color comes from there, text mostly through a `Tint`.
 
 ## File Tool Limits
 

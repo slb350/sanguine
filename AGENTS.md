@@ -26,7 +26,7 @@ python3 scripts/bundle_docs.py   # after editing docs/architecture.md, docs/exte
 - Color TUI text with a `Tint`, never a literal color; only `packages/tui/theme.blood` holds colors. Text in a `StyledLine` must already be through `sanitize_display_text`, because `push_ansi_line` writes it to the terminal as is.
 - Set the notice line with `AppState.notify` and a `NoticeLevel`; its color comes from the level.
 - While a screen is open, only `show_frame` in `packages/tui/screen_loop.blood` writes to the terminal. Don't close the terminal to print something: that loses keys and splits pastes.
-- `ToolResult.diff` is for display. Never send it to a model.
+- `ToolResult.diff` and `ToolResult.ran_args` are for display. Never send them to a model.
 - `blood check` doesn't lower code; run `blood test` before calling a change done.
 - Never set artificial per-request `max_tokens` caps; never log or `Show` raw API keys.
 - Run both a `gemini-4-neon-xhigh` review (through the `agy` CLI) and an `anthropic/claude-opus-5-6:xhigh` review before committing and pushing any milestone.

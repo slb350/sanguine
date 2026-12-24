@@ -337,6 +337,9 @@ pub fn AppState.stop_everything(
     for pair in move unsent { s.take_back_with_images(pair.0, pair.1.view_of()) }
 }
 
+/// The notice while the worker winds down what `Esc` cancelled.
+priv const CANCELLING: str = "cancelling..."
+
 pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
     if s.overlay != .None {
         s.overlay = .None
@@ -350,7 +353,7 @@ pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
         return .Empty
     }
     if s.busy {
-        s.notify("cancelling...")
+        s.notify(CANCELLING)
         return .CancelTurn
     }
     .Empty

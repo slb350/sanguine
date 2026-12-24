@@ -327,8 +327,8 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
         .RunTurn { .. } | .Compact { .. } | .PasteImage | .Shutdown | .SwitchModel { .. } | .Reload | .TrustRepo { .. } => {}
         .ExtCommand { cmd: name, args } => {
             let shown = std.sync.Shared.with_mutex(w.ext) { mut h => h.handle_command(name, args, tok) }
-            if shown is .Some(text) && !text.is_empty() {
-                w.tell(.SystemLine { text })
+            if shown is .Some(reply) && !reply.text.is_empty() {
+                w.tell(.SystemLine { text: reply.text.clone(), level: reply.level })
             }
         }
         .ExtWidgetEvent { ev } => std.sync.Shared.with_mutex(w.ext) { mut h => h.send_ui_event(ev, tok) }

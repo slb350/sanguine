@@ -492,3 +492,26 @@ test "run_read preserves missing final newline, defers image artifact persistenc
         assert !r_img.is_error
     }
 }
+
+test "grep on a single file names it like any other" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-grep-one-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("sub")?)?
+        std.sys.write_text(tmp.join("sub/a.py")?, "x\nneedle\n")?
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.tools.run_grep(tmp.path(), "{\"pattern\":\"needle\",\"path\":\"sub/a.py\"}", cs.token()).first_text() == "sub/a.py:2:needle\n"
+        assert sanguine.tools.run_grep(tmp.path(), "{\"pattern\":\"needle\"}", cs.token()).first_text() == "sub/a.py:2:needle\n"
+    }
+}
+
+test "an edit shows its change in a file that isn't UTF-8" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.Fs.write("/w/latin.txt", b"caf\xe9\none\ntwo\n".to_vec())?
+        let done = sanguine.tools.run_edit("/w", "{\"path\":\"latin.txt\",\"old_text\":\"one\",\"new_text\":\"1\"}")
+        assert !done.is_error && done.diff_preview is .Some(d) && d.contains("-one") && d.contains("+1") && d.contains("caf\u{fffd}")
+        assert std.sys.Fs.read("/w/latin.txt")? == b"caf\xe9\n1\ntwo\n".to_vec()
+    }
+}

@@ -90,3 +90,9 @@ test "every setting there is loads" {
     }
     assert SanguineConfig.parse_toml("")? == SanguineConfig.default()
 }
+
+test "a model setting names the model without a thinking level" {
+    assert (try SanguineConfig.parse_toml("[models.\"zai/glm-5.4:high\"]\nn_ctx = 9\n")) is .Err(e) && e.message.contains("zai/glm-5.4:high") && e.message.contains("thinking level")
+    let cfg = SanguineConfig.parse_toml("[models.\"openrouter/x/y:free\"]\nn_ctx = 9\n[models.\"box/qwen:32b\"]\nn_ctx = 8\n")?
+    assert cfg.models.len() == 2
+}

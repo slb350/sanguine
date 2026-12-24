@@ -366,7 +366,8 @@ pub fn run_grep(
                 // Asked only about files with a match, since it takes dozens of file lookups.
                 if !vetted && sanguine.core.protected_reason(entry.path, .Read) is .Some(_) { break }
                 vetted = true
-                out.push_str(entry.rel)
+                // A search that starts at a file has no path below that.
+                out.push_str(if entry.rel.is_empty() { rel_root } else { entry.rel })
                 out.push_byte(':')
                 out.push_u64(i + 1)
                 out.push_byte(':')

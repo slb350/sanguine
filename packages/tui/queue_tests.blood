@@ -82,6 +82,19 @@ test "a failed turn leaves the prompts behind it waiting" {
     assert notice_lines(st, false).is_empty()
 }
 
+test "once Esc has done its work, the notice says so" {
+    let st = busy_state()
+    assert handle_escape(mut st) == .CancelTurn && st.status_notice == "cancelling..."
+    let _ = handle_msg(mut st, .WorkerIdle)
+    assert st.status_notice == "cancelled"
+    // What the worker had to say about it stays.
+    st.busy = true
+    let _ = handle_escape(mut st)
+    let _ = handle_msg(mut st, .StatusNotice { text: "compaction cancelled" })
+    let _ = handle_msg(mut st, .WorkerIdle)
+    assert st.status_notice == "compaction cancelled"
+}
+
 test "many waiting prompts are counted, and an image shows with its prompt" {
     let st = busy_state()
     st.pending_images = [.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }]

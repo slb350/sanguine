@@ -134,6 +134,9 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
     for t in named_tables(doc, "models", MODEL_KEYS)? {
         let slash = (try t.name.find("/")).ok() ?? 0
         if slash == 0 || slash + 1 == t.name.len() { fail ConfigError { message: "${t.path} must name the model as provider/model" } }
+        if (try std.text.rfind(t.name, ":")) is .Ok(at) && ThinkingLevel.parse(t.name[at + 1..t.name.len()]) is .Some(_) {
+            fail ConfigError { message: "${t.path} must name the model without a thinking level" }
+        }
         let extra_body_json = str_at(t, "extra_body_json")? ?? ""
         if !extra_body_json.is_empty() && !((try std.json.Value.parse(extra_body_json)) is .Ok(.Object { .. })) {
             fail ConfigError { message: "${t.path}.extra_body_json must be a JSON object" }

@@ -61,6 +61,8 @@ pub struct ExtensionHost {
 }
 
 priv const INIT_PARAMS: str = "{\"protocol_version\":1,\"host\":\"sanguine\",\"capabilities\":[\"ui\",\"tools\",\"hooks\",\"state\"]}"
+/// The least time that an extension gets to start. Its interpreter may need longer for that than any call takes.
+priv const START_MS: u64 = 5_000
 /// The longest that `session_end` hooks may hold up the exit, all of them together.
 priv const SESSION_END_MS: u64 = 5_000
 
@@ -86,7 +88,7 @@ priv fn spawn_extensions(
     for mf in move manifests {
         match (try RpcProc.spawn_configured(mf.name, mf.command, mf.args, mf.dir, base_env, [], EXT_MAX_FRAME_BYTES)) {
             .Ok(proc) => {
-                let c = (try proc.start_call("initialize", INIT_PARAMS, mf.timeout_ms)).ok()
+                let c = (try proc.start_call("initialize", INIT_PARAMS, std.num.max<u64>(mf.timeout_ms, START_MS))).ok()
                 calls.push(c)
                 started.push(LiveExtension {
                     manifest: move mf,
@@ -321,7 +323,7 @@ pub fn execute_prepared_ext_call(
         }
         .Err(err) => {
             let why = rpc_error_text(err)
-            outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "tool failed: $why", level: .Error })
+            outbox_push_failure(outbox, ext_name, "tool", err)
             sanguine.core.ToolOutput.error("extension `${ext_name}` tool `$raw_tool` failed: $why")
         }
     }
@@ -339,19 +341,45 @@ pub fn ExtensionHost.call_tool(
     }
 }
 
+/// Tells the user that a call to an extension failed. One that they cancelled themselves is no failure.
+priv fn outbox_push_failure(
+    outbox: std.sync.Shared<std.sync.Mutex<HostOutbox>>,
+    ext_name: str,
+    what: str,
+    err: RpcTransportError,
+) {
+    let (text, level): (str, sanguine.core.NoticeLevel) = if err is .Cancelled { .. } {
+        (rpc_error_text(err), .Info)
+    } else {
+        ("$what failed: ${rpc_error_text(err)}", .Error)
+    }
+    outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text, level })
+}
+
+/// What a slash command of an extension has to say.
+@derive(Eq, Show)
+pub struct CommandReply {
+    pub text: str
+    pub level: sanguine.core.NoticeLevel = .Info
+}
+
 /// Runs a slash command and returns what to show for it, or `.None` if no extension has it.
 pub fn ExtensionHost.handle_command(
     mut h: ExtensionHost,
     cmd: str,
     args: str,
     cancel: std.tasks.CancelToken,
-) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
+) -> Option<CommandReply> needs { std.sys.Clock, std.tasks.Tasks } {
     for e in h.exts {
         if !e.commands.contains(cmd) { continue }
         let params = "{\"command\":${std.json.encode(cmd)},\"args\":${std.json.encode(args)}}"
         return .Some(match (try e.call("command.run", params, h.outbox, .Some(cancel))) {
-            .Ok(raw) => (try { std.json.Cursor.new(raw).field("text")?.as_str()? }).ok() ?? raw.clone()
-            .Err(err) => "extension `${e.manifest.name}` failed on `$cmd`: ${rpc_error_text(err)}"
+            .Ok(raw) => CommandReply { text: (try { std.json.Cursor.new(raw).field("text")?.as_str()? }).ok() ?? raw.clone() }
+            .Err(err) => if err is .Cancelled { .. } {
+                CommandReply { text: rpc_error_text(err) }
+            } else {
+                CommandReply { text: "extension `${e.manifest.name}` failed on `$cmd`: ${rpc_error_text(err)}", level: .Error }
+            }
         })
     }
     .None
@@ -366,7 +394,7 @@ pub fn ExtensionHost.send_ui_event(
         if e.manifest.name != ev.ext_name { continue }
         let params = "{\"id\":${std.json.encode(ev.id)},\"kind\":${std.json.encode(ev.kind)},\"value\":${std.json.encode(ev.value)}}"
         if (try e.call("ui.event", params, h.outbox, .Some(cancel))) is .Err(err) {
-            outbox_push_ui(h.outbox, .Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${rpc_error_text(err)}", level: .Error })
+            outbox_push_failure(h.outbox, ev.ext_name, "ui.event", err)
         }
         return
     }
@@ -391,7 +419,7 @@ pub fn ExtensionHost.replay_state(
     let results = await_group(h.exts.view_of(), move calls, h.outbox, cancel)
     for i in 0..results.len() {
         if results[i] is .Some(.Err(err)) {
-            outbox_push_ui(h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "state.restore failed: ${rpc_error_text(err)}", level: .Error })
+            outbox_push_failure(h.outbox, h.exts[i].manifest.name, "state.restore", err)
         }
     }
 }

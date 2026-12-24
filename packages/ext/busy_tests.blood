@@ -39,7 +39,7 @@ test "a call that was cancelled before it began is never sent" {
         defer std.tasks.CancelSource.close(move cs)
         cs.cancel()
         assert host.call_tool("ext__demo__mark", "{}", cs.token()).first_text().contains("never started")
-        assert host.handle_command("/go", "", cs.token()) is .Some(shown) && shown.contains("never started")
+        assert host.handle_command("/go", "", cs.token()) is .Some(shown) && shown.text.contains("never started")
         poll_for(mut host, 300)
         assert ran(exts, "demo") == "initialize "
     }
@@ -238,5 +238,17 @@ test "an awaited tool_result hook queued behind a cancelled call finishes or fai
         let dec = host.fire_hook(.ToolResult, "{\"name\":\"read\",\"args\":{},\"output\":\"ok\",\"is_error\":false}", .None)
         assert dec == .Continue
         assert call(mut host, "ext__demo__mark", "{}").first_text() == "done"
+    }
+}
+
+test "an extension gets time to start, however fast its calls have to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "late", "timeout_ms = 100\n\n[hooks]\ntool_call = \"fail_closed\"\n", "import time\ntime.sleep(0.6)\n${BUSY_PY}")?
+        let (host, warns) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert warns.is_empty() && host.exts.len() == 1
     }
 }

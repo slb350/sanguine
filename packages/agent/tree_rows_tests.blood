@@ -33,6 +33,7 @@ test "a tree row is cut between characters, and shows a checkpoint and a summary
         .Message { msg: sanguine.core.Message.user_text("${std.text.repeat("x", 60)} \n") },
         .Message { msg: sanguine.core.Message.user_text("hello${std.text.repeat(" ", 80)}\u{1b}P1$$r0m\u{1b}\\") },
         .Message { msg: sanguine.core.Message.user_text("\u{1b}]0;a title\u{7}\n\u{1b}]8;;https://a.b\u{1b}\\link\u{1b}]8;;\u{1b}\\ \n\n") },
+        .Message { msg: sanguine.core.Message.user_text("\u{1b}(B\u{1b}[m \u{1b}7plain\u{1b}$$(C text\n") },
         .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.Thinking { text: "hm" }] } },
         .Checkpoint { oid: "0123456789abcdef0123456789abcdef01234567", note: "\nfix\nit" },
         .CompactionCheckpoint { compacted_up_to_id: "1", summary: "Goal: x\nState: y", state_json: "{}" },
@@ -41,7 +42,7 @@ test "a tree row is cut between characters, and shows a checkpoint and a summary
     let labels: Vec<str> = []
     for row in sanguine.agent.build_tree_rows(sess) { labels.push(row.label.clone()) }
     assert labels == [
-        "user: a${std.text.repeat("✓", 19)}...", "user: ${std.text.repeat("x", 60)}", "user: hello", "user: link", "assistant: (no text)",
+        "user: a${std.text.repeat("✓", 19)}...", "user: ${std.text.repeat("x", 60)}", "user: hello", "user: link", "user: plain text", "assistant: (no text)",
         "checkpoint 0123456789ab: fix...", "compact: Goal: x...",
     ]
 }

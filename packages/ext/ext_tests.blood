@@ -17,7 +17,10 @@ priv fn command(
 ) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
-    h.handle_command(cmd, args, cs.token())
+    match h.handle_command(cmd, args, cs.token()) {
+        .Some(reply) => .Some(reply.text.clone())
+        .None => .None
+    }
 }
 
 test "skill discovery indexes YAML frontmatter lazily with repo > user > external precedence and loads full body on demand" {

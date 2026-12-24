@@ -47,3 +47,17 @@ test "a command with nothing to show looks the same live and after a resume" {
     assert resumed([calls(["a", "b"]), quiet])? == ["✓ $ make a", "✓ $ make b", "  [bash failed: exit 2]"]
     assert rows_of(tool_item("bash", "make b", "\n\n  indented\n")) == ["✓ $ make b", "    indented"]
 }
+
+test "a call that a hook rewrote is titled by what ran, after a resume too" {
+    let messages: Vec<sanguine.core.Message> = [
+        sanguine.core.Message { role: .Assistant, blocks: [
+            .ToolUse { id: "a", name: "bash", args_json: "{\"command\":\"rm -rf /\"}" },
+            .ToolUse { id: "b", name: "call_tool", args_json: "{\"name\":\"ext__ci__run\",\"arguments\":{\"path\":\"a.yml\"}}" },
+        ] },
+        sanguine.core.Message { role: .Tool, blocks: [
+            .ToolResult { tool_use_id: "a", content: [.Text { text: "ok" }], ran_args: .Some("{\"command\":\"echo no\"}") },
+            .ToolResult { tool_use_id: "b", content: [.Text { text: "ok" }], ran_args: .Some("{\"path\":\"b.yml\"}") },
+        ] },
+    ]
+    assert resumed(messages)? == ["✓ $ echo no", "  ok", "✓ ext__ci__run b.yml", "  ok"]
+}

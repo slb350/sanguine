@@ -173,6 +173,16 @@ priv fn lock_refusal(dir: str, id: str) -> str needs { std.sys.Fs } {
     }
 }
 
+/// A child process that has got as far as its own program. Until then it has copies of all open files, and with them the locks.
+priv fn running_child() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.Command {
+        program: "sh", args: ["-c", "echo up; exec sleep 30"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64,
+    }, std.sys.SpawnOptions.piped())?
+    let said = std.bytes.Bytes.new()
+    if (try child.read_stdout_within(mut said, 10_000_000_000)) is .Err(_) {}
+    child
+}
+
 test "a session can be open only once at a time" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-lock-")?
@@ -180,9 +190,7 @@ test "a session can be open only once at a time" {
         let dir = tmp.join("sessions")?
         let first = sanguine.cli.lock_session(dir, "s1")?
         // Still running when Sanguine lets go of the session, which it must not hold on to.
-        let spawned = try std.sys.spawn_io(std.sys.Command {
-            program: "sleep", args: ["30"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64,
-        }, std.sys.SpawnOptions.piped())
+        let spawned = try running_child()
         let meanwhile = (lock_refusal(dir, "s1"), lock_refusal(dir, "s2"))
         sanguine.cli.SessionLock.release(move first)
         let afterwards = lock_refusal(dir, "s1")

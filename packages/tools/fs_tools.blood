@@ -309,7 +309,7 @@ pub fn run_edit(
     }
     let updated = diff.edit_apply(orig_bytes.view_of(), old_text, new_text, replace_all)
     let patch_bytes = diff.format_unified(orig_bytes.view_of(), updated.view_of(), raw_path, raw_path, 3)
-    let patch_str = std.text.from_utf8_slice(patch_bytes.view_of()) ?? ""
+    let patch_str = std.text.from_utf8_lossy(patch_bytes.view_of())
     let wr = try write_preserving_mode_and_symlink(full, updated.view_of())
     if wr is .Err(_) {
         return sanguine.core.ToolOutput.error("edit: failed to write updated `$full`")

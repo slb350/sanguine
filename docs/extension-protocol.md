@@ -29,7 +29,7 @@ pre_request = "fail_closed"
 
 - **`scope = "infra"`**: Infrastructure/guardrail extensions remain loaded even when the user passes `--no-extensions`.
 - **`stderr` handling**: Child `stderr` is drained non-blockingly into a 4 KiB diagnostic ring buffer on every poll so noisy logging never deadlocks pipes or corrupts `stdout` JSON-RPC framing.
-- **Reading `stdin`**: Requests can be large, since `tool_call` hooks receive whole file contents. A request that isn't answered within `timeout_ms` (300 seconds at most) stops the extension.
+- **Reading `stdin`**: Requests can be large, since `tool_call` hooks receive whole file contents. A request that isn't answered within `timeout_ms` (300 seconds at most) stops the extension. `initialize` gets at least 5 seconds, because the process has to start first.
 - **Stray `stdout` lines**: A line that isn't JSON-RPC, such as a leftover `print`, is skipped and shown only if the call then fails. A reply over 4 MiB fails its call, and any other message over 4 MiB is dropped with a toast. Neither stops the extension.
 - **Environment**: Extensions inherit the user's environment without provider API keys, including variables that `config.toml`, `models.json`, or an MCP server's `bearerEnv` names as holding a key.
 - **Re-entrancy guard**: If an extension invokes `host.run_tool` while inside an active `hook.fire`, the host immediately replies with JSON-RPC error `-32001` (`Re-entrancy blocked`).
@@ -70,6 +70,8 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
   - `{"action": "replace_output", "text": "..."}` (`tool_result` only; replaces model-visible output, clears `diff_preview`, and feeds the updated `output` into any downstream `tool_result` hooks)
   - `{"action": "compact_hints", "pinned_items": ["..."], "guidance": "..."}` (`pre_compact` only; aliases `"pin"` and `"hints"` are also accepted; `pinned_items` and `guidance` are merged across subscribing extensions and injected verbatim into Tier 1 extraction and the surviving compaction briefing)
 
+A tool call whose arguments give a key twice, at any depth, is refused before the hooks see it, so what a `tool_call` hook reads is what the tool gets.
+
 Only `tool_call`, `tool_result`, `pre_request`, and `pre_compact` are awaited sequentially and can deny or influence execution (`tool_call` -> `rewrite_args`, `tool_result` -> `replace_output`, `pre_compact` -> `compact_hints` / `deny`; a `fail_closed` `tool_result` deny or failure withholds raw output and `diff_preview` from the model and stores no artifact). For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
 
 ### `tool.call`
@@ -86,11 +88,11 @@ Stop the work if you can, and answer the request either way. The content of that
 
 ### `command.run`
 - **Params:** `{"command": "/hello", "args": "world"}`
-- **Result:** `{"text": "..."}`
+- **Result:** `{"text": "..."}`, shown in the transcript. An error reply is shown as an error.
 
 ### `ui.event`
-Delivered when a user interacts with a declarative widget (e.g., clicks a `button`).
-- **Params:** `{"id": "btn_id", "kind": "click", "value": "Label"}`, or `{"id": "", "kind": "dismiss", "value": ""}` when the user closes the extension's `modal` with `Esc`
+Delivered when a user interacts with a declarative widget.
+- **Params:** `{"id": "btn_id", "kind": "click", "value": "Label"}` for a `button`, `{"id": "list_id", "kind": "select", "value": "item"}` for a click on an entry of a `list`, or `{"id": "", "kind": "dismiss", "value": ""}` when the user closes the extension's `modal` with `Esc`
 - **Result:** `{"ok": true}`
 
 ### `state.restore`

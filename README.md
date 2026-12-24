@@ -74,7 +74,7 @@ export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / GEMINI_API_KEY / OPENR
 ./target/sanguine                   # inline interactive TUI (auto mode)
 ./target/sanguine --mode manual     # explicit approval before mutating tools
 ./target/sanguine --mode sdd        # spec-driven development mode
-./target/sanguine -p "inspect README.md"
+./target/sanguine -p "inspect README.md"   # one prompt; exits with 1 if there is no answer
 ./target/sanguine models list
 ./target/sanguine models refresh    # refresh OpenRouter + local OpenAI-compatible servers
 ```

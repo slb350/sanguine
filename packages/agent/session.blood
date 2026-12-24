@@ -293,6 +293,10 @@ priv fn next_shown(text: str, mut at: u64) -> Option<u8> {
             // A title, a link or a message to the terminal goes on to a bell, or to an escape and a backslash.
             while at < text.len() && text.byte(at) != 0x07 && text.byte(at) != 0x1b { at += 1 }
             if at < text.len() && text.byte(at) == 0x07 { at += 1 }
+        } else if kind >= 0x20 && kind <= 0x2f {
+            // Others, such as a choice of character set, go on to the first byte that is no space or sign.
+            while at < text.len() && text.byte(at) >= 0x20 && text.byte(at) <= 0x2f { at += 1 }
+            at += 1
         }
     }
     .None

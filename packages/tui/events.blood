@@ -80,6 +80,7 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         .WorkerIdle => {
             s.busy = false
             s.queued.clear()
+            if s.status_notice == CANCELLING { s.notify("cancelled") }
             s.end_live_reply()
             s.turn_ended = true
             .Redraw
@@ -514,10 +515,12 @@ pub fn handle_terminal_event(
             }
             // The library has moved the focus already.
             if code == terminal.KEY_TAB { return .Redraw }
-            let before = st.input.text()
+            // Copying the prompt for every key adds up in a long one, and only a question needs to know.
+            let asked = st.question_since_ms is .Some(_)
+            let before = if asked { st.input.text() } else { "" }
             let _ = st.input.handle_key(tui.KeyEvent { code, mods })
             st.refocus_prompt = true
-            if st.input.text() != before { note_typing(mut st) }
+            if asked && st.input.text() != before { note_typing(mut st) }
             .Redraw
         }
         _ => .None
