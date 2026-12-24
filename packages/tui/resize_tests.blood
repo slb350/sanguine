@@ -161,14 +161,29 @@ test "a window that is back at its old size gets its frame again, blanked from i
     }
 }
 
-test "in Ghostty, the saved cursor leads back to the top of the frame, and painted rows keep away from the edge" {
+test "in Ghostty and Rex, the saved cursor leads back to the top of the frame, and painted rows keep away from the edge" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        for (version, follows) in [("0.9.0", false), ("1.1.0", false), ("1.2.0", true), ("2.0.0", true)] {
-            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: "\u{1b}P>|ghostty ${version}\u{1b}\\x" }, .See { text: "x" }, .Size { cols: 60, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }])?
+        for (program, version, follows) in [("ghostty", "0.9.0", false), ("ghostty", "1.1.0", false), ("ghostty", "1.2.0", true), ("ghostty", "2.0.0", true), ("rex", "0.1.0", true)] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: "\u{1b}P>|${program} ${version}\u{1b}\\x" }, .See { text: "x" }, .Size { cols: 60, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
             assert seen.contains("\u{1b}8\u{1b}[0m\u{1b}[J") == follows
             // The background of the prompt then ends before the columns that are kept free.
             assert seen.contains("x \u{1b}[46b") == follows
         }
+    }
+}
+
+test "Rex counts as the engine of Ghostty that it is built on" {
+    for (first, rest, known) in [("a\u{1b}P>|rex 0.1.0-preview.21\u{1b}\\", "", true), ("\u{1b}P>|re", "x 0.1.0-preview.21\u{1b}\\", true), ("\u{1b}P>|rexx 1.0\u{1b}\\", "", false), ("\u{1b}P>|st 0.9 rex 1\u{1b}\\", "", false)] {
+        let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("rex"), false), tui.RunConfig { alt_screen: false, inline_rows: 16u16 })
+        let events: Vec<terminal.Event> = []
+        for piece in [first.clone(), rest.clone()] {
+            rt.rx.push_str(piece)
+            take_input(mut rt, 1, mut events)
+        }
+        for ev in events { let _ = rt.route_event(ev) }
+        assert (when_narrower(rt.caps) == .KeepSaved) == known
+        // Rex gives a syllable such as नि two columns.
+        assert (rt.caps.width_method == .UnicodeWide) == known
     }
 }
 

@@ -366,10 +366,17 @@ priv fn run_screen(
 /// Decodes what `poll_host` has read. The library gives a paste five seconds from its start. A long one over a slow connection takes more, and the rest of it would be typed, with an Enter after every line, so the time starts over whenever some of it arrives.
 priv fn take_input(mut rt: tui.Runtime<UiMsg>, now: u64, mut events: Vec<terminal.Event>) {
     let arrived = rt.rx.len() > rt.keys.observed
+    let before = events.len()
     rt.step_host_bytes(b"", false, now, mut events)
     if arrived && rt.keys.cursor.mode is .Paste { body, seen, .. } {
         rt.keys.deadline = now + PASTE_WAIT_NS
         rt.keys.cursor.mode = .Paste { body, deadline: rt.keys.deadline, seen }
+    }
+    for i in before..events.len() {
+        // The library doesn't know Rex, which is built on Ghostty's engine.
+        if events[i] is .Unknown { span } && std.bytes.starts_with(rt.rx.view_of()[span.off.to_u64()..], b"\x1bP>|rex ") {
+            events[i] = .TermVersion { kind: .Libghostty, major: 0, minor: 0, patch: 0 }
+        }
     }
 }
 

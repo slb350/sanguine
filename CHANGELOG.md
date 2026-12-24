@@ -46,6 +46,7 @@ Fixed:
 - An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
 - Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
 - Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay, and so may a piece of the frame when the width changes several times in a moment.
+- In Rex, a syllable of Hindi, Tamil or Thai counted as one column where the terminal takes two, so rows with such text ran over the edge.
 - Quitting during a reply keeps what there is of it in the terminal, and names the prompts that no turn has taken.
 - A line that Markdown takes for a link definition, such as `[Answer]: 42`, was missing from replies.
 - Without a terminal, `sanguine` exited with 1 and no message. It now says that it needs one.
