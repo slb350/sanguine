@@ -20,7 +20,7 @@ priv fn emit(out: std.sync.Sink<sanguine.core.AgentEvent>, move ev: sanguine.cor
 
 priv fn persist_and_sync_tree(mut sess: AgentSession, out_events: std.sync.Sink<sanguine.core.AgentEvent>) needs { std.sys.Fs } {
     if sess.persist() is .Some(warn_msg) {
-        emit(out_events, .StatusNotice { text: warn_msg })
+        emit(out_events, .StatusNotice { text: warn_msg, level: .Warning })
     }
     emit(out_events, .TreeUpdate { rows: build_tree_rows(sess) })
 }
@@ -58,12 +58,12 @@ priv fn split_user_blocks(blocks: [sanguine.core.ContentBlock]) -> (str, Vec<san
 }
 
 /// Empties the inbox: steers are returned, follow-ups are added to `followups`.
-priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut followups: Vec<QueuedPrompt>) -> Vec<QueuedPrompt> {
+priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut followups: std.VecDeque<QueuedPrompt>) -> Vec<QueuedPrompt> {
     let steers: Vec<QueuedPrompt> = []
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
             .UserSteer { text, typed, images } => steers.push(QueuedPrompt { text, typed, images })
-            .UserFollowUp { text, typed, images } => followups.push(QueuedPrompt { text, typed, images })
+            .UserFollowUp { text, typed, images } => followups.push_back(QueuedPrompt { text, typed, images })
             .PeerMessage { from_session, text, .. } => steers.push(QueuedPrompt { text: "[peer:$from_session] $text", typed: false })
             .ExtensionTrigger { ext, payload } => steers.push(QueuedPrompt { text: "[ext:$ext] $payload", typed: false })
             .ChildEvent { child_id, payload } => steers.push(QueuedPrompt { text: "[child:$child_id] $payload", typed: false })
@@ -74,9 +74,9 @@ priv fn drain_steers(inbox: std.sync.Channel<sanguine.core.InboxEvent>, mut foll
 
 /// Empties the inbox when no step is running, steers first.
 pub fn take_inbox(inbox: std.sync.Channel<sanguine.core.InboxEvent>) -> Vec<QueuedPrompt> {
-    let later: Vec<QueuedPrompt> = []
+    let later: std.VecDeque<QueuedPrompt> = std.VecDeque.new()
     let out = drain_steers(inbox, mut later)
-    out.append_move(move later)
+    while later.pop_front() is .Some(p) { out.push(move p) }
     out
 }
 
@@ -133,22 +133,22 @@ priv fn fail_turn(
     cancel: std.tasks.CancelToken,
     message: str,
     label: str,
-    unrun: [QueuedPrompt],
+    mut unrun: std.VecDeque<QueuedPrompt>,
 ) -> TurnOutcome needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     emit(out_events, .Error { message: message.clone() })
     end_turn(mut sess, inbox, out_events, cancel, .Error, label)
     // `Esc` during that hook is for the prompts after this one.
-    if cancel.is_cancelled() { return drop_unrun(out_events, unrun) }
+    if cancel.is_cancelled() { return drop_unrun(out_events, mut unrun) }
     // The caller runs or reports the prompts this turn never reached.
-    for p in unrun {
+    while unrun.pop_front() is .Some(p) {
         let _ = inbox.send(.UserFollowUp { text: p.text.clone(), typed: p.typed, images: p.images.clone() })
     }
     .Failed { message: message.clone() }
 }
 
 /// Ends a cancelled turn, which takes the prompts behind it along. The user gets back what they wrote.
-priv fn drop_unrun(out_events: std.sync.Sink<sanguine.core.AgentEvent>, unrun: [QueuedPrompt]) -> TurnOutcome {
-    for p in unrun {
+priv fn drop_unrun(out_events: std.sync.Sink<sanguine.core.AgentEvent>, mut unrun: std.VecDeque<QueuedPrompt>) -> TurnOutcome {
+    while unrun.pop_front() is .Some(p) {
         if p.typed { emit(out_events, .PromptUnsent { text: p.text.clone(), images: p.images.clone() }) }
     }
     .Cancelled
@@ -161,6 +161,16 @@ priv fn append_message(
 ) needs { std.sys.Fs, std.sys.Clock } {
     append_entry(mut sess, sanguine.core.wall_ms(), .Message { msg: move msg })
     persist_and_sync_tree(mut sess, out_events)
+}
+
+/// Puts a prompt where the model reads it next, and says so.
+priv fn take_prompt(
+    mut sess: AgentSession,
+    p: QueuedPrompt,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    emit(out_events, .PromptTaken { text: p.text.clone(), images: p.images.clone() })
+    append_message(mut sess, sanguine.core.Message { role: .User, blocks: blocks_for_prompt(p.text, p.images.view_of()) }, out_events)
 }
 
 /// Takes over the mode the user last chose. Called before every step and tool call, so that
@@ -197,33 +207,29 @@ pub fn run_turn_live_blocks(
     std.tasks.Tasks,
 } {
     let (init_text, init_images) = split_user_blocks(user_blocks.view_of())
-    let pending_prompts: Vec<QueuedPrompt> = [QueuedPrompt { text: init_text, typed: true, images: move init_images }]
-    let prompt_idx: u64 = 0
+    // The prompts this turn has not reached yet.
+    let pending: std.VecDeque<QueuedPrompt> = std.VecDeque.new()
+    pending.push_back(QueuedPrompt { text: init_text, typed: true, images: move init_images })
 
-    while prompt_idx < pending_prompts.len() {
-        let p_text = pending_prompts[prompt_idx].text.clone()
-        let p_images = pending_prompts[prompt_idx].images.clone()
-        prompt_idx += 1
-
+    while pending.pop_front() is .Some(prompt) {
         follow_live_mode(mut sess, live_mode)
         let _ = sanguine.core.HookBus.fire(.TurnStart, "{\"mode\":${std.json.encode(sess.mode.label())}}", .Some(cancel))
         emit(out_events, .TurnStart { model: sess.pinned_selector(), mode: sess.mode })
 
         // Context changes go in before the prompt, so the user's words are the last thing the model reads.
         let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
-        let note_src = if !p_text.is_empty() { p_text.clone() } else { "[image prompt]" }
+        let note_src = if !prompt.text.is_empty() { prompt.text.clone() } else { "[image prompt]" }
         let turn_ckpt = TurnCheckpointState {
             before_id: sess.active_leaf.clone() ?? "",
             note: checkpoint_note_for_prompt(note_src),
         }
-        let msg_blocks = blocks_for_prompt(p_text, p_images.view_of())
-        append_message(mut sess, sanguine.core.Message { role: .User, blocks: move msg_blocks }, out_events)
+        take_prompt(mut sess, prompt, out_events)
 
         let step_num: u64 = 0
         loop {
             if step_num >= sess.max_steps_per_turn {
                 let msg = "exceeded maximum tool steps (${sess.max_steps_per_turn}) in one turn"
-                return fail_turn(mut sess, inbox, out_events, cancel, msg, "max_steps", pending_prompts[prompt_idx..pending_prompts.len()])
+                return fail_turn(mut sess, inbox, out_events, cancel, msg, "max_steps", mut pending)
             }
             step_num += 1
 
@@ -248,7 +254,7 @@ pub fn run_turn_live_blocks(
                 }
                 .Cancelled => {
                     end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
-                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                    return drop_unrun(out_events, mut pending)
                 }
                 .Unchanged => {}
             }
@@ -267,14 +273,14 @@ pub fn run_turn_live_blocks(
                 .Finished { blocks, tool_requests, stop_reason } => (move blocks, move tool_requests, stop_reason)
                 .Cancelled => {
                     end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
-                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                    return drop_unrun(out_events, mut pending)
                 }
                 .Failed { message, .. } => {
                     if cancel.is_cancelled() {
                         end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
-                        return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                        return drop_unrun(out_events, mut pending)
                     }
-                    return fail_turn(mut sess, inbox, out_events, cancel, message, "error", pending_prompts[prompt_idx..pending_prompts.len()])
+                    return fail_turn(mut sess, inbox, out_events, cancel, message, "error", mut pending)
                 }
             }
 
@@ -286,9 +292,11 @@ pub fn run_turn_live_blocks(
                 end_turn(mut sess, inbox, out_events, cancel, stop_reason, "end_turn")
                 // `Esc` during that hook is for the prompts after this one.
                 if cancel.is_cancelled() {
-                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                    return drop_unrun(out_events, mut pending)
                 }
-                pending_prompts.append_move(take_inbox(inbox))
+                // What was meant to steer this reply came too late for it, but still goes before the follow-ups.
+                let steers = drain_steers(inbox, mut pending)
+                while (try steers.pop()) is .Ok(steer) { pending.push_front(move steer) }
                 break
             }
 
@@ -299,17 +307,11 @@ pub fn run_turn_live_blocks(
 
             if cancel.is_cancelled() {
                 end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
-                return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                return drop_unrun(out_events, mut pending)
             }
 
             // Inject any queued mid-turn steering right before the next model step!
-            let steers = drain_steers(inbox, mut pending_prompts)
-            for steer in move steers {
-                let s_blocks = blocks_for_prompt(steer.text, steer.images.view_of())
-                if !s_blocks.is_empty() {
-                    append_message(mut sess, sanguine.core.Message { role: .User, blocks: move s_blocks }, out_events)
-                }
-            }
+            for steer in drain_steers(inbox, mut pending) { take_prompt(mut sess, steer, out_events) }
         }
     }
     .Completed

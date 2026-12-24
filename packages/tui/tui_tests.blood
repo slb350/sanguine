@@ -72,7 +72,7 @@ test "Esc cancels active turn and Enter while streaming queues UserSteer" {
     st.busy = true
     let act1 = sanguine.tui.submit_input(mut st, "adjust plan", false)
     assert act1 is .QueueSteer { text: "adjust plan" }
-    assert st.queued_steers.len() == 1
+    assert st.queued.len() == 1
     let act2 = sanguine.tui.submit_input(mut st, "afterwards run tests", true)
     assert act2 is .QueueFollowUp { text: "afterwards run tests" }
     let act3 = sanguine.tui.handle_escape(mut st)
@@ -217,7 +217,7 @@ test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache
     assert app_bot.text().contains("line_29_content")
 
     // Scroll up with PgUp to reveal earlier lines
-    for _ in 0..4u64 {
+    for _ in 0..8u64 {
         let _ = sanguine.tui.handle_terminal_event(
             mut st,
             terminal.Event.Key { code: terminal.KEY_PAGE_UP, mods: 0u8, kind: terminal.KEY_PRESS },
@@ -258,14 +258,15 @@ test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache
     let last_t = st.transcript[st.transcript.len() - 1]
     assert last_t.body.contains("hi from stdout")
     st.apply_agent_event(.TurnDone { reason: .EndTurn })
-    assert st.queued_steers.is_empty() && st.queued_followups.is_empty()
+    let _ = sanguine.tui.handle_msg(mut st, .WorkerIdle)
+    assert st.queued.is_empty()
 
     // A label is cut at 60 bytes, which here falls inside a character.
     let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
     let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
     let _ = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("a${std.text.repeat("✓", 30)}") })
     st.apply_agent_event(.TreeUpdate { rows: sanguine.agent.build_tree_rows(sess) })
-    assert st.tree_rows.len() == 1
+    assert st.tree_rows.len() == 1 && st.tree_rows[0].label == "user: a${std.text.repeat("✓", 19)}..."
 }
 
 test "/quit and /exit exit cleanly and unknown slash commands are rejected locally" {
@@ -305,7 +306,7 @@ test "/quit and /exit exit cleanly and unknown slash commands are rejected local
     let act2 = sanguine.tui.submit_input(mut st_u, "/typo arg", false)
     assert act2 == .SlashHandled
     assert st_u.status_notice == "unknown command: /typo arg (try /help)"
-    assert st_u.queued_steers.is_empty() && st_u.transcript.is_empty()
+    assert st_u.queued.is_empty() && st_u.transcript.is_empty()
 
     let st_u2 = sample_state()
     let _ = st_u2.input.paste("/typo")
@@ -333,6 +334,25 @@ test "/quit and /exit exit cleanly and unknown slash commands are rejected local
     assert st_path.transcript.len() == 1
 }
 
+/// `text` without `ESC [ digits ; m` and `ESC [ K`, the only escape codes scrollback may hold: colors, and the rest of a row in one of them.
+priv fn without_colors(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == 0x1bu8 && at + 1 < text.len() && text.byte(at + 1) == '[' {
+            let end = at + 2
+            while end < text.len() && (text.byte(end) == ';' || (text.byte(end) >= '0' && text.byte(end) <= '9')) { end += 1 }
+            if end < text.len() && (text.byte(end) == 'm' || (text.byte(end) == 'K' && end == at + 2)) {
+                at = end + 1
+                continue
+            }
+        }
+        out.push_byte(text.byte(at))
+        at += 1
+    }
+    out.to_str() ?? ""
+}
+
 test "inline transition erases stale viewport, avoids duplicate inline render, flushes fullscreen exit, and preserves tool ordering" {
     let st = sample_state()
     assert st.flushed_transcript_count == 0
@@ -352,10 +372,10 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
 
     // Inline transition output erases the n-row inline viewport before printing sanitized turns
     let seq = sanguine.tui.erase_inline_region_seq(16u16)
-    assert seq == "\r\u{1b}[16A\u{1b}[J"
-    let flushed = sanguine.tui.format_inline_transition_output(mut st, .InlineTurnFlush { erase_rows: 16u16 })
-    assert flushed.starts_with("\r\u{1b}[16A\u{1b}[J")
-    assert flushed.contains("[user] first prompt")
+    assert seq == "\r${std.text.repeat("\u{1b}[1A\u{1b}[2K", 16)}"
+    let flushed = sanguine.tui.format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 16u16 })
+    assert flushed.starts_with(seq) && flushed.contains("\u{1b}[K")
+    assert flushed.contains("┃ ") && flushed.contains("first prompt") && !flushed.contains("[user]")
     assert flushed.contains("Checking file first.") && flushed.contains("All done!")
     assert st.flushed_transcript_count == 4 && st.flushed_display_line_count == st.display_lines.len()
 
@@ -379,16 +399,22 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
     assert !fs_exit.starts_with("\r\u{1b}[")
     assert fs_exit.contains("fullscreen question") && fs_exit.contains("fullscreen answer")
     assert !fs_exit.contains("first prompt")
-    for line in fs_exit.split("\n") {
+    for line in without_colors(fs_exit).split("\n") {
         assert !terminal.has_term_hazard(line)
     }
 
-    // Queued follow-up while busy records user prompt in transcript so it is not omitted from scrollback
+    // A follow-up reaches scrollback when the model gets it, or on the way out if that never happens
     st.busy = true
     let q_act = sanguine.tui.submit_input(mut st, "follow up prompt", true)
     assert q_act is .QueueFollowUp { text: "follow up prompt" }
-    let q_flushed = sanguine.tui.take_unflushed_inline_turns(mut st)
-    assert q_flushed.contains("follow up prompt")
+    assert !sanguine.tui.take_unflushed_inline_turns(mut st).contains("follow up prompt")
+    st.apply_agent_event(.PromptTaken { text: "follow up prompt" })
+    assert sanguine.tui.take_unflushed_inline_turns(mut st).contains("follow up prompt")
+    let _ = sanguine.tui.submit_input(mut st, "one more\nthing", true)
+    let _ = sanguine.tui.format_inline_transition_output(mut st, .InlineToFullscreen { erase_rows: 2 })
+    assert st.queued.len() == 1
+    let left = without_colors(sanguine.tui.format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 2 }))
+    assert left.contains("not sent: one more\nthing")
 
     // WorkerIdle clears busy cleanly
     let idle_act = sanguine.tui.handle_msg(mut st, .WorkerIdle)
@@ -504,17 +530,19 @@ test "focus_prompt_input keeps Space and Enter on prompt_input when AboveInput b
         slot: .ToolRenderer,
         node: .Some(.Text { text: "TOOL_RENDERER_LINE" }),
     })
-    st.active_tool = .Some("bash")
+    st.apply_agent_event(.ToolCallStart { id: "c1", name: "bash", args_json: "{}" })
 
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
-    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    sanguine.tui.focus_prompt_input(mut app.rt)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("Run Action") && app.text().contains("TOOL_RENDERER_LINE")
     // The widget goes away with its tool instead of reappearing under the next one.
     st.apply_agent_event(.ToolCallEnd { id: "c1", name: "bash", is_error: false, diff_preview: .None })
-    st.active_tool = .Some("grep")
-    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    st.apply_agent_event(.ToolCallStart { id: "c2", name: "grep", args_json: "{}" })
+    sanguine.tui.focus_prompt_input(mut app.rt)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert !app.text().contains("TOOL_RENDERER_LINE")
-    st.active_tool = .None
+    st.apply_agent_event(.ToolCallEnd { id: "c2", name: "grep", is_error: false, diff_preview: .None })
     // Space and Enter MUST NOT activate the AboveInput button when prompt_input is focused!
     assert app.press(32u32, 0u8) is .None
     assert app.press(terminal.KEY_ENTER, 0u8) is .None
@@ -550,6 +578,7 @@ test "bash manual approval overlay clarifies script approval covers any argument
         args: "{\"command\":\"./scripts/check.sh --fast\"}",
     })
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
-    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    sanguine.tui.focus_prompt_input(mut app.rt)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("any args")
 }

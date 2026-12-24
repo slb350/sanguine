@@ -1,0 +1,40 @@
+namespace sanguine.tools.tests
+
+/// The preview of what `/rewind` would undo after `path` goes from `before` to `after`.
+priv fn preview_of(dir: str, path: str, before: [u8], after: [u8]) -> str needs {
+    std.sys.Fs, sanguine.core.CheckpointStore,
+} fails { std.sys.IoError, sanguine.core.CheckpointError } {
+    let file = std.path.join(dir, path)
+    std.sys.Fs.write(file, before.to_vec())?
+    let oid = sanguine.core.CheckpointStore.snapshot_before_mutation(
+        sanguine.core.SnapshotRequest {
+            session_id: "s", cwd: dir.clone(), turn_key: path.clone(), tool_name: "write", args_json: "{\"path\":\"${path}\"}", note: "n",
+        },
+        .None,
+    )?
+    std.sys.Fs.write(file, after.to_vec())?
+    let .Some(id) = oid else { return "" }
+    sanguine.core.CheckpointStore.diff_preview(dir, id)?
+}
+
+test "a rewind preview shows files that are not UTF-8, and ends a long one at a line" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-preview-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        let plain = tmp.join("plain")?
+        init_test_git_repo(repo)?
+        std.sys.Fs.make_dir_all(plain)?
+        provide { sanguine.tools.LiveCheckpoints(tmp.join("checkpoints")?) } {
+            for dir in [repo, plain] {
+                let latin = preview_of(dir, "latin.txt", b"caf\xe9 one\n", b"caf\xe9 two\n")?
+                assert latin.contains("-caf") && latin.contains(" two") && latin.contains(" one")
+                let row = "${std.text.repeat("✓", 33)}\n"
+                let long = preview_of(dir, "long.txt", b"", std.bytes.of_str(std.text.repeat(row, 1_000)).view_of())?
+                let lines = long.trim_end().split("\n")
+                assert lines.len() > 500 && lines[lines.len() - 1] == "... [diff preview truncated]"
+                assert lines[lines.len() - 2] == "-${row.trim_end()}"
+            }
+        }
+    }
+}

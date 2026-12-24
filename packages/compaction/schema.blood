@@ -205,24 +205,10 @@ priv fn image_block_id(b: sanguine.core.ContentBlock) -> Option<str> {
 /// compaction up through `cut_after_entry_id`, carrying forward everything from any prior
 /// `CompactionCheckpoint` on the branch without duplication.
 priv fn extract_load_skill_name(tool_name: str, args_json: str) -> Option<str> {
-    if tool_name == "load_skill" {
-        let cur = std.json.Cursor.new(args_json)
-        let n = (try { cur.field("name")?.as_str()? }).ok() ?? ""
-        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
-    }
-    if tool_name == "call_tool" {
-        let cur = std.json.Cursor.new(args_json)
-        let inner = (try { cur.field("name")?.as_str()? }).ok() ?? ""
-        if inner != "load_skill" { return .None }
-        let nested = match (try { cur.field("arguments")?.as_str()? }) {
-            .Ok(s) => s
-            .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
-        }
-        let ncur = std.json.Cursor.new(nested)
-        let n = (try { ncur.field("name")?.as_str()? }).ok() ?? ""
-        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
-    }
-    .None
+    let (name, args) = sanguine.core.resolve_call(tool_name, args_json)
+    if name != "load_skill" { return .None }
+    let skill = (try { std.json.Cursor.new(args).field("name")?.as_str()? }).ok() ?? ""
+    if skill.trim().is_empty() { .None } else { .Some(skill.trim()) }
 }
 
 pub fn collect_survival_bundle(

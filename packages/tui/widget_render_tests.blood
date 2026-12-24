@@ -1,0 +1,72 @@
+namespace sanguine.tui
+
+test "a badge takes the color of its tone, and one with no known tone is muted" {
+    assert badge_span("PASS", "ok") == TextSpan { text: "[PASS]", tint: .Success, bold: true }
+    assert badge_span("SLOW", "warn").tint == .Warning
+    assert badge_span("FAIL", "error").tint == .Error
+    assert badge_span("v2", "info").tint == .Highlight
+    assert badge_span("beta", "neutral").tint == .Muted && badge_span("beta", "plaid").tint == .Muted
+    assert badge_span("a\u{1b}[31mb", "ok").text == "[ab]"
+}
+
+test "a badge in the footer has the color of its tone too" {
+    assert status_widget_span(.Badge { label: "FAIL", tone: "error" }) == .Some(badge_span("FAIL", "error"))
+    assert status_widget_span(.Progress { label: "Tests", pct: 400 }) == .Some(TextSpan { text: "Tests:100%", tint: .Highlight })
+    assert status_widget_span(.Button { id: "b", label: "Go" }) is .None
+    let st = layout_state(true)
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .StatusItem, node: .Some(.Badge { label: "FAIL", tone: "error" }) })
+    let app = tui.TestApp.new<UiMsg>(100u16, 20u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("[FAIL]") && app.ansi_str().contains("38;2;255;133;82")
+}
+
+/// The screen with `node` above the prompt.
+priv fn widget_screen(node: sanguine.ext.WidgetNode, cols: u16) -> str {
+    let st = layout_state(true)
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(node.clone()) })
+    let app = tui.TestApp.new<UiMsg>(cols, 40u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    app.text()
+}
+
+test "Markdown wraps to the panel it is in" {
+    let words = std.text.repeat("abcd ", 60)
+    let node: sanguine.ext.WidgetNode = .Panel { id: "p", title: "Notes", children: [
+        .Markdown { source: words.clone() },
+        .Panel { id: "q", title: "More", children: [.Markdown { source: "${words}\n\n```\n${std.text.repeat("x", 90)}\n```" }] },
+    ] }
+    for cols in [60u16, 80u16, 100u16, 160u16] { assert !above_prompt(widget_screen(node, cols)).contains("…") }
+}
+
+test "the children of a row sit side by side, each in one piece" {
+    let node: sanguine.ext.WidgetNode = .Row { children: [
+        .Badge { label: "CI", tone: "ok" }, .Markdown { source: "first\n\nsecond" }, .List { id: "l", items: ["one", "two"], selected: 0 },
+    ] }
+    let rows = widget_screen(node, 80).split("\n")
+    let at: Vec<u64> = []
+    for i in 0..rows.len() {
+        if rows[i].contains("first") || rows[i].contains("second") { at.push(i) }
+    }
+    assert at.len() == 2 && at[1] == at[0] + 2
+    assert rows[at[0]].contains("[CI]") && rows[at[0]].contains("one") && rows[at[0] + 1].contains("two")
+}
+
+test "a long text wraps to the room it has, and leaves what is next to it whole" {
+    let words = std.text.repeat("abcd ", 60)
+    let row: sanguine.ext.WidgetNode = .Row { children: [.Badge { label: "CI", tone: "ok" }, .Text { text: words.clone() }, .Button { id: "b", label: "Rerun" }] }
+    let node: sanguine.ext.WidgetNode = .Panel { id: "p", title: "Notes", children: [.Text { text: "one\n\n  two" }, .Text { text: words }, move row] }
+    for cols in [60u16, 80u16, 100u16, 160u16] {
+        let shown = above_prompt(widget_screen(node, cols))
+        assert !shown.contains("…") && count_of(shown, "abcd") == 120 && shown.contains("[CI] abcd") && shown.contains("Rerun")
+        assert row_of(shown, "  two") == row_of(shown, "one") + 2
+    }
+}
+
+test "the small children of a row get what they need, and the others share the rest" {
+    assert row_shares([.Some(5), .None], 80) == [5, 75]
+    assert row_shares([.Some(50), .Some(5)], 80) == [50, 5]
+    assert row_shares([.None, .Some(30), .None], 80) == [26, 26, 26]
+    assert row_shares([.Some(200), .Some(3), .Some(200)], 83) == [40, 3, 40]
+    assert row_shares([], 80).is_empty() && row_shares([.None, .None, .None], 2) == [1, 1, 1]
+}

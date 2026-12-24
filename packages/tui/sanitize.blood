@@ -1,0 +1,59 @@
+namespace sanguine.tui
+
+/// Strips all ANSI CSI/OSC/DCS/SOS/PM/APC/2-byte ESC sequences, C0/C1 controls, and BiDi
+/// overrides using Blood's audited `terminal.sanitize` state machine. That makes one space of a tab, so what is between tabs goes through it piece by piece.
+pub fn sanitize_display_text(raw: str) -> str {
+    if !raw.contains("\t") { return terminal.sanitize(raw) }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let parts = raw.split("\t")
+    for i in 0..parts.len() {
+        if i > 0 { out.push_str("    ") }
+        out.push_str(terminal.sanitize(parts[i]))
+    }
+    out.to_str() ?? ""
+}
+
+/// Whether `c` takes no room and shows nothing: soft hyphens, zero-width characters, invisible operators, tags.
+priv fn shows_nothing(c: u32) -> bool {
+    c == 0xad || (c >= 0x200b && c <= 0x200d) || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// Untrusted text that the user decides on. What `sanitize_display_text` would take out is written out, as in `\u{202e}`, so that nothing is missing without a trace.
+priv fn spell_out(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < bytes.len {
+        let .Ok(d) = try std.bytes.decode_utf8_at(bytes, at) else {
+            out.push_str("\u{fffd}")
+            at += 1
+            continue
+        }
+        let c: u32 = d.c
+        if shows_nothing(c) {
+            out.push_str("\\u{")
+            out.push_hex(c.to_u64(), 4, .Lower)
+            out.push_byte('}')
+        } else if terminal.is_term_hazard(c) {
+            terminal.push_visible(mut out, raw[at..at + d.len])
+        } else {
+            out.push_bytes(bytes[at..at + d.len])
+        }
+        at += d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// `spell_out` for a place that has one line.
+priv fn spell_out_line(raw: str) -> str {
+    let blanks: [u8; 3] = ['\n', '\r', '\t']
+    let line = raw.clone()
+    for b in blanks { line = std.text.replace_ascii_byte(line, b, ' ') }
+    spell_out(line)
+}
+
+/// Sanitized text for a place that has one line.
+priv fn one_line(raw: str) -> str {
+    let clean = sanitize_display_text(raw)
+    if clean.contains("\n") { std.text.replace(clean, "\n", " ") } else { clean }
+}

@@ -107,8 +107,10 @@ test "headless mode doesn't hang when an extension queues many prompts" {
         sanguine.llm.LlmTransport.Stub(stub),
     } {
         let sess = sanguine.agent.AgentSession.new("many", "/w", "/sessions/many.jsonl", local_spec(""), .Off, .Auto, "")
-        let (code, _) = sanguine.cli.run_print_session_existing(move sess, "go")
+        let (code, text) = sanguine.cli.run_print_session_existing(move sess, "go")
         assert code == 0u8
+        // Each answer is a paragraph of its own.
+        assert text == "ok${std.text.repeat("\n\nok", 12)}"
         assert std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() } == 13
     }
 }

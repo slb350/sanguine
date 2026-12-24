@@ -1,0 +1,289 @@
+namespace sanguine.tui
+
+/// Tool output rows shown before the rest folds away. A command's result is at the end of its output, so that keeps its last rows.
+priv const FOLDED_ROWS: u64 = 5
+priv const FOLDED_DIFF_ROWS: u64 = 40
+priv const MAX_TEXT_COLS: u64 = 100
+
+/// How a transcript is laid out.
+@derive(Copy, Eq, Show)
+pub struct TranscriptLayout {
+    pub cols: u64 = 100
+    /// Whether long tool output shows in full.
+    pub unfolded: bool = false
+    /// Whether rows that are too long are broken up. A terminal does that itself in its scrollback, where they can then be copied whole.
+    pub fullscreen: bool = false
+    /// How the terminal counts the columns of a character.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+}
+
+/// What the title of a tool call says.
+@derive(Eq, Show)
+pub struct ToolTitle {
+    pub name: str
+    pub detail: str = ""
+    pub failed: bool = false
+    /// The size of an image or of offloaded output.
+    pub note: str = ""
+}
+
+/// `body` is a tool's output when `tool` is set.
+@derive(Eq, Show)
+pub struct TranscriptItem {
+    pub role: str
+    pub body: str
+    pub tool: Option<ToolTitle> = .None
+}
+
+/// Columns for text that is as wide as the window.
+priv fn full_cols(layout: TranscriptLayout) -> u64 { std.num.max<u64>(layout.cols, 3) - 2 }
+
+/// Columns for prose, which stops at a readable width.
+priv fn prose_cols(layout: TranscriptLayout) -> u64 { std.num.min<u64>(full_cols(layout), MAX_TEXT_COLS) }
+
+/// A line in one color, or a blank one.
+priv fn one_span(text: str, tint: Tint) -> StyledLine {
+    StyledLine { spans: if text.is_empty() { [] } else { [TextSpan { text: text.clone(), tint }] } }
+}
+
+priv fn wrapped(text: str, cols: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at <= text.len() {
+        let row = ui.tokens.next_wrapped_line_with(text, cols, mut at, method)
+        out.push(text[row.start..row.end].clone())
+    }
+    out
+}
+
+priv fn wrap_tinted(text: str, cols: u64, method: ui.tokens.WidthMethod, tint: Tint, block: LineBlock = .Plain) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    for row in move wrapped(text, cols, method) { out.push(StyledLine { spans: [TextSpan { text: row, tint }], block }) }
+    out
+}
+
+priv fn count_lines(n: u64, more: str) -> str {
+    if n == 1 { "1${more} line" } else { "${n}${more} lines" }
+}
+
+/// Where the first `rows` lines of `text` end.
+priv fn first_rows_end(text: str, rows: u64) -> u64 {
+    let left = rows
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            left -= 1
+            if left == 0 { return i }
+        }
+    }
+    text.len()
+}
+
+/// Where the last `rows` lines of `text` start.
+priv fn last_rows_start(text: str, rows: u64) -> u64 {
+    let left = rows
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '\n' {
+            left -= 1
+            if left == 0 { return i + 1 }
+        }
+    }
+    0
+}
+
+/// `text` without the blank lines at either end.
+priv fn trim_blank_lines(text: str) -> str {
+    let blank = text[0..text.len() - text.trim_start().len()]
+    let start = match (try blank.rfind("\n")) {
+        .Ok(at) => at + 1
+        .Err(_) => 0
+    }
+    text[start..text.len()].trim_end()
+}
+
+priv fn push_tool_output(mut out: Vec<StyledLine>, name: str, output: str, layout: TranscriptLayout) {
+    let text = trim_blank_lines(output)
+    // The report of a failed test can start with `--- ` too, but only a diff has hunks.
+    let headed = text.starts_with("--- ") || text.starts_with("diff --git ")
+    let diff = text.starts_with("@@ -") || (headed && text.contains("\n@@ -"))
+    let limit = if diff { FOLDED_DIFF_ROWS } else { FOLDED_ROWS }
+    let hidden = if layout.unfolded { 0 } else { (std.bytes.count_byte(text, '\n') + 1).saturating_sub(limit) }
+    let from_end = name == "bash"
+    let start = if hidden > 0 && from_end { last_rows_start(text, limit) } else { 0 }
+    let end = if hidden > 0 && !from_end { first_rows_end(text, limit) } else { text.len() }
+    let more = one_span("  … ${count_lines(hidden, " more")} (ctrl+o)", .Faint)
+    if hidden > 0 && from_end { out.push(more.clone()) }
+    // Folded, a row is cut to fit; unfolded, all of it shows.
+    let cols = full_cols(layout)
+    let shown = text[start..end].clone()
+    let reader = DiffReader {}
+    if diff && start > 0 {
+        // What a line is depends on the hunk it is in, which may start among the lines above.
+        let above = text[0..start - 1].clone()
+        for line in above.split("\n") { let _ = diff_tint(mut reader, line) }
+    }
+    for line in shown.split("\n") {
+        let tint: Tint = if diff { diff_tint(mut reader, line) } else { .Muted }
+        let fitted = if layout.unfolded { line.clone() } else { ui.tokens.fit_with(line, cols, .Right, layout.width_method) }
+        for row in move wrapped(fitted, cols, layout.width_method) {
+            out.push(StyledLine { spans: [TextSpan { text: "  " }, TextSpan { text: row, tint }] })
+        }
+    }
+    if hidden > 0 && !from_end { out.push(more) }
+}
+
+/// Adds the title of a tool call after its `mark`. It is cut to one row, or takes as many as it needs when `whole`. The size at its end stays in view.
+priv fn push_tool_title(mut out: Vec<StyledLine>, mark: TextSpan, name: str, detail: str, size: str, whole: bool, layout: TranscriptLayout) {
+    let method = layout.width_method
+    let cols = full_cols(layout)
+    let shown = if name == "bash" { "$" } else { name.clone() }
+    let title: Vec<TextSpan> = [mark.clone()]
+    if whole {
+        title.push(TextSpan { text: shown, tint: .Highlight, bold: true })
+        if !detail.is_empty() { title.push(TextSpan { text: " ${detail}" }) }
+        if !size.is_empty() { title.push(TextSpan { text: "  ${size}", tint: .Faint }) }
+        push_folded(mut out, StyledLine { spans: move title }, mark.text.len(), [TextSpan { text: "  " }], cols + 2, method)
+        return
+    }
+    let used = ui.tokens.str_width_with(shown, method) + if size.is_empty() { 0 } else { ui.tokens.str_width_with(size, method) + 2 }
+    title.push(TextSpan { text: ui.tokens.fit_with(shown, cols, .Right, method), tint: .Highlight, bold: true })
+    if !detail.is_empty() && used + 1 < cols { title.push(TextSpan { text: " ${ui.tokens.fit_with(detail, cols - used - 1, .Right, method)}" }) }
+    if !size.is_empty() && used <= cols { title.push(TextSpan { text: "  ${size}", tint: .Faint }) }
+    out.push(StyledLine { spans: move title })
+}
+
+priv fn tool_lines(tool: ToolTitle, output: str, layout: TranscriptLayout) -> Vec<StyledLine> {
+    // What was read is in the file; how much of it was read is the useful part. A single line may be the reason that nothing was read.
+    let cut_off = output.ends_with(sanguine.core.READ_CUT_OFF)
+    let body = output[0..output.len() - if cut_off { sanguine.core.READ_CUT_OFF.len() } else { 0 }]
+    let read = std.bytes.count_byte(body, '\n') + if body.ends_with("\n") { 0 } else { 1 }
+    let folded_read = (tool.name == "read" || tool.name == "read_artifact") && read > 1 && !tool.failed && !layout.unfolded
+    let size = if !tool.note.is_empty() {
+        tool.note.clone()
+    } else if folded_read {
+        "${count_lines(read, "")}${if cut_off { ", truncated" } else { "" }}"
+    } else {
+        ""
+    }
+    let mark = if tool.failed { TextSpan { text: "✗ ", tint: .Error, bold: true } } else { TextSpan { text: "✓ ", tint: .Success } }
+    let out: Vec<StyledLine> = []
+    push_tool_title(mut out, mark, tool.name, tool.detail, size, layout.unfolded, layout)
+    if !folded_read && !output.trim().is_empty() { push_tool_output(mut out, tool.name, output, layout) }
+    out
+}
+
+/// A model's reply. Its text stops at a readable width, and its tables and code can take the whole window.
+priv fn reply_lines(source: str, layout: TranscriptLayout) -> Vec<StyledLine> {
+    let lines = markdown_lines(source, prose_cols(layout), full_cols(layout), layout.width_method)
+    if layout.fullscreen { fold_lines(move lines, full_cols(layout), layout.width_method) } else { lines }
+}
+
+priv fn transcript_lines(item: TranscriptItem, layout: TranscriptLayout) -> Vec<StyledLine> {
+    if item.tool is .Some(tool) { return tool_lines(tool, item.body, layout) }
+    let cols = prose_cols(layout)
+    let method = layout.width_method
+    match item.role {
+        "user" => wrap_tinted(item.body, cols, method, .Text, .User)
+        "assistant" => reply_lines(item.body, layout)
+        "error" => wrap_tinted("✗ ${item.body}", cols, method, .Error)
+        "warning" => wrap_tinted("warning: ${item.body}", cols, method, .Warning)
+        _ => wrap_tinted(item.body, cols, method, .Muted)
+    }
+}
+
+/// Tool calls and notes run together in a list; anything else is set apart by a blank row.
+priv fn listed(role: str) -> bool { role == "tool" || role == "system" || role == "warning" }
+
+priv fn AppState.push_row(mut s: AppState, move line: StyledLine) {
+    s.display_lines.push(move line)
+    let _ = s.vlist.push(1i64)
+}
+
+/// Whether a blank row goes between what is on display and an item of `role` after it.
+priv fn sets_apart(s: AppState, role: str) -> bool {
+    !s.display_lines.is_empty() && !(listed(role) && s.last_shown_role == role)
+}
+
+/// Adds the rows of item `i`, which must follow those of the item before it.
+priv fn AppState.push_rows(mut s: AppState, i: u64) {
+    let lines = transcript_lines(s.transcript[i], s.layout)
+    if lines.is_empty() { return }
+    let role = s.transcript[i].role.clone()
+    if sets_apart(s, role) { s.push_row(StyledLine { spans: [] }) }
+    for line in move lines { s.push_row(move line) }
+    s.last_shown_role = role
+}
+
+/// Every text that reaches the transcript is sanitized here.
+pub fn AppState.push_item(mut s: AppState, item: TranscriptItem) {
+    let tool: Option<ToolTitle> = match item.tool {
+        .Some(t) => .Some(ToolTitle {
+            name: one_line(t.name),
+            detail: one_line(t.detail),
+            failed: t.failed,
+            note: one_line(t.note),
+        })
+        .None => .None
+    }
+    s.transcript.push(TranscriptItem { role: item.role.clone(), body: sanitize_display_text(item.body), tool })
+    s.push_rows(s.transcript.len() - 1)
+}
+
+pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
+    s.push_item(TranscriptItem { role: role.clone(), body: body.clone() })
+}
+
+/// Marks everything so far as written to scrollback.
+pub fn AppState.mark_flushed(mut s: AppState) {
+    s.flushed_transcript_count = s.transcript.len()
+    s.flushed_display_line_count = s.display_lines.len()
+}
+
+/// What there is to see at the start: the session that is resumed, and then every startup warning.
+pub fn AppState.open_transcript(mut s: AppState, move items: Vec<TranscriptItem>, warnings: [str]) {
+    s.replace_transcript(move items)
+    if s.flushed_transcript_count > 0 && !s.fullscreen { s.notify("resumed a session; Ctrl+F shows what came before") }
+    for w in warnings { s.push_transcript_line("warning", w) }
+    // Inline, all of that goes to the scrollback with the first frame.
+    s.turn_ended = true
+}
+
+/// Shows another conversation. Inline it starts with its last exchange, which says where the user is now.
+pub fn AppState.replace_transcript(mut s: AppState, move items: Vec<TranscriptItem>) {
+    s.transcript.clear()
+    s.display_lines.clear()
+    s.vlist.clear()
+    s.vlist.set_follow_tail(true, s.viewport_rows)
+    let last: u64 = 0
+    for i in 0..items.len() {
+        if items[i].role == "user" { last = i }
+    }
+    s.mark_flushed()
+    for i in 0..items.len() {
+        if i == last { s.mark_flushed() }
+        s.push_item(items[i])
+    }
+}
+
+/// Lays the transcript out again when its width or folding changes. What was already written to scrollback stays written.
+pub fn AppState.set_layout(mut s: AppState, layout: TranscriptLayout) {
+    if s.layout == layout { return }
+    s.layout = layout
+    let follow = s.vlist.is_following_tail()
+    let old_total = s.vlist.total_rows()
+    let old_offset = s.vlist.offset()
+    s.display_lines.clear()
+    s.vlist.clear()
+    s.flushed_display_line_count = 0
+    for i in 0..s.transcript.len() {
+        s.push_rows(i)
+        if i + 1 == s.flushed_transcript_count { s.flushed_display_line_count = s.display_lines.len() }
+    }
+    if follow || old_total <= 0i64 {
+        s.vlist.set_follow_tail(true, s.viewport_rows)
+    } else {
+        // Keeps roughly the same place in the text.
+        s.vlist.scroll_to(old_offset * s.vlist.total_rows() / old_total, s.viewport_rows)
+    }
+}

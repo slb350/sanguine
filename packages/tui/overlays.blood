@@ -1,158 +1,306 @@
 namespace sanguine.tui
 
+/// Rows a panel takes besides its lines: a blank one above it, its title, and the rule under that.
+priv const PANEL_ROWS: u64 = 3
+/// A panel that would get fewer lines than this goes without its title.
+priv const LEAST_PANEL_LINES: u64 = 3
+priv const PICKER_ROWS: u64 = 12
+priv const REWIND_ROWS: u64 = 6
+priv const DIFF_PREVIEW_ROWS: u64 = 10
+priv const INTEROP_ROWS: u64 = 18
+/// How far the arguments of a tool call may grow before the transcript gets a share of the window.
+priv const QUESTION_ROWS: u64 = 7
+/// With fewer columns, there is no room to say how much of a question is not shown.
+priv const LEAST_QUESTION_COLS: u64 = 30
+priv const HELP: str = "/context /compact [focus] /rewind [id] /tree /model [name] /mode auto|sdd|manual /theme [name] /paste /clear-images /skill:<name> /interop /reload /fullscreen /quit\n\nCtrl+V pastes an image, Ctrl+F switches to fullscreen and back, Ctrl+O unfolds tool output, PgUp and PgDn scroll in fullscreen, Esc stops the turn."
+
+/// An open question or overlay. Each line takes one row.
+priv struct Panel {
+    priv key: str
+    /// Empty when there is no room for it.
+    priv title: str
+    /// Waits for an answer.
+    priv question: bool = false
+    /// Whether `lines` are only a note that the question does not fit.
+    priv unreadable: bool = false
+    priv lines: Vec<StyledLine>
+}
+
+priv fn panel_rows(p: Panel) -> u64 { p.lines.len() + if p.title.is_empty() { 0 } else { PANEL_ROWS } }
+
+/// The overlay in front. A tool that waits for approval comes before any but the question about the repository.
+pub fn AppState.shown_overlay(s: AppState) -> OverlayKind {
+    if s.approval is .Some(_) && s.overlay != .RepoTrust { .None } else { s.overlay }
+}
+
+/// The panel in front, in at most `rows` rows with lines of `cols` columns. What is left out for lack of room is counted, but a question shows in full or not at all.
+priv fn open_panel(s: AppState, cols: u64, rows: u64) -> Option<Panel> {
+    let framed = rows.saturating_sub(PANEL_ROWS)
+    let narrow = cols < LEAST_QUESTION_COLS
+    if framed >= LEAST_PANEL_LINES {
+        let .Some(titled) = panel_with(s, cols, framed) else { return .None }
+        if titled.lines.len() <= framed && !(titled.question && narrow) { return .Some(move titled) }
+    }
+    let .Some(p) = panel_with(s, cols, rows) else { return .None }
+    p.title = ""
+    if p.question && (p.lines.len() > rows || narrow) {
+        p.unreadable = true
+        p.lines = wrap_tinted("The window is too small for this question. Enlarge it, or press Esc for no.", cols, s.layout.width_method, .Text)
+    }
+    p.lines.truncate(rows)
+    .Some(move p)
+}
+
+/// The panel in front with `rows` lines, or more if it can't do with that.
+priv fn panel_with(s: AppState, cols: u64, rows: u64) -> Option<Panel> {
+    match s.shown_overlay() {
+        .None => match s.approval {
+            .Some(q) => .Some(approval_panel(s, q, cols, rows))
+            .None => .None
+        }
+        .RepoTrust => .Some(trust_panel(s, cols, rows))
+        .ContextHud => .Some(Panel {
+            key: "ctx_hud",
+            title: "Context Budget (Esc to close)",
+            lines: within(context_lines(s), rows),
+        })
+        .Tree => .Some(Panel {
+            key: "tree_nav",
+            title: "Session Tree (/tree — Up/Down, Enter, Esc)",
+            lines: picker_lines(s.tree_rows.len(), s.tree_picker_idx, std.num.min<u64>(rows, PICKER_ROWS), "(empty session)") { i =>
+                let r = s.tree_rows[i]
+                let mark = if r.active { "* " } else { "  " }
+                "${mark}[${r.id}] ${r.label}"
+            },
+        })
+        .ModelPicker => .Some(Panel {
+            key: "model_pick",
+            title: "Models (/model — Up/Down, Enter, Esc)",
+            lines: picker_lines(s.filtered_models.len(), s.model_picker_idx, std.num.min<u64>(rows, PICKER_ROWS), "(no matching models)") { i =>
+                s.filtered_models[i].clone()
+            },
+        })
+        .Rewind => .Some(Panel {
+            key: "rewind_nav",
+            title: "Rewind: [1] conversation, [2] files, [3/Enter] both, Esc",
+            lines: rewind_lines(s, cols, rows),
+        })
+        .Help => .Some(Panel {
+            key: "help",
+            title: "Commands and keys (Esc to close)",
+            lines: within(wrap_tinted(HELP, cols, s.layout.width_method, .Text), rows),
+        })
+        .Interop => .Some(Panel {
+            key: "interop_view",
+            title: "Cross-Harness Interop (read-only, Esc to close)",
+            lines: interop_lines(s, cols, std.num.min<u64>(rows, INTEROP_ROWS)),
+        })
+    }
+}
+
+priv fn draw_panel(p: Panel, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    // A question has a bar in the warning color.
+    let layout = if p.question {
+        tui.Box { width: .Fill, background: th.raised, border: .LeftThick, border_color: th.warn.foreground, padding: .x(1) }
+    } else {
+        tui.Box { width: .Fill }
+    }
+    if p.title.is_empty() {
+        layout.padding = .x(1)
+        v.col(layout) { mut v =>
+            for line in p.lines { draw_line(line, mut v) }
+        }
+        return
+    }
+    v.spacer(.Fill, .fixed(1))
+    tui.kit.panel(mut v, p.key, ui.tokens.fit_with(p.title, panel_columns(v.width().to_u64()), .Right, v.width_method), layout) { mut v =>
+        for line in p.lines { draw_line(line, mut v) }
+    }
+}
+
+/// The columns of a panel's lines: it keeps one free on either side, and a question has a bar on the left.
+priv fn panel_columns(window: u64) -> u64 { std.num.max<u64>(window.saturating_sub(3), 1) }
+
+/// `lines`, or as many as fit `rows` with a last one that counts the rest.
+priv fn within(move lines: Vec<StyledLine>, rows: u64) -> Vec<StyledLine> {
+    let total = lines.len()
+    if total <= rows { return lines }
+    let kept = rows.saturating_sub(1)
+    lines.truncate(kept)
+    lines.push(one_span("… ${count_lines(total - kept, " more")}", .Faint))
+    lines
+}
+
+/// One entry of a picker, on a filled bar when it is the selected one.
+priv fn choice_line(text: str, selected: bool) -> StyledLine {
+    StyledLine {
+        spans: [
+            TextSpan { text: if selected { "› " } else { "  " }, tint: .Accent, bold: true },
+            TextSpan { text: one_line(text), tint: if selected { .Text } else { .Muted }, bold: selected },
+        ],
+        block: if selected { .Selected } else { .Plain },
+    }
+}
+
+/// Where a view of `rows` of `n` entries starts so that the selected one is in it.
+priv fn first_in_view(n: u64, selected: u64, rows: u64) -> u64 {
+    if rows == 0 || n <= rows || selected < rows { 0 } else { std.num.min<u64>(selected, n - 1) + 1 - rows }
+}
+
+/// The `rows` of `n` entries that have the selected one among them, or `empty` when there are none.
+priv fn picker_lines(n: u64, selected: u64, rows: u64, empty: str, label: |u64| -> str) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    if n == 0 {
+        out.push(one_span(empty, .Text))
+        return out
+    }
+    let start = first_in_view(n, selected, rows)
+    for i in start..start + std.num.min<u64>(n, rows) { out.push(choice_line(label(i), i == selected)) }
+    out
+}
+
+priv fn context_lines(s: AppState) -> Vec<StyledLine> {
+    let rows: Vec<str> = [
+        "Total:    ${s.budget.total_tokens} / ${s.budget.n_ctx} tokens (${s.budget.percent_used()}%)",
+        "System:   ${s.budget.system_tokens} tokens",
+        "Tools:    ${s.budget.tools_tokens} tokens",
+        "History:  ${s.budget.history_tokens} tokens",
+        "Images:   ${s.budget.image_tokens} tokens",
+        "Tier 0:  ${s.compaction_tier0_pct}%  |  Tier 1:  ${s.compaction_tier1_pct}%",
+        "Decision: ${s.decision_model_label}",
+    ]
+    if !s.last_compaction_note.is_empty() { rows.push("Last:     ${s.last_compaction_note}") }
+    let out: Vec<StyledLine> = []
+    for row in rows { out.push(one_span(one_line(row), .Text)) }
+    out
+}
+
+priv fn interop_lines(s: AppState, cols: u64, rows: u64) -> Vec<StyledLine> {
+    let report = if s.interop_report.trim().is_empty() {
+        "(no external harnesses mounted; enable under [interop] in ~/.sanguine/config.toml)"
+    } else {
+        sanitize_display_text(s.interop_report.trim_end())
+    }
+    within(wrap_tinted(report, cols, s.layout.width_method, .Text), rows)
+}
+
+/// The checkpoints get up to half of the room the diff leaves, and the note always shows: it says what a rewind can't bring back.
+priv fn rewind_lines(s: AppState, cols: u64, rows: u64) -> Vec<StyledLine> {
+    let note = wrap_tinted("Note: git-ignored files, bash changes outside git, and writes outside the workspace are not saved or restored.", cols, s.layout.width_method, .Muted)
+    let room = std.num.max<u64>(rows.saturating_sub(note.len() + 1), 2)
+    let diff: Vec<StyledLine> = []
+    let reader = DiffReader {}
+    for line in s.rewind_diff_text.trim_end().split("\n") {
+        let text = sanitize_display_text(line)
+        let tint = diff_tint(mut reader, text)
+        diff.push(one_span(text, tint))
+    }
+    let entries = std.num.min<u64>(REWIND_ROWS, std.num.max<u64>(room.saturating_sub(diff.len()), room / 2))
+    let out = picker_lines(s.checkpoint_rows.len(), s.rewind_picker_idx, entries, "(no checkpoints recorded)") { i =>
+        let r = s.checkpoint_rows[i]
+        "[${r.entry_id}] ${sanguine.core.short_checkpoint_id(r.oid)} — ${r.note}"
+    }
+    if !s.checkpoint_rows.is_empty() {
+        let diff_rows = std.num.min<u64>(room.saturating_sub(out.len()), DIFF_PREVIEW_ROWS)
+        out.push(one_span("--- Diff preview ---", .Text))
+        for line in move within(move diff, diff_rows) { out.push(line) }
+    }
+    for line in move note { out.push(line) }
+    out
+}
+
 /// The keys that answer a question right now: with text in the prompt, letters go there.
 priv fn answer_keys(s: AppState, keys: str) -> str {
     if s.input.text().is_empty() { keys.clone() } else { "(clear the prompt to answer: $keys)" }
 }
 
-pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
-    match s.overlay {
-        .None => {}
-        .ContextHud => {
-            tui.kit.panel(mut v, "ctx_hud", "Context Budget (Esc to close)") { mut v =>
-                let pct = s.budget.percent_used()
-                v.text("Model:    ${s.pinned_model}")
-                v.text("Mode:     ${s.mode.label()}")
-                v.text("Total:    ${s.budget.total_tokens} / ${s.budget.n_ctx} tokens (${pct}%)")
-                v.text("System:   ${s.budget.system_tokens} tokens")
-                v.text("Tools:    ${s.budget.tools_tokens} tokens")
-                v.text("History:  ${s.budget.history_tokens} tokens")
-                v.text("Images:   ${s.budget.image_tokens} tokens")
-                v.text("Tier 0:  ${s.compaction_tier0_pct}%  |  Tier 1:  ${s.compaction_tier1_pct}%")
-                v.text_untrusted("Decision: ${s.decision_model_label}")
-                if !s.last_compaction_note.is_empty() {
-                    v.text_untrusted("Last:     ${sanitize_display_text(s.last_compaction_note)}")
-                }
-            }
-        }
-        .Tree => {
-            tui.kit.panel(mut v, "tree_nav", "Session Tree (/tree — Up/Down, Enter, Esc)") { mut v =>
-                if s.tree_rows.is_empty() {
-                    v.text("(empty session)")
-                } else {
-                    let limit = std.num.min<u64>(s.tree_rows.len(), 12)
-                    let start = if s.tree_picker_idx >= limit { s.tree_picker_idx - limit + 1 } else { 0 }
-                    let end = std.num.min<u64>(start + limit, s.tree_rows.len())
-                    for i in start..end {
-                        let r = s.tree_rows[i]
-                        let mark = if r.active { "* " } else { "  " }
-                        let sel = if i == s.tree_picker_idx { "> " } else { "  " }
-                        v.text_untrusted("${sel}${mark}[${r.id}] ${r.label}")
-                    }
-                }
-            }
-        }
-        .Rewind => {
-            tui.kit.panel(mut v, "rewind_nav", "Rewind (/rewind — Up/Down, [1] Conv / [2] Files / [3/Enter] Both, Esc)") { mut v =>
-                if s.checkpoint_rows.is_empty() {
-                    v.text("(no checkpoints recorded)")
-                } else {
-                    let limit = std.num.min<u64>(s.checkpoint_rows.len(), 6)
-                    let start = if s.rewind_picker_idx >= limit { s.rewind_picker_idx - limit + 1 } else { 0 }
-                    let end = std.num.min<u64>(start + limit, s.checkpoint_rows.len())
-                    for i in start..end {
-                        let r = s.checkpoint_rows[i]
-                        let sel = if i == s.rewind_picker_idx { "> " } else { "  " }
-                        let short = short_oid_label(r.oid)
-                        v.text_untrusted("${sel}[${r.entry_id}] ${short} — ${r.note}")
-                    }
-                    v.text("--- Diff preview ---")
-                    let dlines = s.rewind_diff_text.split("\n")
-                    let dlim = std.num.min<u64>(dlines.len(), 10)
-                    for i in 0..dlim {
-                        v.text_untrusted(sanitize_display_text(dlines[i]))
-                    }
-                    if dlines.len() > dlim {
-                        v.text("... (${dlines.len() - dlim} more lines)")
-                    }
-                }
-                v.text("Note: git-ignored files, bash changes outside git, and writes outside the workspace are not saved or restored.")
-            }
-        }
-        .ModelPicker => {
-            tui.kit.panel(mut v, "model_pick", "Models (/model — Up/Down, Enter, Esc)") { mut v =>
-                if s.filtered_models.is_empty() {
-                    v.text("(no matching models)")
-                } else {
-                    let limit = std.num.min<u64>(s.filtered_models.len(), 12)
-                    let start = if s.model_picker_idx >= limit { s.model_picker_idx - limit + 1 } else { 0 }
-                    let end = std.num.min<u64>(start + limit, s.filtered_models.len())
-                    for i in start..end {
-                        let m = s.filtered_models[i]
-                        let sel = if i == s.model_picker_idx { "> " } else { "  " }
-                        v.text_untrusted("${sel}${m}")
-                    }
-                }
-            }
-        }
-        .Interop => {
-            tui.kit.panel(mut v, "interop_view", "Cross-Harness Interop (/interop — read-only, Esc to close)") { mut v =>
-                if s.interop_report.trim().is_empty() {
-                    v.text("(no external harnesses mounted; enable under [interop] in ~/.sanguine/config.toml)")
-                } else {
-                    let lines = s.interop_report.split("\n")
-                    let limit = std.num.min<u64>(lines.len(), 18)
-                    for i in 0..limit {
-                        v.text_untrusted(sanitize_display_text(lines[i]))
-                    }
-                }
-            }
-        }
-        .RepoTrust => {
-            tui.kit.panel(mut v, "repo_trust", "Repository Trust Approval Required") { mut v =>
-                let width = panel_columns(mut v)
-                for part in ["Repo:   ${s.trust_repo_root}", "SHA256: ${s.trust_repo_hash}", "Reason: ${s.trust_repo_reason}"] {
-                    for line in wrap_lines(sanitize_display_text(part), width) { v.text_untrusted(line) }
-                }
-                v.text("Allow the extensions and MCP servers in this repository to run?")
-                v.text(answer_keys(s, "[y] Trust & Save / [n/Esc] Skip"))
-                v.text("The hash covers the files these configs name, not what those load.")
-            }
-        }
-    }
-    if s.overlay != .RepoTrust && s.approval is .Some(q) {
-        tui.kit.panel(mut v, "manual_gate", "Manual Mode Approval Required") { mut v =>
-            let width = panel_columns(mut v)
-            for line in wrap_lines("Allow mutating tool `${q.tool}`?", width) { v.text_untrusted(line) }
-            let keys = if q.tool == "bash" {
-                "[y] once / [a] this command (or script, any args while unchanged) for session / [n/Esc] deny"
-            } else {
-                "[y] once / [a] session / [n/Esc] deny"
-            }
-            let prompt_keys = answer_keys(s, keys)
-            if prompt_keys.len() <= width {
-                v.text(prompt_keys)
-            } else {
-                for seg in prompt_keys.split(" / ") {
-                    for line in wrap_lines(seg, width) { v.text(line) }
-                }
-            }
-            for line in wrap_lines(q.args, width) { v.text_untrusted(line) }
-        }
-    }
+/// The question comes first, then the keys, and the rest of the room is for the arguments.
+priv fn approval_panel(s: AppState, q: ApprovalQuestion, cols: u64, rows: u64) -> Panel {
+    let lines: Vec<StyledLine> = []
+    for line in wrap_lines("Allow mutating tool `${q.tool}`?", cols, QUESTION_ROWS) { lines.push(one_span(line, .Text)) }
+    let keys = answer_keys(s, if q.tool == "bash" {
+        "[y] once / [a] this command (or script, any args while unchanged) for session / [n/Esc] deny"
+    } else {
+        "[y] once / [a] session / [n/Esc] deny"
+    })
+    for line in wrapped(keys, cols, s.layout.width_method) { lines.push(one_span(line, .Text)) }
+    let room = std.num.max<u64>(rows.saturating_sub(lines.len()), least_rows(q.args, cols))
+    let most = std.num.max<u64>(QUESTION_ROWS, room * 2 / 3)
+    for line in wrap_lines(q.args, cols, std.num.min<u64>(room, most)) { lines.push(one_span(line, .Text)) }
+    Panel { key: "manual_gate", title: "Manual Mode Approval Required", question: true, lines }
 }
 
-priv const WRAPPED_LINES: u64 = 6
+/// The rows that `text` needs at least: the one that counts what is left out must not be the only one.
+priv fn least_rows(text: str, cols: u64) -> u64 { wrap_lines(text, cols, 2).len() }
 
-/// How much of a line fits a panel, which keeps a column free on either side.
-priv fn panel_columns(mut v: tui.View<UiMsg>) -> u64 {
-    let columns = v.width().to_u64()
-    if columns > 18 { columns - 2 } else { 16 }
+/// With little room, the note about the hash gives way.
+priv fn trust_panel(s: AppState, cols: u64, rows: u64) -> Panel {
+    let method = s.layout.width_method
+    let ask: Vec<str> = wrapped("Allow the extensions and MCP servers in this repository to run?", cols, method)
+    for line in wrapped(answer_keys(s, "[y] Trust & Save / [n/Esc] Skip"), cols, method) { ask.push(line.clone()) }
+    let note = wrapped("The hash covers the files these configs name, not what those load.", cols, method)
+    let hash = wrap_lines("SHA256: ${s.trust_repo_hash}", cols, QUESTION_ROWS)
+    let repo = "Repo:   ${spell_out(s.trust_repo_root)}"
+    let reason = "Reason: ${spell_out(s.trust_repo_reason)}"
+    let least = least_rows(repo, cols) + least_rows(reason, cols)
+    let room = rows.saturating_sub(ask.len() + hash.len())
+    let with_note = room >= note.len() + least
+    let left = std.num.max<u64>(room.saturating_sub(if with_note { note.len() } else { 0 }), least)
+    let lines: Vec<str> = wrap_lines(repo, cols, std.num.min<u64>(left - least_rows(reason, cols), QUESTION_ROWS))
+    left -= lines.len()
+    for line in hash { lines.push(line.clone()) }
+    for line in wrap_lines(reason, cols, std.num.min<u64>(left, QUESTION_ROWS)) { lines.push(line.clone()) }
+    for line in ask { lines.push(line.clone()) }
+    if with_note {
+        for line in note { lines.push(line.clone()) }
+    }
+    let out: Vec<StyledLine> = []
+    for line in lines { out.push(one_span(line, .Text)) }
+    Panel { key: "repo_trust", title: "Repository Trust Approval Required", question: true, lines: move out }
 }
 
-/// `text` broken up to fit `width` columns. No character is wider than it is long in bytes. What
-/// doesn't fit in `WRAPPED_LINES` is counted: the user must not take the part they see for all there is.
-priv fn wrap_lines(text: str, width: u64) -> Vec<str> {
+/// JSON with one space for every run of blanks between its tokens, so that they can't push the rest of it out of sight. Blanks in strings are part of what the tool gets.
+priv fn squeeze_json(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let quoted = false
+    let escaped = false
+    let blank = false
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !quoted && (b == ' ' || b == '\n' || b == '\r' || b == '\t') {
+            if !blank { out.push_byte(' ') }
+            blank = true
+            continue
+        }
+        blank = false
+        if quoted && !escaped && b == '\\' {
+            escaped = true
+        } else {
+            if b == '"' && !escaped { quoted = !quoted }
+            escaped = false
+        }
+        out.push_byte(b)
+    }
+    out.to_str() ?? ""
+}
+
+/// `text` broken up to fit `width` columns and at most `rows` rows, after a space where one comes late in the row. No character is wider than it is long in bytes. What doesn't fit is counted on the last row: the user must not take the part they see for all there is.
+priv fn wrap_lines(text: str, width: u64, rows: u64) -> Vec<str> {
     let out: Vec<str> = []
     let at: u64 = 0
-    while at < text.len() && out.len() < WRAPPED_LINES {
+    while at < text.len() {
         let rest = text[at..text.len()]
-        let cut = rest.floor_char_boundary(std.num.min<u64>(rest.len(), width))
+        let line_end = (try rest.find("\n")).ok() ?? rest.len()
+        let cut = rest.floor_char_boundary(std.num.min<u64>(line_end, width))
+        if cut < line_end && (try rest[0..cut].rfind(" ")) is .Ok(space) && space >= cut / 2 { cut = space + 1 }
+        let next = if cut == line_end && line_end < rest.len() { cut + 1 } else { cut }
+        if out.len() + 1 >= rows && next < rest.len() {
+            out.push("NOT SHOWN: ${rest.len()} more bytes")
+            break
+        }
         out.push(rest[0..cut].clone())
-        at += cut
-    }
-    if at < text.len() {
-        out.push("NOT SHOWN: ${text.len() - at} more bytes")
+        at += next
     }
     out
 }

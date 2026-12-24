@@ -85,8 +85,8 @@ pub fn WorkerCtx.tell(w: WorkerCtx, move msg: UiMsg) needs { terminal.TermWakeSy
     tell_ui(w.ui, w.waker, move msg)
 }
 
-priv fn WorkerCtx.notice(w: WorkerCtx, text: str) needs { terminal.TermWakeSys } {
-    w.tell(.StatusNotice { text: text.clone() })
+priv fn WorkerCtx.notice(w: WorkerCtx, text: str, level: sanguine.core.NoticeLevel = .Info) needs { terminal.TermWakeSys } {
+    w.tell(.StatusNotice { text: text.clone(), level })
 }
 
 /// Reads skills, MCP servers, and extensions from disk again and returns warnings. Those of the
@@ -181,9 +181,9 @@ priv fn WorkerCtx.report_reload(w: WorkerCtx, done: str, warnings: [str]) needs 
         return
     }
     for text in warnings {
-        w.tell(.SystemLine { text: "warning: $text" })
+        w.tell(.SystemLine { text: text.clone(), level: .Warning })
     }
-    w.notice("$done, with ${warnings.len()} warning(s): ${warnings[0]}")
+    w.notice("$done, with ${warnings.len()} warning(s): ${warnings[0]}", .Warning)
 }
 
 priv fn WorkerCtx.switch_model(
@@ -202,7 +202,7 @@ priv fn WorkerCtx.switch_model(
     let .Ok(api_key) = move key else {
         let hint = if spec.auth_mode == .OAuth { "run `sanguine auth login ${spec.provider}`" } else { "check `sanguine doctor`" }
         let kept = std.sync.Shared.with_mutex(w.sess) { s => s.pinned_selector() }
-        w.notice("no credentials for `${spec.provider}` ($hint); kept $kept")
+        w.notice("no credentials for `${spec.provider}` ($hint); kept $kept", .Warning)
         return
     }
     let ts = sanguine.core.wall_ms()
@@ -221,12 +221,12 @@ priv fn WorkerCtx.load_skill(w: WorkerCtx, name: str) needs { terminal.TermWakeS
     let body = match move loaded {
         .Ok(text) => text
         .Err(why) => {
-            w.notice(why)
+            w.notice(why, .Warning)
             return
         }
     }
     if body.trim().is_empty() {
-        w.notice("skill `$name` is empty")
+        w.notice("skill `$name` is empty", .Warning)
         return
     }
     let ts = sanguine.core.wall_ms()
@@ -261,7 +261,7 @@ priv fn WorkerCtx.trust_repo(w: WorkerCtx, shown_hash: str) needs {
             hash: now,
             reason: "the repository changed while this prompt was open; nothing was approved",
         })
-        .Err(_) => w.notice("failed to save the trust approval; repository not loaded")
+        .Err(_) => w.notice("failed to save the trust approval; repository not loaded", .Error)
     }
 }
 
@@ -350,22 +350,14 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
                 let _ = s.select_branch(leaf_id, ts)
                 let nm = s.replay_mode_from_branch()
                 let _ = s.persist()
-                let (_, bud) = sanguine.agent.build_request(s.active_branch().view_of(), s.model_spec.n_ctx)
-                s.last_budget = bud
-                let bsnap = sanguine.core.ContextBudgetSnapshot {
-                    n_ctx: bud.n_ctx,
-                    system_tokens: bud.system_tokens,
-                    tools_tokens: bud.tools_tokens,
-                    history_tokens: bud.history_tokens,
-                    image_tokens: bud.image_tokens,
-                }
+                let budget = s.measure_context()
                 (
                     sanguine.agent.build_tree_rows(s),
                     build_checkpoint_rows(s),
                     s.extension_states_on_branch(),
                     nm,
                     build_branch_transcript(s),
-                    bsnap,
+                    budget.snapshot(),
                 )
             }
             std.sync.Shared.with(w.live_mode) { a =>

@@ -1,0 +1,92 @@
+namespace sanguine.llm
+
+test "a config that is not TOML says where it goes wrong" {
+    let why = config_error("mode = \"manual\"\nmodels = [unclosed\n")
+    assert why.contains("line 2") && why.contains("column") && !why.contains("ConfigError")
+}
+
+test "a setting that is misspelled or in the wrong place is named, with the ones there are" {
+    for (src, culprit, choice) in [
+        ("modee = \"manual\"\n", "`modee`", "mode,"),
+        ("[interop]\nclaude = true\n", "`interop.claude`", "antigravity"),
+        ("[compaction]\ntier_0 = 50\n", "`compaction.tier_0`", "tier0_pct"),
+        ("[providers.lan]\nbase_ulr = \"http://x\"\n", "`providers.lan.base_ulr`", "base_url"),
+        ("[models.\"lan/m\"]\nctx = 5\n", "`models.lan/m.ctx`", "n_ctx"),
+        ("[oauth.x]\nclient = \"c\"\n", "`oauth.x.client`", "client_id"),
+        ("[theme]\nacent = \"#fff\"\n", "`theme.acent`", "preset, background"),
+    ] {
+        let why = config_error(src)
+        assert why.contains(culprit) && why.contains(choice)
+    }
+}
+
+test "a setting of the wrong kind is refused, not ignored" {
+    for (src, culprit, wanted, got) in [
+        ("default_model = 5\n", "default_model", "a string", "an integer"),
+        ("decision_model = true\n", "decision_model", "a string", "a boolean"),
+        ("mode = 1\n", "mode", "a string", "an integer"),
+        ("mode = \"yolo\"\n", "mode", "auto, sdd or manual", "\"yolo\""),
+        ("max_steps_per_turn = 0\n", "max_steps_per_turn", "above 0", "0"),
+        ("max_steps_per_turn = \"ten\"\n", "max_steps_per_turn", "a whole number", "\"ten\""),
+        ("compaction = 5\n", "compaction", "a table", "an integer"),
+        ("[compaction]\ntier0_pct = 120\n", "compaction.tier0_pct", "from 1 to 100", "120"),
+        ("[interop]\npi = \"yes\"\n", "interop.pi", "true or false", "\"yes\""),
+        ("providers = []\n", "providers", "a table", "a list"),
+        ("[providers]\nlan = \"http://x\"\n", "providers.lan", "a table", "a string"),
+        ("[providers.lan]\nkind = \"llama\"\n", "providers.lan.kind", "local_openai", "\"llama\""),
+        ("[providers.lan]\nreplay_reasoning = 1\n", "providers.lan.replay_reasoning", "true or false", "an integer"),
+        ("[providers.lan]\napi_key_cmd = \"op read x\"\n", "providers.lan.api_key_cmd", "a list of strings", "a string"),
+        ("[providers.lan]\napi_key_cmd = [\"op\", 5]\n", "providers.lan.api_key_cmd", "a list of strings", "an integer"),
+        ("[models.\"lan/m\"]\nn_ctx = -1\n", "models.lan/m.n_ctx", "above 0", "-1"),
+        ("[models.\"lan/m\"]\nsupports_images = \"no\"\n", "models.lan/m.supports_images", "true or false", "\"no\""),
+        ("[oauth.x]\nauth_url = \"a\"\ntoken_url = \"t\"\nclient_id = \"c\"\ncallback_port = 70000\n", "oauth.x.callback_port", "65535", "70000"),
+    ] {
+        let why = config_error(src)
+        assert why.contains(culprit) && why.contains(wanted) && why.contains("(got ${got})")
+    }
+    let half = config_error("[oauth.x]\nauth_url = \"a\"\n")
+    assert half.contains("oauth.x") && half.contains("token_url") && half.contains("client_id")
+}
+
+test "extra_body_json has to be a JSON object" {
+    for json in ["[1]", "{bad", "5"] {
+        let why = config_error("[models.\"lan/m\"]\nextra_body_json = \"${json}\"\n")
+        assert why.contains("models.lan/m.extra_body_json") && why.contains("a JSON object")
+    }
+}
+
+test "a model setting needs the provider in its name" {
+    for name in ["m", "/m", "lan/"] {
+        let why = config_error("[models.\"${name}\"]\nn_ctx = 5\n")
+        assert why.contains("models.${name}") && why.contains("provider/model")
+    }
+}
+
+test "port 0 lets the system choose, as it does when there is none" {
+    let cfg = SanguineConfig.parse_toml("[oauth.x]\nauth_url = \"a\"\ntoken_url = \"t\"\nclient_id = \"c\"\ncallback_port = 0\n")?
+    assert cfg.oauth_providers[0].callback_port == 0
+}
+
+test "an error does not repeat what may be a key" {
+    for src in ["[providers]\nlan = \"sk-1\"\n", "providers = \"sk-1\"\n", "[providers.lan]\napi_key_cmd = \"echo sk-1\"\n", "[providers.lan]\napi_key = \"sk-1\"\n"] {
+        let why = config_error(src)
+        assert why.contains("providers") && !why.contains("sk-1")
+    }
+}
+
+test "every setting there is loads" {
+    let cfg = SanguineConfig.parse_toml("default_model = \"lan/m\"\ndecision_model = \"lan/s\"\nmode = \"sdd\"\nmax_steps_per_turn = 9\n[compaction]\ntier0_pct = 40\ntier1_pct = 60\n[interop]\nantigravity = true\npi = true\ncodex = true\n[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://x\"\napi_key_env = \"K\"\napi_key_cmd = [\"op\", \"read\"]\nreplay_reasoning = false\n[models.\"lan/m\"]\nn_ctx = 5000\nmax_output_tokens = 700\nsupports_images = true\nextra_body_json = \"{}\"\n[oauth.x]\nauth_url = \"a\"\ntoken_url = \"t\"\nclient_id = \"c\"\nscopes = \"s\"\ncallback_port = 80\ncallback_path = \"/p\"\nallowed_hosts = [\"h\"]\n[theme]\npreset = \"crimson\"\n")?
+    assert cfg == SanguineConfig {
+        default_model: "lan/m",
+        decision_model: "lan/s",
+        mode: .Sdd,
+        max_steps_per_turn: 9,
+        providers: [ProviderConfig { name: "lan", kind: .Some(.LocalOpenAi), base_url: "http://x", api_key_env: "K", api_key_cmd: ["op", "read"], replay_reasoning: .Some(false) }],
+        models: [ModelOverride { selector: "lan/m", n_ctx: 5000, max_output_tokens: 700, supports_images: .Some(true), extra_body_json: "{}" }],
+        compaction: CompactionConfig { tier0_pct: 40, tier1_pct: 60 },
+        interop: InteropConfig { antigravity: true, pi: true, codex: true },
+        oauth_providers: [OAuthConfig { name: "x", auth_url: "a", token_url: "t", client_id: "c", scopes: "s", callback_port: 80, callback_path: "/p", allowed_hosts: ["h"] }],
+        theme: ThemeConfig { preset: .Crimson },
+    }
+    assert SanguineConfig.parse_toml("")? == SanguineConfig.default()
+}

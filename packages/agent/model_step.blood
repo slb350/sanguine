@@ -119,8 +119,10 @@ priv fn apply_stream_event(
     match move ev {
         .TextDelta { text } => {
             let i = open_draft(mut d, .Text)
+            // Another text block of the same reply is set apart, as in `Message.text`.
+            let gap = d.blocks[i].body.is_empty() && !text.is_empty() && d.blocks[0..i].any({ b => b.kind == .Text && !(b.body.to_str() ?? "").trim().is_empty() })
             d.blocks[i].body.push_str(text)
-            emit(out_events, .TextDelta { text })
+            emit(out_events, .TextDelta { text: if gap { "\n\n${text}" } else { text } })
         }
         .ThinkingDelta { text } => {
             let i = open_draft(mut d, .Thinking)
@@ -264,7 +266,7 @@ priv fn run_model_step(
         sreq,
         kind,
         cancel,
-        { notice => emit(out_events, .StatusNotice { text: redact_secret(notice, sess.api_key) }) },
+        { notice => emit(out_events, .StatusNotice { text: redact_secret(notice, sess.api_key), level: .Warning }) },
         { ev => apply_stream_event(mut draft, ev.clone(), out_events) },
     )
     match outcome {

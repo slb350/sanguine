@@ -8,13 +8,8 @@ pub enum OverlayKind {
     ContextHud
     ModelPicker
     Interop
+    Help
     RepoTrust
-}
-
-@derive(Eq, Show)
-pub struct TranscriptItem {
-    pub role: str
-    pub body: str
 }
 
 @derive(Eq, Show)
@@ -29,14 +24,14 @@ pub enum UiMsg {
     /// `text` could not be sent; give it back to the user (with any attached images).
     ReturnPrompt { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     ImageAttached { block: sanguine.core.ContentBlock }
-    PasteDone { block: Option<sanguine.core.ContentBlock>, notice: str }
+    PasteDone { block: Option<sanguine.core.ContentBlock>, notice: str, level: sanguine.core.NoticeLevel = .Info }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
     ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
-    ExtToast { ext: str, text: str }
+    ExtToast { ext: str, text: str, level: sanguine.core.NoticeLevel = .Info }
     ExtCommands { cmds: Vec<str> }
     InteropReport { report: str }
-    SystemLine { text: str }
-    StatusNotice { text: str }
+    SystemLine { text: str, level: sanguine.core.NoticeLevel = .Info }
+    StatusNotice { text: str, level: sanguine.core.NoticeLevel = .Info }
     ModelUpdated { selector: str, n_ctx: u64, supports_images: bool = true }
     ModeUpdated { mode: sanguine.core.ExecutionMode }
     TranscriptReplaced { items: Vec<TranscriptItem> }
@@ -66,6 +61,25 @@ pub struct TuiConfig {
     pub inline_rows: u16 = 16u16
 }
 
+/// A tool call in progress, with what it has put out so far.
+@derive(Eq, Show)
+pub struct RunningTool {
+    pub id: str
+    pub name: str
+    pub detail: str
+    pub output: str = ""
+}
+
+/// A prompt that waits for the model to get it.
+@derive(Eq, Show)
+pub struct QueuedLine {
+    pub text: str
+    /// `text` with the names of its images.
+    pub shown: str
+    /// Whether it goes to the model as soon as it can, ahead of every follow-up.
+    pub steer: bool
+}
+
 pub struct AppState {
     pub pinned_model: str
     pub mode: sanguine.core.ExecutionMode
@@ -84,29 +98,46 @@ pub struct AppState {
     pub fullscreen: bool
     pub overlay: OverlayKind
     pub transcript: Vec<TranscriptItem>
-    pub display_lines: Vec<str>
+    pub display_lines: Vec<StyledLine>
+    /// The role of the last item that has lines on display.
+    pub last_shown_role: str = ""
+    pub layout: TranscriptLayout = TranscriptLayout {}
+    pub theme_config: sanguine.llm.ThemeConfig = sanguine.llm.ThemeConfig {}
+    /// The preset picked with `/theme` for this run, over the configured one.
+    pub theme_choice: Option<sanguine.llm.ThemePreset> = .None
+    pub look: TerminalLook = TerminalLook {}
+    /// Whether the terminal has said what its background is.
+    pub look_reported: bool = false
+    /// Whether the terminal has had the time to do that.
+    pub look_overdue: bool = false
+    pub cwd_label: str = ""
     pub vlist: tui.VList
+    /// The rows of history that the last frame showed.
     pub viewport_rows: i64
-    pub live_text: std.bytes.Bytes
+    pub live: LiveReply
     pub live_thinking: std.bytes.Bytes
-    pub active_tool: Option<str>
-    pub active_tools: Vec<(str, str)>
-    priv active_tool_args: Vec<(str, str)>
-    priv active_tool_outputs: Vec<(str, str)>
-    pub last_tool_args: str
-    pub last_tool_output: str
-    pub queued_steers: Vec<str>
-    pub queued_followups: Vec<str>
+    /// The tool calls in progress, in the order they started.
+    pub running: Vec<RunningTool>
+    /// What the user sent while the worker was busy, in the order the model gets it.
+    pub queued: Vec<QueuedLine> = []
+    /// The prompt that is in the transcript already, from when it was sent, though the model has yet to get it.
+    pub sent: Option<str> = .None
+    /// Notes that go below the reply in progress.
+    pub after_reply: Vec<str> = []
+    /// Set with `notify`.
     pub status_notice: str
+    pub notice_level: sanguine.core.NoticeLevel = .Info
     pub busy: bool
     pub input: tui.TextInputState
     pub pending_mode_switch: Option<sanguine.core.ExecutionMode>
     pub approval: Option<ApprovalQuestion>
     pub model_picker_idx: u64
     pub tree_picker_idx: u64
+    /// Whether the transcript has all of a turn that ended after the last frame.
+    pub turn_ended: bool = false
     pub flushed_transcript_count: u64 = 0
     pub flushed_display_line_count: u64 = 0
-    pub configured_inline_rows: u16 = 16u16
+    /// The rows of the last inline frame, which have to be erased when it ends.
     pub last_inline_rows: u16 = 16u16
     pub pending_quit: bool = false
     pub pending_unknown_slash: bool = false
@@ -130,6 +161,10 @@ pub struct AppState {
     pub now_ms: u64 = 0
     /// When the open approval question appeared.
     pub question_since_ms: u64 = 0
+    /// Whether the last frame had room for the open question. Letters don't answer one that can't be read.
+    pub question_shown: bool = true
+    /// Set to take the keyboard back from an extension's button.
+    pub refocus_prompt: bool = false
     pub trust_repo_root: str = ""
     pub trust_repo_hash: str = ""
     pub trust_repo_reason: str = ""
@@ -158,16 +193,9 @@ pub fn AppState.new(
         display_lines: [],
         vlist: move vl,
         viewport_rows: 12i64,
-        live_text: std.bytes.Bytes.new(),
+        live: LiveReply.new(),
         live_thinking: std.bytes.Bytes.new(),
-        active_tool: .None,
-        active_tools: [],
-        active_tool_args: [],
-        active_tool_outputs: [],
-        last_tool_args: "",
-        last_tool_output: "",
-        queued_steers: [],
-        queued_followups: [],
+        running: [],
         status_notice: "",
         busy: false,
         input: tui.TextInputState.single_line(),
@@ -177,7 +205,6 @@ pub fn AppState.new(
         tree_picker_idx: 0,
         flushed_transcript_count: 0,
         flushed_display_line_count: 0,
-        configured_inline_rows: 16u16,
         last_inline_rows: 16u16,
         pending_quit: false,
         pending_unknown_slash: false,
@@ -198,6 +225,19 @@ pub fn AppState.new(
         trust_repo_hash: "",
         trust_repo_reason: "",
     }
+}
+
+/// Shows `text` above the prompt until the next notice or prompt.
+pub fn AppState.notify(mut s: AppState, text: str, level: sanguine.core.NoticeLevel = .Info) {
+    s.status_notice = sanitize_display_text(text)
+    s.notice_level = level
+}
+
+/// Moves the reply streamed so far into the transcript, and the notes that waited for it to end.
+pub fn AppState.end_live_reply(mut s: AppState) {
+    let text = s.live.take()
+    if !text.trim().is_empty() { s.push_transcript_line("assistant", text) }
+    for note in std.mem.take(mut s.after_reply) { s.push_transcript_line("system", note) }
 }
 
 pub fn AppState.apply_widget_update(mut s: AppState, move upd: sanguine.ext.WidgetUpdate) {
@@ -225,61 +265,11 @@ pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
     dismissed
 }
 
-pub fn AppState.replace_transcript(mut s: AppState, move items: Vec<TranscriptItem>) {
-    s.transcript.clear()
-    s.display_lines.clear()
-    s.vlist = tui.VList.new(256)
-    s.vlist.set_follow_tail(true, s.viewport_rows)
-    for it in move items {
-        s.push_transcript_line(it.role, it.body)
-    }
-    s.flushed_transcript_count = s.transcript.len()
-    s.flushed_display_line_count = s.display_lines.len()
-}
-
-pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
-    let clean = sanitize_display_text(body)
-    s.transcript.push(TranscriptItem { role: role.clone(), body: clean.clone() })
-    let lines = if role == "assistant" {
-        render_markdown_lines(clean, 96)
-    } else {
-        clean.split("\n")
-    }
-    if lines.is_empty() {
-        s.display_lines.push("[${role}]")
-        let _ = s.vlist.push(1i64)
-    } else {
-        for i in 0..lines.len() {
-            let formatted = if i == 0 { "[${role}] ${lines[i]}" } else { "  ${lines[i]}" }
-            s.display_lines.push(formatted)
-            let _ = s.vlist.push(1i64)
-        }
-    }
-}
-
-priv fn take_keyed_value(mut items: Vec<(str, str)>, id: str) -> Option<str> {
-    for i in 0..items.len() {
-        if items[i].0 == id {
-            let v = items[i].1.clone()
-            if (try items.remove(i)) is .Err(_) {}
-            return .Some(v)
-        }
+priv fn AppState.take_running(mut s: AppState, id: str) -> Option<RunningTool> {
+    for i in 0..s.running.len() {
+        if s.running[i].id == id { return (try s.running.remove(i)).ok() }
     }
     .None
-}
-
-priv fn append_keyed_output(mut items: Vec<(str, str)>, id: str, chunk: str) {
-    for i in 0..items.len() {
-        if items[i].0 == id {
-            if items[i].1.is_empty() {
-                items[i].1 = chunk.clone()
-            } else if items[i].1.len() < 400 {
-                items[i].1 = "${items[i].1}\n${chunk}"
-            }
-            return
-        }
-    }
-    items.push((id.clone(), chunk.clone()))
 }
 
 pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentEvent) {
@@ -288,83 +278,50 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             s.pinned_model = model
             s.mode = mode
             s.busy = true
-            s.live_text.clear()
+            let _ = s.live.take()
             s.live_thinking.clear()
-            s.active_tool = .None
-            s.active_tools.clear()
-            s.active_tool_args.clear()
-            s.active_tool_outputs.clear()
-            s.last_tool_args = ""
-            s.last_tool_output = ""
-            s.queued_steers.clear()
+            s.running.clear()
+        }
+        .PromptTaken { text, images } => {
+            // It comes after whatever is still in progress.
+            s.end_live_reply()
+            if s.sent == .Some(text.clone()) {
+                s.sent = .None
+            } else {
+                s.forget_queued(text)
+                s.push_transcript_line("user", format_prompt_transcript(text, images.view_of()))
+            }
         }
         .TextDelta { text } => {
-            s.live_text.push_str(sanitize_display_text(text))
+            s.live_thinking.clear()
+            s.live.push(text)
         }
         .ThinkingDelta { text } => {
             s.live_thinking.push_str(sanitize_display_text(text))
         }
         .ToolCallStart { id, name, args_json } => {
-            // Preserve chronological order: flush any assistant preamble emitted before this tool call
-            if s.live_text.len() > 0 {
-                let pre = s.live_text.to_str() ?? ""
-                if !pre.trim().is_empty() {
-                    s.push_transcript_line("assistant", pre)
-                }
-                s.live_text.clear()
-            }
-            let cname = sanitize_display_text(name)
-            let cargs = sanitize_display_text(args_json)
-            let cut = cargs.floor_char_boundary(120)
-            let short_args = cargs[0..cut].clone()
-            s.active_tools.retain({ pair => pair.0 != id })
-            s.active_tools.push((id.clone(), cname.clone()))
-            let _ = take_keyed_value(mut s.active_tool_args, id)
-            s.active_tool_args.push((id.clone(), short_args.clone()))
-            let _ = take_keyed_value(mut s.active_tool_outputs, id)
-            s.active_tool = .Some(cname)
-            s.last_tool_args = short_args
-            s.last_tool_output = ""
+            // Text from before the call belongs above it.
+            s.end_live_reply()
+            s.live_thinking.clear()
+            let _ = s.take_running(id)
+            s.running.push(RunningTool { id, name: one_line(name), detail: tool_detail(args_json) })
         }
         .ToolOutputDelta { id, chunk } => {
-            let clean = sanitize_display_text(chunk)
-            s.status_notice = clean.clone()
-            append_keyed_output(mut s.active_tool_outputs, id, clean)
-            if s.last_tool_output.is_empty() {
-                s.last_tool_output = clean
-            } else if s.last_tool_output.len() < 400 {
-                s.last_tool_output = "${s.last_tool_output}\n${clean}"
+            for t in mut s.running {
+                if t.id == id { t.output = if t.output.is_empty() { chunk.clone() } else { "${t.output}\n${chunk}" } }
             }
         }
-        .ToolCallEnd { id, name, is_error, diff_preview } => {
-            s.active_tools.retain({ pair => pair.0 != id })
-            if s.active_tools.is_empty() {
-                s.active_tool = .None
-                s.clear_ext_slot(.ToolRenderer)
-            } else {
-                s.active_tool = .Some(s.active_tools[s.active_tools.len() - 1].1.clone())
+        .ToolCallEnd { id, name, is_error, diff_preview, note } => {
+            let (detail, output): (str, str) = match s.take_running(id) {
+                .Some(t) => (t.detail, t.output)
+                .None => ("", "")
             }
-            let args = take_keyed_value(mut s.active_tool_args, id) ?? s.last_tool_args.clone()
-            let output = take_keyed_value(mut s.active_tool_outputs, id) ?? s.last_tool_output.clone()
-            let tag = if is_error { "error" } else { "ok" }
-            let header = if args.is_empty() {
-                "[tool:$name $tag]"
-            } else {
-                "[tool:$name $tag] ${args}"
-            }
-            let body = match diff_preview {
-                .Some(d) => "${header}\n${d}"
-                .None => if !output.is_empty() {
-                    "${header}\n${output}"
-                } else {
-                    header
-                }
-            }
-            if s.active_tools.is_empty() {
-                s.last_tool_args = ""
-                s.last_tool_output = ""
-            }
-            s.push_transcript_line("tool", body)
+            if s.running.is_empty() { s.clear_ext_slot(.ToolRenderer) }
+            s.push_item(TranscriptItem {
+                role: "tool",
+                body: diff_preview ?? output,
+                tool: .Some(ToolTitle { name, detail, failed: is_error, note }),
+            })
         }
         .TurnUsage { usage } => {
             let total = usage.input_tokens + usage.output_tokens + usage.cache_read_tokens + usage.cache_write_tokens
@@ -391,39 +348,26 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
         }
         // The worker isn't done until `WorkerIdle`: hooks run after a turn, and prompts may wait.
         .TurnDone { reason } => {
-            s.active_tool = .None
-            s.active_tools.clear()
-            s.active_tool_args.clear()
-            s.active_tool_outputs.clear()
-            s.queued_steers.clear()
-            // The first of them is up next.
-            if reason == .Cancelled {
-                s.queued_followups.clear()
-            } else {
-                if (try s.queued_followups.remove(0)) is .Err(_) {}
-            }
-            if s.live_text.len() > 0 {
-                let final_txt = s.live_text.to_str() ?? ""
-                s.push_transcript_line("assistant", final_txt)
-                s.live_text.clear()
-            }
+            s.running.clear()
+            s.end_live_reply()
             s.live_thinking.clear()
+            s.turn_ended = true
             if reason == .Cancelled {
-                s.status_notice = "turn cancelled"
+                s.notify("turn cancelled")
             } else if reason == .Refusal {
-                s.status_notice = "model refused request"
+                s.notify("model refused request", .Warning)
             } else if reason == .MaxTokens {
-                s.status_notice = "stopped at the model's output limit"
+                s.notify("stopped at the model's output limit", .Warning)
             }
         }
-        .PromptUnsent { text, images } => s.take_back_with_images(text, images.view_of())
-        .StatusNotice { text } => {
-            s.status_notice = sanitize_display_text(text)
+        .PromptUnsent { text, images } => {
+            s.forget_queued(text)
+            s.take_back_with_images(text, images.view_of())
         }
+        .StatusNotice { text, level } => s.notify(text, level)
         .Error { message } => {
-            s.queued_steers.clear()
-            s.queued_followups.clear()
-            s.status_notice = "error: ${sanitize_display_text(message)}"
+            // The error came after the text it cut short.
+            s.end_live_reply()
             s.push_transcript_line("error", message)
         }
     }

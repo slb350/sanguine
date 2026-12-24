@@ -1,0 +1,62 @@
+namespace sanguine.tui
+
+priv fn layout_state(fullscreen: bool) -> AppState {
+    AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], fullscreen)
+}
+
+test "the first inline frame after focus_prompt_input never moves up into scrollback" {
+    let st = layout_state(false)
+    let cfg = tui.RunConfig { alt_screen: false, inline_rows: 16u16 }
+    let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false), cfg)
+    // `tui.run` sizes the runtime to the terminal, then draws from the top left of the reserved rows.
+    rt.resize(110u16, 34u16)
+    let _ = rt.render(1u64, { mut v => draw_frame(mut st, mut v) })
+    let out = rt.out.to_str() ?? ""
+    let erase = out.find("\u{1b}[J") ?? 0
+    assert erase > 0
+    assert !out[0..erase].contains("A")
+}
+
+test "fullscreen transcript fills the terminal without waiting for a resize event" {
+    let st = layout_state(true)
+    for i in 0..20u64 {
+        st.push_transcript_line("system", "line-${i}-end")
+    }
+    let app = tui.TestApp.new<UiMsg>(100u16, 34u16)
+    focus_prompt_input(mut app.rt)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("line-0-end") && app.text().contains("line-19-end")
+}
+
+test "tool output leaves the notice line alone" {
+    let st = layout_state(false)
+    st.apply_agent_event(.StatusNotice { text: "mode switched to manual" })
+    st.apply_agent_event(.ToolCallStart { id: "c1", name: "read", args_json: "{}" })
+    st.apply_agent_event(.ToolOutputDelta { id: "c1", chunk: "first\nsecond\n" })
+    assert st.status_notice == "mode switched to manual"
+    st.apply_agent_event(.ToolCallEnd { id: "c1", name: "read", is_error: false, diff_preview: .None })
+    assert st.status_notice == "mode switched to manual"
+}
+
+test "a notice takes its color from its level, whatever its words" {
+    let st = layout_state(false)
+    st.apply_agent_event(.StatusNotice { text: "compaction failed: no route", level: .Error })
+    assert notice_lines(st, false)[0].spans[0].tint == .Error
+    let _ = handle_msg(mut st, .StatusNotice { text: "read 3 warning signs" })
+    assert notice_lines(st, false)[0].spans[0].tint == .Muted
+    let _ = handle_msg(mut st, .RewindFailed { message: "disk full", restore_prompt: "" })
+    assert notice_lines(st, false)[0].spans[0].tint == .Error
+    let _ = handle_msg(mut st, .SystemLine { text: "skipped a server", level: .Warning })
+    let last = st.display_lines[st.display_lines.len() - 1]
+    assert last.plain() == "warning: skipped a server" && last.spans[0].tint == .Warning
+}
+
+test "the newest text stays in view above a question however long it is" {
+    let st = layout_state(true)
+    for i in 0..60u64 { st.push_transcript_line("system", "row-${i}-end") }
+    let args = "{\"command\":\"${std.text.repeat("word ", 200)}\"}"
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: args })
+    let app = tui.TestApp.new<UiMsg>(80u16, 30u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("row-59-end") && app.text().contains("[y]") && app.text().contains("Ask Sanguine")
+}

@@ -307,6 +307,7 @@ test "tier1 uses lean standalone prompt without tools when decision model differ
         let body = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].body.clone() }
         assert !body.contains("BIG_SESSION_SYSTEM_PROMPT")
         assert !body.contains("\"tools\"")
+        assert body.contains("] user:") && !body.contains("Role.")
     }
 }
 

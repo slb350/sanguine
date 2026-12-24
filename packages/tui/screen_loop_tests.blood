@@ -1,0 +1,305 @@
+namespace sanguine.tui
+
+/// What happens at the terminal in a test, in order.
+priv enum AtTerminal {
+    Type { text: str }
+    /// All of them before the program wakes up.
+    Tell { msgs: Vec<UiMsg> }
+    /// Until the program has written this since the step before.
+    See { text: str }
+    /// The window gets this many columns and rows, and the program is told so or has to look.
+    Size { cols: u16, rows: u16, told: bool = true }
+}
+
+/// How blanking the sixteen rows of the region ends.
+priv const ROWS_BLANKED: str = "\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}8"
+/// How long the program gets to do what a step waits for.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+/// A terminal of 80 by 24: the user's end, then the program's.
+priv fn open_pty() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let linux = std.os.linux()
+    let flags = std.os.O_RDWR | if linux { 0x100i32 } else { 0x20000i32 }
+    let user = std.os.Libc.open("/dev/ptmx", flags, 0u32)?
+    let v = std.os.SockValue { bytes: [0u8; 128] }
+    let name = if linux {
+        let _ = std.os.Libc.ioctl(user, 0x4004_5431u64, mut v)?
+        let _ = std.os.Libc.ioctl(user, 0x8004_5430u64, mut v)?
+        "/dev/pts/${std.os.SockValue.load_u32_le(v, 0u64)}"
+    } else {
+        for request in [0x2000_7454u64, 0x2000_7452u64, 0x4080_7453u64] { let _ = std.os.Libc.ioctl(user, request, mut v)? }
+        std.text.from_utf8_lossy(v.bytes[0u64..std.bytes.find_byte(v.bytes, 0u64, 128u64, 0u8)])
+    }
+    let program = std.os.Libc.open(name, flags, 0u32)?
+    set_size(program, 80, 24)?
+    (user, program)
+}
+
+priv fn set_size(fd: i32, cols: u16, rows: u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let size = std.os.SockValue { bytes: [0u8; 128] }
+    std.os.SockValue.put_u32_le(mut size, 0u64, (cols.to_u32() << 16) | rows.to_u32())
+    let _ = std.os.Libc.ioctl(fd, if std.os.linux() { 0x5414u64 } else { 0x8008_7467u64 }, mut size)?
+}
+
+/// Goes through `steps` and returns all that the program wrote until `done`.
+priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, waker: terminal.Waker, done: std.tasks.CancelToken) -> str needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let seen = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let at: u64 = 0
+    let from: u64 = 0
+    let give_up = std.sys.Clock.now() + PATIENCE_NS
+    while !done.is_cancelled() {
+        if std.os.term_poll(user, std.os.POLLIN, 10) == 1 {
+            let n: i64 = (try std.os.Libc.read(user, mut chunk)).ok() ?? 0i64
+            if n <= 0 { break }
+            seen.push_bytes(chunk[0..n.to_u64()])
+        }
+        if at == steps.len() { continue }
+        let waits = match steps[at] {
+            .See { text } => !std.text.from_utf8_lossy(seen.view_of()[from..seen.len()]).contains(text)
+            _ => false
+        }
+        // Whatever a step waited for in vain, the test finds missing at the end.
+        if waits && std.sys.Clock.now() < give_up { continue }
+        match steps[at] {
+            .Type { text } => { let _ = try std.os.Libc.write(user, std.bytes.of_str(text).view_of()) }
+            .Tell { msgs } => {
+                for msg in msgs { let _ = ui.send(msg.clone()) }
+                waker.wake()
+            }
+            .See { .. } => {}
+            .Size { cols, rows, told } => {
+                let _ = try set_size(user, cols, rows)
+                if told { let _ = try std.os.Libc.write(user, std.bytes.of_str("\u{1b}[48;${rows};${cols};0;0t").view_of()) }
+            }
+        }
+        from = seen.len()
+        at += 1
+    }
+    std.text.from_utf8_lossy(seen.view_of())
+}
+
+/// Shows `st` on a terminal of its own while `steps` happen there, and returns how the screen ended and all that it wrote.
+priv fn shown_on_pty(mut st: AppState, steps: Vec<AtTerminal>, program_name: str = "ghostty") -> (ScreenEnd, str) needs {
+    std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} fails { std.os.Errno } {
+    let (user, program) = open_pty()?
+    let ui = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move ui)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+    let cfg = tui.RunConfig { alt_screen: st.fullscreen, inline_rows: 16u16 }
+    let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some(program_name.clone()), false), cfg)
+    let result = scope {
+        let person = fork { sit_at(user, steps, ui, waker, done.token()) }
+        let host = terminal.host_open_fds(program, program, terminal.HostOptions { mouse: false, inline: if st.fullscreen { 0u16 } else { 16u16 } })
+        let end = run_screen(mut rt, mut st, move host, 16u16, wch, ui, { mut st, move m =>
+            if m is .ExtWidgetEvent { id, .. } { st.notify("pressed ${id}") }
+            handle_msg(mut st, move m)
+        }, { mut st, ev, raw =>
+            match handle_terminal_event(mut st, ev, raw) {
+                .Quit => .Quit
+                .None => .None
+                _ => .Redraw
+            }
+        })
+        done.cancel()
+        (end, std.tasks.Task.join(move person).ok() ?? "")
+    }
+    for fd in [user, program] { let _ = (try std.os.close(move std.os.from_raw(fd))).ok() }
+    result
+}
+
+test "a paste that is still arriving when a turn ends stays one paste" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (end, seen) = shown_on_pty(mut st, [
+            .See { text: "Ask" }, .Type { text: "\u{1b}[200~do not run this:\n" },
+            .Tell { msgs: [.SystemLine { text: "the whole answer" }, .WorkerIdle] }, .See { text: "the whole answer" },
+            .Type { text: "delete everything\nlast line\u{1b}[201~" }, .See { text: "last line" }, .Type { text: "\u{3}" },
+        ])?
+        assert end == .Quit
+        assert st.input.text().contains("do not run this:") && st.input.text().contains("delete everything") && st.input.text().contains("last line")
+        assert count_of(seen, "\u{1b}[?2004h") == 1
+    }
+}
+
+test "a finished turn goes above the region once, and the region starts over below it" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (_, seen) = shown_on_pty(mut st, [
+            .See { text: "Ask" }, .Tell { msgs: [.SystemLine { text: "first answer" }] }, .See { text: "first answer" }, .Tell { msgs: [.WorkerIdle] }, .See { text: "Ask" },
+            .Tell { msgs: [.SystemLine { text: "second answer" }] }, .See { text: "second answer" }, .Tell { msgs: [.WorkerIdle] }, .See { text: "Ask" }, .Type { text: "\u{3}" },
+        ])?
+        let turns = seen.split(ROWS_BLANKED)
+        assert turns.len() == 3
+        for (i, answer) in [(1u64, "first answer"), (2u64, "second answer")] {
+            // The text with a line end that works in raw mode, then sixteen blank rows, and the place to come back to.
+            let parts = turns[i].split("\u{1b}[J")
+            assert parts.len() == 2 && count_of(turns[i], answer) == 1
+            assert parts[0].contains(answer) && parts[0].ends_with("\r\n\r\u{1b}[0m")
+            assert parts[1].starts_with("${std.text.repeat("\n", 15)}\u{1b}[15A\u{1b}7") && parts[1].contains("Ask")
+        }
+        assert st.flushed_transcript_count == 2
+    }
+}
+
+test "keys that come together with Ctrl+F are kept" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for fullscreen in [false, true] {
+            let st = layout_state(fullscreen)
+            let (end, _) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{6}abc" }])?
+            assert end == .Switched && st.fullscreen != fullscreen && st.input.text() == "abc"
+        }
+    }
+}
+
+test "the inline region follows the height of the window" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (rows, wanted) in [([10u16, 9u16], 8u16), ([10u16, 40u16], 16u16)] {
+            let st = layout_state(false)
+            let steps: Vec<AtTerminal> = [.See { text: "Ask" }]
+            for r in rows {
+                steps.push(.Size { cols: 80, rows: r })
+                steps.push(.See { text: "Ask" })
+            }
+            steps.push(.Type { text: "\u{3}" })
+            let _ = shown_on_pty(mut st, steps)?
+            assert st.last_inline_rows == wanted
+        }
+    }
+}
+
+test "a key goes to what the keys before it have left on the screen" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "b", label: "Deploy" }) })
+        // Tab goes to the button, typing goes back to the prompt, and then a space must not press the button.
+        let _ = shown_on_pty(mut st, [.See { text: "Deploy" }, .Type { text: "\tx y" }, .See { text: "x y" }, .Type { text: "\u{3}" }])?
+        assert st.input.text() == "x y" && st.status_notice.is_empty()
+    }
+}
+
+test "Tab and Enter press an extension's button, but a paste goes to the prompt" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (keys, notice, sent) in [("\t\r", "pressed b", false), ("\t\u{1b}[200~hi\u{1b}[201~\r", "", true)] {
+            let st = layout_state(false)
+            st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "b", label: "Deploy" }) })
+            let _ = shown_on_pty(mut st, [.See { text: "Deploy" }, .Type { text: keys.clone() }, .See { text: if sent { "hi" } else { "pressed" } }, .Type { text: "\u{3}" }])?
+            assert (st.status_notice.clone(), st.sent == .Some("hi")) == (notice.clone(), sent)
+        }
+    }
+}
+
+test "startup warnings are in the scrollback before anything can replace them" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], ["extension `a` is broken"])
+        let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Tell { msgs: [.TranscriptReplaced { items: other }] }, .See { text: "in another branch" }, .Type { text: "\u{3}" }])?
+        // Opening the terminal clears the region once, and the first frame does it again below the text.
+        let above = seen.split("\u{1b}[J")[1].clone()
+        assert count_of(above, "the last question") == 1 && count_of(above, "extension `a` is broken") == 1
+        assert count_of(seen, "extension `a` is broken") == 1
+    }
+}
+
+test "a turn is in the scrollback before anything that comes after it can replace it" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.busy = true
+        st.push_transcript_line("user", "what the user asked")
+        let _ = handle_msg(mut st, .AgentEv { ev: .TextDelta { text: "what the model said" } })
+        let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
+        // The switch waited for this turn, and the worker stays busy until it is done with both.
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Tell { msgs: [.AgentEv { ev: .TurnDone { reason: .EndTurn } }, .TranscriptReplaced { items: other }] }, .See { text: "in another branch" }, .Type { text: "\u{3}" }])?
+        let turns = seen.split(ROWS_BLANKED)
+        assert st.busy && turns.len() == 2 && turns[1].contains("what the user asked") && turns[1].contains("what the model said")
+        assert row_of(turns[1], "what the model said") < row_of(turns[1], "in another branch")
+    }
+}
+
+test "a narrower window wraps the rows of the last frame, and all of them are erased" {
+    let frame = LastFrame { window: terminal.winsize_cells(80, 24), used: [80, 41, 40, 0, 12] }
+    // The first row takes two at 40 columns, and so does the second.
+    assert once_wrapped(frame, 3, 5, 40) == (5, 7) && once_wrapped(frame, 0, 45, 40) == (1, 7) && once_wrapped(frame, 3, 5, 80) == (3, 5)
+    assert once_wrapped(frame, 0, 0, 10) == (0, 20)
+    // Behind the last character, where the cursor is while something is typed. A full row keeps it at its end.
+    assert once_wrapped(frame, 1, 41, 40) == (3, 7) && once_wrapped(frame, 1, 45, 40) == (3, 7) && once_wrapped(frame, 2, 40, 40) == (4, 7) && once_wrapped(frame, 3, 0, 40) == (5, 7)
+    assert leave_region_seq(5, 3) == "\r\u{1b}[0m\u{1b}[5A\u{1b}7\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}8"
+    assert leave_region_seq(0, 1) == "\r\u{1b}[0m\u{1b}7\u{1b}[2K\u{1b}8"
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // Three rows of 78 columns, a blank one and the prompt, where the cursor is.
+        for (program, up) in [("ghostty", 7u64), ("xterm", 4u64)] {
+            let st = layout_state(false)
+            st.busy = true
+            st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Size { cols: 40, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], program)?
+            let last = seen.split("Steer")[1].clone()
+            assert last.contains("\u{1b}[${up}A") && !last.contains("\u{1b}[${up + 1}A")
+            assert st.flushed_transcript_count == 0
+        }
+        // tmux would keep a frame that is cleared from the top left of the window.
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "Ask" }, .Size { cols: 100, rows: 24 }, .See { text: "Ask" }, .Type { text: "\u{3}" }])?
+        let clears = seen.split("\u{1b}[J")
+        assert clears[clears.len() - 2].contains(ROWS_BLANKED)
+    }
+}
+
+test "a turn that ends as the window changes is wrapped for the new one" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let words: UiMsg = .SystemLine { text: std.text.repeat("word ", 20) }
+        let (_, seen) = shown_on_pty(mut layout_state(false), [
+            .See { text: "Ask" }, .Size { cols: 40, rows: 24, told: false }, .Tell { msgs: [words, .WorkerIdle] }, .See { text: "Ask" }, .Type { text: "\u{3}" },
+        ])?
+        let text = seen.split(ROWS_BLANKED)[1].split("\u{1b}[J")[0].clone()
+        assert count_of(text, "word") == 20
+        for line in text.split("\r\n") { assert cells(sanitize_display_text(line)) <= 40 }
+    }
+}
+
+test "a terminal that never says how light it is gets a background without a key press, and loses it once it does" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let base = "48;2;20;11;13"
+        let st = layout_state(false)
+        let plain = "\u{1b}[0m\u{1b}[K"
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .See { text: base.clone() }, .Type { text: "\u{1b}[?997;1n" }, .See { text: plain.clone() }, .Type { text: "\u{3}" }])?
+        let around = seen.split(base)
+        assert around.len() > 1 && around[0].contains("Ask") && around[around.len() - 1].contains(plain) && st.look.known && st.look_reported
+    }
+}
+
+test "a finished turn goes to the scrollback in the colors for what the terminal has said by then" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (user, program) = open_pty()?
+        let h = terminal.host_open_fds(program, program, terminal.HostOptions { mouse: false, inline: 16u16 })
+        defer {
+            let _ = terminal.Host.close(move h)
+            for fd in [user, program] { let _ = (try std.os.close(move std.os.from_raw(fd))).ok() }
+        }
+        let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false), tui.RunConfig { alt_screen: false, inline_rows: 16u16 })
+        rt.resize(80u16, 24u16)
+        let light: terminal.Event = .Background { light: true, rgb: .Some(0xffffff) }
+        let _ = rt.route_event(light)
+        let _ = handle_terminal_event(mut st, light, b"")
+        st.push_transcript_line("warning", "careful")
+        assert finished_turns(rt, mut st, h.size()).contains("38;2;122;76;0")
+    }
+}
+
+test "what is erased at the end is what the terminal still holds, not the size of a frame it never got" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        // The window shrinks and the user quits before the next frame.
+        let _ = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{1b}[48;10;80;0;0tx\u{3}" }])?
+        assert st.last_inline_rows == 16
+        // Leaving fullscreen with a key behind it draws a frame for a screen that has ended.
+        let full = layout_state(true)
+        let (end, _) = shown_on_pty(mut full, [.See { text: "Ask" }, .Type { text: "\u{6}a" }])?
+        assert end == .Switched && full.last_inline_rows == 0
+    }
+}

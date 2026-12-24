@@ -161,7 +161,7 @@ test "crashing extensions isolate fail_open hooks with toast and block fail_clos
         let dec_open = h_open.fire_hook(.ToolCall, "{}", .None)
         assert dec_open == .Continue
         let toasts = h_open.drain_callbacks()
-        let saw_toast = toasts.any({ cb => cb is .Toast { ext: "crashy-open", .. } })
+        let saw_toast = toasts.any({ cb => cb is .Toast { ext: "crashy-open", level: .Error, .. } })
         assert saw_toast
         sanguine.ext.ExtensionHost.shutdown(move h_open)
 

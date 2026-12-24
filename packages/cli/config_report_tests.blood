@@ -1,0 +1,36 @@
+namespace sanguine.cli
+
+test "doctor prints what the config says without its escape codes" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        for toml in ["default_model = \"lab/x\\u001b]52;c;ZXZpbA==\\u0007y\"\n", "\"mo\\u001b[31mde\" = 1\n"] {
+            std.sys.write_text("/home/tester/.sanguine/config.toml", toml)?
+            let report = build_doctor_report()
+            assert !report.contains("\u{1b}") && !report.contains("\u{7}")
+            assert report.contains("lab/x") || report.contains("INVALID")
+        }
+    }
+}
+
+test "models refresh and models list stop at a config they cannot read" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc,
+        sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Captured([]),
+    } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        std.sys.write_text("/home/tester/.sanguine/config.toml", "mod = \"manual\"\n")?
+        assert run_models_list("/w") == 2 && run_models_refresh() == 2
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("`mod`") && std.sys.Stdio.CaptureControl.stdout_bytes().is_empty()
+    }
+}
+
+test "a config that can't be looked up is an error, and not the defaults" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.TestControl.set("HOME", "/${std.text.repeat("x", 300)}")
+        assert (try read_config()) is .Err(e) && e.message.contains("config.toml")
+        assert build_doctor_report().contains("INVALID")
+    }
+}

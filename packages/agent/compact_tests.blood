@@ -145,14 +145,14 @@ test "build_request starts from latest CompactionCheckpoint keeping uncompacted 
     sess.active_leaf = .Some(a3)
 
     let (req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 128_000u64)
-    let first_text = req.messages[0].first_text()
+    let first_text = req.messages[0].text()
     assert first_text.contains("initial user goal")
     assert first_text.contains("sanguine") && first_text.contains("load_skill")
     assert first_text.contains("recall_session")
     assert req.messages[0].blocks.any({ b => b == img })
-    assert !req.messages.any({ m => m.first_text().contains("RAW_PRE_CUT_ANSWER") })
-    assert req.messages.any({ m => m.first_text().contains("TAIL_USER_MSG") })
-    assert req.messages.any({ m => m.first_text().contains("TAIL_ANSWER") })
+    assert !req.messages.any({ m => m.text().contains("RAW_PRE_CUT_ANSWER") })
+    assert req.messages.any({ m => m.text().contains("TAIL_USER_MSG") })
+    assert req.messages.any({ m => m.text().contains("TAIL_ANSWER") })
     // Stale tail reasoning before fresh PromptPrefix is stripped; post-prefix fresh reasoning survives!
     assert !req.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_tail"), .. } }) })
     assert req.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_fresh"), .. } }) })
@@ -175,12 +175,12 @@ test "branching via select_branch to a node before CompactionCheckpoint restores
     sess.active_leaf = .Some(cp)
 
     let (compacted_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
-    assert !compacted_req.messages.any({ m => m.first_text() == "ORIGINAL_REPLY_1" })
+    assert !compacted_req.messages.any({ m => m.text() == "ORIGINAL_REPLY_1" })
 
     // Rewind / branch to a1 (before CompactionCheckpoint) -> raw history restored verbatim!
     assert sess.select_branch(a1, 5u64)
     let (restored_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
-    assert restored_req.messages.any({ m => m.first_text() == "ORIGINAL_REPLY_1" })
+    assert restored_req.messages.any({ m => m.text() == "ORIGINAL_REPLY_1" })
 }
 
 test "recall_session tool runs in parallel waves against compacted branch history and respects tool_result hooks" {

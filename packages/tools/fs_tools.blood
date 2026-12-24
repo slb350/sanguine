@@ -77,13 +77,13 @@ priv fn slice_utf8_text_lines(
         let line = lines[i]
         let remaining = if out.len() < MAX_TEXT_READ_BYTES { MAX_TEXT_READ_BYTES - out.len() } else { 0 }
         if remaining == 0 {
-            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            out.push_str(sanguine.core.READ_CUT_OFF)
             break
         }
         if line.len() > remaining {
             let cut = line.floor_char_boundary(remaining)
             out.push_str(line[0..cut])
-            out.push_str(" ... [truncated at 256 KiB; pass offset/limit]\n")
+            out.push_str(" ${sanguine.core.READ_CUT_OFF}")
             break
         }
         out.push_str(line)
@@ -91,7 +91,7 @@ priv fn slice_utf8_text_lines(
             out.push_byte('\n')
         }
         if i + 1 < end_idx && out.len() >= MAX_TEXT_READ_BYTES {
-            out.push_str("... [truncated at 256 KiB; pass offset/limit]\n")
+            out.push_str(sanguine.core.READ_CUT_OFF)
             break
         }
     }

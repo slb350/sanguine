@@ -1,0 +1,228 @@
+namespace sanguine.tui
+
+priv fn cfg(preset: sanguine.llm.ThemePreset) -> sanguine.llm.ThemeConfig {
+    sanguine.llm.ThemeConfig { preset }
+}
+
+priv fn override(preset: sanguine.llm.ThemePreset, slot: sanguine.llm.ThemeSlot, rgb: u32) -> sanguine.llm.ThemeConfig {
+    sanguine.llm.ThemeConfig { preset, colors: [sanguine.llm.ThemeColor { slot, rgb }] }
+}
+
+priv fn rgb_of(c: tui.Color) -> u32 {
+    c.raw() & 0xff_ffff
+}
+
+test "auto follows the terminal's lightness while crimson and crimson-light ignore it" {
+    let dark = resolve_theme(cfg(.Auto), TerminalLook {}, false)
+    assert dark.accent.foreground == tui.Color.hex(0xf0425f)
+    assert dark.base == tui.Color.hex(0x140b0d)
+    let light = resolve_theme(cfg(.Auto), TerminalLook { light: true }, false)
+    assert light.accent.foreground == tui.Color.hex(0xb81237)
+    assert light.base == tui.Color.hex(0xfffafa)
+    let forced = resolve_theme(cfg(.Crimson), TerminalLook { light: true }, false)
+    assert forced.accent.foreground == tui.Color.hex(0xf0425f)
+    let forced_light = resolve_theme(cfg(.CrimsonLight), TerminalLook {}, false)
+    assert forced_light.accent.foreground == tui.Color.hex(0xb81237)
+    // The palette replaces colors only: the library's attributes and the depth survive.
+    let lib = tui.Theme.from(.Dark, terminal.ColorDepth.Truecolor)
+    assert dark.title.attributes == lib.title.attributes && dark.title.attributes == 1
+    assert dark.text.attributes == lib.text.attributes && dark.accent.attributes == lib.accent.attributes
+    assert dark.depth == terminal.ColorDepth.Truecolor
+    assert dark.text.foreground == dark.title.foreground && dark.accent.foreground == dark.border_focus
+    assert dark.text.foreground == tui.Color.hex(0xf3e6e7) && dark.border == tui.Color.hex(0x6b2f3a)
+}
+
+/// Everything that tells two themes apart, but for `base` when it is left to the terminal.
+priv fn theme_fields(th: tui.Theme) -> Vec<str> {
+    [
+        "${th.base}", "${th.sunken}", "${th.raised}", "${th.overlay}", "${th.selected}", "${th.border}", "${th.border_focus}", "${th.depth}",
+        "${th.text}", "${th.title}", "${th.quiet}", "${th.faint}", "${th.accent}", "${th.link}", "${th.ok}", "${th.warn}", "${th.danger}",
+    ]
+}
+
+test "neutral is the library's own theme, field for field, dark or light by the terminal" {
+    for light in [false, true] {
+        let lib = tui.Theme.from(if light { .Light } else { .Dark }, terminal.ColorDepth.Truecolor)
+        assert theme_fields(resolve_theme(cfg(.Neutral), TerminalLook { light }, false)) == theme_fields(lib)
+        assert theme_fields(resolve_theme(cfg(.Crimson), TerminalLook { light }, false)) != theme_fields(lib)
+    }
+}
+
+test "the crimson presets leave nothing of the library's blue behind" {
+    for preset in [sanguine.llm.ThemePreset.Crimson, sanguine.llm.ThemePreset.CrimsonLight] {
+        let light = preset == .CrimsonLight
+        let own = theme_fields(resolve_theme(cfg(preset), TerminalLook { light }, false))
+        let lib = theme_fields(tui.Theme.from(if light { .Light } else { .Dark }, terminal.ColorDepth.Truecolor))
+        // The seventh is the color depth.
+        for i in 0..own.len() { assert (i, own[i] == lib[i]) == (i, i == 7) }
+    }
+}
+
+test "every theme color key colors something on the screen" {
+    let unseen: Vec<str> = []
+    for (key, slot) in sanguine.llm.THEME_COLOR_KEYS {
+        let st = layout_state(true)
+        st.push_transcript_line("user", "hi")
+        st.push_item(tool_item("edit", "a.py", "@@ -1 +1 @@\n-x\n+y"))
+        st.push_item(tool_item("read", "a.py", "x"))
+        st.push_transcript_line("assistant", "# Title\n\nbody")
+        st.push_transcript_line("warning", "careful")
+        st.filtered_models = ["a/one", "a/two"]
+        st.overlay = .ModelPicker
+        st.theme_config = override(.Crimson, slot, 0x123456)
+        let app = tui.TestApp.new<UiMsg>(100u16, 40u16)
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        if !app.ansi_str().contains("2;18;52;86") { unseen.push(key.clone()) }
+    }
+    assert std.text.join(unseen, " ") == ""
+}
+
+test "crimson and crimson-light meet WCAG contrast on base, raised and selected" {
+    for light in [false, true] {
+        let th = resolve_theme(cfg(.Auto), TerminalLook { light }, false)
+        let base = rgb_of(th.base)
+        let raised = rgb_of(th.raised)
+        for pen in [th.text, th.quiet, th.accent, th.link, th.ok, th.warn, th.danger] {
+            assert ui.tokens.meets_aa(rgb_of(pen.foreground), base) && ui.tokens.meets_aa(rgb_of(pen.foreground), raised)
+        }
+        let faint = rgb_of(th.faint.foreground)
+        assert ui.tokens.contrast_ratio(faint, base) >= 4.0 && ui.tokens.contrast_ratio(faint, raised) >= 4.0
+        assert ui.tokens.meets_aaa(rgb_of(th.text.foreground), rgb_of(th.selected))
+    }
+}
+
+test "inline leaves base to the terminal only when the palette suits it; fullscreen always paints" {
+    let crimson_base = tui.Color.hex(0x140b0d)
+    let light_base = tui.Color.hex(0xfffafa)
+    assert resolve_theme(cfg(.Crimson), TerminalLook {}, true).base.is_default()
+    assert resolve_theme(cfg(.Crimson), TerminalLook { light: true }, true).base == crimson_base
+    assert resolve_theme(cfg(.CrimsonLight), TerminalLook { light: true }, true).base.is_default()
+    assert resolve_theme(cfg(.CrimsonLight), TerminalLook {}, true).base == light_base
+    assert resolve_theme(cfg(.Neutral), TerminalLook {}, true).base.is_default()
+    assert resolve_theme(cfg(.Neutral), TerminalLook { light: true }, true).base.is_default()
+    let over = override(.Crimson, .Background, 0x123456)
+    assert resolve_theme(over, TerminalLook {}, true).base == tui.Color.hex(0x123456)
+    assert resolve_theme(cfg(.Crimson), TerminalLook {}, false).base == crimson_base
+    assert resolve_theme(cfg(.CrimsonLight), TerminalLook { light: true }, false).base == light_base
+    let lib_dark = tui.Theme.from(.Dark, terminal.ColorDepth.Truecolor)
+    assert resolve_theme(cfg(.Neutral), TerminalLook {}, false).base == lib_dark.base
+    let inline = resolve_theme(cfg(.Crimson), TerminalLook {}, true)
+    assert inline.raised == tui.Color.hex(0x241317) && inline.accent.foreground == tui.Color.hex(0xf0425f)
+}
+
+test "16-color and mono terminals keep the library's colors, which are the terminal's own" {
+    let every: Vec<sanguine.llm.ThemeColor> = []
+    for (_, slot) in sanguine.llm.THEME_COLOR_KEYS { every.push(sanguine.llm.ThemeColor { slot, rgb: 0x123456 }) }
+    for depth in [terminal.ColorDepth.C16, terminal.ColorDepth.Mono] {
+        let low = resolve_theme(sanguine.llm.ThemeConfig { preset: .Crimson, colors: every.clone() }, TerminalLook { depth }, false)
+        assert theme_fields(low) == theme_fields(tui.Theme.from(.Dark, depth))
+    }
+}
+
+/// The colors that `ansi` sets, as `r;g;b`, other than those that start with `family`.
+priv fn strays(ansi: str, family: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = ansi.split("8;2;")
+    for i in 1..parts.len() {
+        if !parts[i].starts_with(family) { out.push(parts[i][0..parts[i].floor_char_boundary(std.num.min<u64>(parts[i].len(), 12))].clone()) }
+    }
+    out
+}
+
+/// A frame as a terminal of `cols` by `rows` gets it: all of it as text, and what was written for it.
+priv fn drawn(mut rt: tui.Runtime<UiMsg>, mut st: AppState) -> (str, str) {
+    let _ = rt.render(1u64, { mut v => draw_frame(mut st, mut v) })
+    (rt.capture_text(), rt.out.to_str() ?? "")
+}
+
+priv fn runtime(fullscreen: bool, color_term: str = "truecolor") -> tui.Runtime<UiMsg> {
+    let cfg = tui.RunConfig { alt_screen: fullscreen, inline_rows: 60u16 }
+    let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", color_term, .None, .None, false), cfg)
+    rt.resize(100u16, 70u16)
+    rt
+}
+
+test "every color on the screen and in scrollback comes from the theme" {
+    let colors: Vec<sanguine.llm.ThemeColor> = []
+    for (_, slot) in sanguine.llm.THEME_COLOR_KEYS { colors.push(sanguine.llm.ThemeColor { slot, rgb: 0x070900 + colors.len().to_u32() + 1 }) }
+    for overlay in [OverlayKind.None, OverlayKind.ContextHud, OverlayKind.Tree, OverlayKind.Rewind, OverlayKind.ModelPicker, OverlayKind.Interop, OverlayKind.RepoTrust] {
+        for (asked, fullscreen) in [(false, true), (true, true), (false, false)] {
+            let st = layout_state(fullscreen)
+            st.theme_config = sanguine.llm.ThemeConfig { preset: .Crimson, colors: colors.clone() }
+            st.push_transcript_line("user", "hi")
+            st.push_item(tool_item("edit", "a.py", "@@ -1 +1 @@\n-x\n+y"))
+            st.push_transcript_line("assistant", "# Title\n\nbody `code` [link](https://example.com)\n\n- a\n\n```\ncode\n```\n\n| a | b |\n| --- | --- |\n| **x** | y |")
+            st.push_transcript_line("error", "no route")
+            st.apply_agent_event(.ToolCallStart { id: "t", name: "deploy", args_json: "{}" })
+            st.notify("careful", .Warning)
+            st.filtered_models = ["a/one", "a/two"]
+            st.tree_rows = [sanguine.core.TreeRowSnapshot { id: "1", label: "user: hi", active: true }]
+            st.checkpoint_rows = [CheckpointRow { entry_id: "e", before_id: "b", oid: "nogit:1", note: "hi" }]
+            st.rewind_diff_text = "--- a\n+++ a\n@@ -1 +1 @@\n-x\n+y"
+            let nodes: Vec<sanguine.ext.WidgetNode> = [
+                .Text { text: "text" }, .Badge { label: "b", tone: "ok" }, .Progress { label: "p", pct: 40 }, .Button { id: "go", label: "Go" },
+                .List { id: "l", items: ["one", "two"], selected: 1 }, .Markdown { source: "# m\n\n`c`" },
+            ]
+            st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Panel { id: "p", title: "Panel", children: nodes }) })
+            if asked { let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: "{}" }) }
+            st.overlay = overlay
+            let rt = runtime(fullscreen)
+            let (text, ansi) = drawn(mut rt, mut st)
+            assert text.contains("Panel") && text.contains("Go")
+            assert std.text.join(strays(ansi, "7;9;"), " | ") == ""
+            // Tab moves the focus to the button, unless a panel is open.
+            let _ = rt.route_event(.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS })
+            let (_, focused) = drawn(mut rt, mut st)
+            assert focused.is_empty() == (asked || overlay != .None) && std.text.join(strays(focused, "7;9;"), " | ") == ""
+            assert std.text.join(strays(take_unflushed_inline_turns(mut st), "7;9;"), " | ") == ""
+        }
+    }
+}
+
+test "inline, crimson on a dark terminal paints no background but its own surfaces" {
+    let st = layout_state(false)
+    st.push_transcript_line("assistant", "# Plan\n\nbody")
+    let rt = runtime(false)
+    let (_, ansi) = drawn(mut rt, mut st)
+    for part in ansi.split("48;2;") { assert !part.starts_with("20;11;13") }
+    assert ansi.contains("48;2;36;19;23") && !ansi.contains("48;5;")
+}
+
+test "the screen follows what the terminal says about its background, without starting over" {
+    let st = layout_state(true)
+    st.push_transcript_line("assistant", "# Plan")
+    let rt = runtime(true)
+    let (_, dark) = drawn(mut rt, mut st)
+    assert dark.contains("38;2;240;66;95") && dark.contains("48;2;20;11;13") && !st.look.light
+    for rgb in [Option<u32>.None, .Some(0xffffff)] {
+        let light: terminal.Event = .Background { light: true, rgb }
+        assert handle_terminal_event(mut st, light, b"") is .Redraw | .None
+        let _ = rt.route_event(light)
+        let (_, ansi) = drawn(mut rt, mut st)
+        assert st.look.light && (ansi.is_empty() || ansi.contains("38;2;184;18;55") && ansi.contains("48;2;255;250;250"))
+    }
+}
+
+test "a terminal that says it has truecolor only when asked gets it" {
+    let st = layout_state(true)
+    st.push_transcript_line("assistant", "# Plan")
+    let rt = runtime(true, "")
+    let (_, before) = drawn(mut rt, mut st)
+    assert before.contains("38;5;") && !before.contains("8;2;") && st.look.depth == .C256
+    let _ = rt.route_event(.Truecolor)
+    let (_, after) = drawn(mut rt, mut st)
+    assert after.contains("38;2;240;66;95") && st.look.depth == .Truecolor
+}
+
+test "inline, a painted background ends at the footer" {
+    let st = layout_state(false)
+    st.theme_config = override(.Crimson, .Background, 0x123456)
+    let app = tui.TestApp.new<UiMsg>(80u16, 16u16)
+    app.rt.set_ground_follow(true)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    for row in 0..16u64 {
+        let painted = terminal.cell_style(app.rt.grid, 79, row).bg != .Default
+        assert (row, painted) == (row, row < 4)
+    }
+    assert app.row(3).contains("ctrl+f")
+}

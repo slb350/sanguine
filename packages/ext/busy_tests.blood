@@ -88,7 +88,7 @@ test "prompts that come out of cancelled work are dropped, and others are kept" 
         poll_for(mut host, 1_500)
         assert ran(exts, "demo").contains("turn_end")
         assert host.drain_signals() == []
-        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, level: .Warning, .. } && text.contains("dropped a prompt") })
 
         // The same while the next call is already waiting for its reply, whose own prompt counts.
         let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"cancelled\"}", .Some(cs.token()))
@@ -130,7 +130,7 @@ test "prompts of an extension that never answers a cancelled call wait until it 
         assert host.drain_signals() == []
         assert !host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
         poll_for(mut host, 1_300)
-        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, level: .Warning, .. } && text.contains("dropped a prompt") })
         assert host.drain_signals() == []
 
         // In the next turn the extension is on to something else, and is heard at once.

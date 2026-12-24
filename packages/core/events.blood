@@ -96,21 +96,32 @@ pub struct TreeRowSnapshot {
     pub active: bool = false
 }
 
+/// How much a notice matters, which the UI shows as its color.
+@derive(Copy, Eq, Show)
+pub enum NoticeLevel {
+    Info
+    Warning
+    Error
+}
+
 @derive(Eq, Show)
 pub enum AgentEvent {
     TurnStart { model: str, mode: ExecutionMode }
+    /// A prompt goes to the model now, after everything reported so far.
+    PromptTaken { text: str, images: Vec<ContentBlock> = [] }
     TextDelta { text: str }
     ThinkingDelta { text: str }
     ToolCallStart { id: str, name: str, args_json: str }
     ToolOutputDelta { id: str, chunk: str }
-    ToolCallEnd { id: str, name: str, is_error: bool, diff_preview: Option<str> }
+    /// `note` is that of `ToolDisplay`.
+    ToolCallEnd { id: str, name: str, is_error: bool, diff_preview: Option<str>, note: str = "" }
     TurnUsage { usage: TokenUsage }
     BudgetUpdate { budget: ContextBudgetSnapshot, replace_total: bool = false }
     TreeUpdate { rows: Vec<TreeRowSnapshot> }
     TurnDone { reason: StopReason }
     /// A prompt the user queued that a cancelled turn didn't get to.
     PromptUnsent { text: str, images: Vec<ContentBlock> = [] }
-    StatusNotice { text: str }
+    StatusNotice { text: str, level: NoticeLevel = .Info }
     Error { message: str }
 }
 

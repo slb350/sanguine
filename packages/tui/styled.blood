@@ -1,0 +1,463 @@
+namespace sanguine.tui
+
+@derive(Copy, Eq, Show)
+pub enum Tint {
+    Text,
+    Muted,
+    Faint,
+    Accent,
+    Highlight,
+    Success,
+    Warning,
+    Error,
+}
+
+@derive(Eq, Show)
+pub struct TextSpan {
+    pub text: str
+    pub tint: Tint = .Text
+    pub bold: bool = false
+    pub italic: bool = false
+    pub underline: bool = false
+    pub strike: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum LineBlock {
+    Plain,
+    /// A prompt: a raised row with a bar.
+    User,
+    /// The chosen entry of a picker: a filled row.
+    Selected,
+}
+
+/// A transcript line as text plus color roles, so a theme change needs no re-parsing.
+@derive(Eq, Show)
+pub struct StyledLine {
+    pub spans: Vec<TextSpan>
+    pub block: LineBlock = .Plain
+}
+
+/// All of a line's text, without styling.
+pub fn StyledLine.plain(line: StyledLine) -> str {
+    let out = std.bytes.Bytes.new()
+    for span in line.spans {
+        out.push_str(span.text)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn tint_pen(th: tui.Theme, tint: Tint) -> tui.InkPen {
+    match tint {
+        .Text => th.text,
+        .Muted => th.quiet,
+        .Faint => th.faint,
+        .Accent => th.accent,
+        .Highlight => th.link,
+        .Success => th.ok,
+        .Warning => th.warn,
+        .Error => th.danger,
+    }
+}
+
+priv fn tint_color(th: tui.Theme, tint: Tint) -> tui.Color {
+    tint_pen(th, tint).foreground
+}
+
+/// `span` as the library style it draws with. The pen's own attributes come along, so a 16-color or mono terminal keeps dim and bold.
+priv fn span_style(th: tui.Theme, span: TextSpan) -> tui.Style {
+    let pen = tint_pen(th, span.tint)
+    tui.Style {
+        foreground: pen.foreground,
+        attributes: pen.attributes,
+        bold: span.bold,
+        italic: span.italic,
+        underline: span.underline,
+        strike: span.strike,
+    }
+}
+
+/// The arguments worth showing for a tool call, the most telling first.
+priv const DETAIL_KEYS: [str; 10] = ["command", "pattern", "query", "path", "file_path", "url", "name", "artifact_id", "around_id", "server"]
+
+/// The most telling argument of a tool call on one line, or else all of them as JSON. A search also says where it looks.
+priv fn tool_detail(args_json: str) -> str {
+    if (try std.json.Value.parse(args_json)) is .Ok(doc) {
+        if doc is .Object { keys, .. } && keys.len() == 0 { return "" }
+        for key in DETAIL_KEYS {
+            if sanguine.core.json_str(doc, key) is .Some(value) && !value.is_empty() {
+                let path = if key == "pattern" { sanguine.core.json_str(doc, "path") ?? "" } else { "" }
+                return spell_out_line(if path.is_empty() { value } else { "${value} in ${path}" })
+            }
+        }
+    }
+    spell_out_line(args_json)
+}
+
+/// Where a unified diff is being read. The header of a hunk says how many lines it has, which tells a deleted `-- x` from the file header `--- x`.
+priv struct DiffReader {
+    priv old_left: u64 = 0
+    priv new_left: u64 = 0
+}
+
+/// The number of lines in one side of a hunk header, such as `-12,3`. Without a count it is one line.
+priv fn hunk_lines(side: str) -> u64 {
+    match (try side.find(",")) {
+        .Ok(at) => (try std.num.parse_u64(side[at + 1..side.len()])).ok() ?? 0
+        .Err(_) => 1
+    }
+}
+
+/// The color of the next line. File headers are muted like context.
+priv fn diff_tint(mut d: DiffReader, line: str) -> Tint {
+    let in_hunk = d.old_left > 0 || d.new_left > 0
+    if !in_hunk && line.starts_with("@@ ") {
+        let parts = line.split(" ")
+        if parts.len() > 2 {
+            d.old_left = hunk_lines(parts[1])
+            d.new_left = hunk_lines(parts[2])
+        }
+        .Highlight
+    } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
+        .Muted
+    } else if line.starts_with("+") {
+        d.new_left = d.new_left.saturating_sub(1)
+        .Success
+    } else if line.starts_with("-") {
+        d.old_left = d.old_left.saturating_sub(1)
+        .Error
+    } else {
+        // `\ No newline at end of file` is not one of the counted lines.
+        if !line.starts_with("\\") {
+            d.old_left = d.old_left.saturating_sub(1)
+            d.new_left = d.new_left.saturating_sub(1)
+        }
+        .Muted
+    }
+}
+
+priv const ESC: u8 = 0x1b
+
+/// What the renderer's codes have switched on at one point of its output.
+@derive(Copy)
+priv struct PenState {
+    priv bold: bool = false
+    priv dim: bool = false
+    priv italic: bool = false
+    priv underline: bool = false
+    priv strike: bool = false
+    priv code: bool = false
+}
+
+/// Text the renderer wrote between two style changes, within one line.
+priv struct Piece {
+    priv text: str
+    priv st: PenState
+    /// Only indentation and quote bars come before it on its line, so it may be a list marker.
+    priv marker_start: bool
+    priv heading: bool = false
+}
+
+priv struct Scan {
+    priv lines: Vec<Vec<Piece>> = [[]]
+    /// For every line that has ended, whether bold text went on past its end.
+    priv bold_on: Vec<bool> = []
+    priv st: PenState = PenState {}
+    priv prefix_only: bool = true
+}
+
+/// The `ESC [ number m` at `at`, the one kind of sequence the renderer writes: its end and its number.
+priv fn code_at(s: str, at: u64) -> Option<(u64, u64)> {
+    if s.byte(at) != ESC || at + 2 >= s.len() || s.byte(at + 1) != '[' { return .None }
+    let code: u64 = 0
+    let i = at + 2
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        code = code * 10 + (s.byte(i) - '0').to_u64()
+        i += 1
+    }
+    if i == at + 2 || i >= s.len() || s.byte(i) != 'm' { return .None }
+    .Some((i + 1, code))
+}
+
+priv fn apply_code(mut st: PenState, code: u64) {
+    match code {
+        0 => st = PenState {},
+        1 => st.bold = true,
+        2 => st.dim = true,
+        3 => st.italic = true,
+        4 => st.underline = true,
+        9 => st.strike = true,
+        22 => {
+            st.bold = false
+            st.dim = false
+        },
+        23 => st.italic = false,
+        24 => st.underline = false,
+        29 => st.strike = false,
+        36 => st.code = true,
+        39 => st.code = false,
+        _ => (),
+    }
+}
+
+priv fn push_text(mut sc: Scan, chunk: str) {
+    let parts = chunk.split("\n")
+    for k in 0..parts.len() {
+        if k > 0 {
+            sc.bold_on.push(sc.st.bold)
+            sc.lines.push([])
+            sc.prefix_only = true
+        }
+        let part = parts[k]
+        if !part.is_empty() {
+            let bar = sc.st.dim && part.starts_with("│ ")
+            sc.lines[sc.lines.len() - 1].push(Piece { text: part.clone(), st: sc.st, marker_start: sc.prefix_only })
+            sc.prefix_only = sc.prefix_only && (bar || part.trim().is_empty())
+        }
+    }
+}
+
+/// Marks the bold run that ends the text so far as a heading. It goes on over a line end, also when a quote bar starts the next line.
+priv fn mark_heading(mut sc: Scan) {
+    let l = sc.lines.len() - 1
+    loop {
+        let p = sc.lines[l].len()
+        while p > 0 && sc.lines[l][p - 1].st.bold {
+            p -= 1
+            sc.lines[l][p].heading = true
+        }
+        if l == 0 || !sc.bold_on[l - 1] { break }
+        l -= 1
+    }
+}
+
+/// Splits the renderer's output into text pieces per line. It closes a heading, and nothing else that is bold, with 0 right before a line end.
+priv fn scan_rendered(ansi: str) -> Vec<Vec<Piece>> {
+    let sc = Scan {}
+    let i: u64 = 0
+    let text_at: u64 = 0
+    while i < ansi.len() {
+        if code_at(ansi, i) is .Some((end, code)) {
+            if i > text_at { push_text(mut sc, ansi[text_at..i].clone()) }
+            let was_bold = sc.st.bold
+            apply_code(mut sc.st, code)
+            if was_bold && code == 0 && (end >= ansi.len() || ansi.byte(end) == '\n') { mark_heading(mut sc) }
+            i = end
+            text_at = i
+        } else {
+            i += 1
+        }
+    }
+    if text_at < ansi.len() { push_text(mut sc, ansi[text_at..ansi.len()].clone()) }
+    sc.lines
+}
+
+priv fn is_ordered_marker(text: str) -> bool {
+    let n = text.len()
+    if n < 2 || text.byte(n - 1) != '.' { return false }
+    for i in 0..n - 1 {
+        if text.byte(i) < '0' || text.byte(i) > '9' { return false }
+    }
+    true
+}
+
+/// The renderer dims bullets, ordered markers, quote bars, code blocks, link URLs and rules alike, so the text tells them apart.
+priv fn dim_tint(text: str, marker_start: bool) -> Tint {
+    if text.starts_with(" ") {
+        .Text
+    } else if marker_start && (text.starts_with("• ") || text.starts_with("│ ") || is_ordered_marker(text)) {
+        .Accent
+    } else {
+        .Muted
+    }
+}
+
+priv fn piece_span(p: Piece) -> TextSpan {
+    let tint: Tint = if p.st.code {
+        .Highlight
+    } else if p.st.dim {
+        // In a heading too, bars and link URLs are not text.
+        dim_tint(p.text, p.marker_start)
+    } else if p.heading {
+        .Accent
+    } else if p.st.underline {
+        .Highlight
+    } else {
+        .Text
+    }
+    TextSpan {
+        text: sanitize_display_text(p.text),
+        tint,
+        bold: p.st.bold && !p.st.dim,
+        italic: p.st.italic,
+        underline: p.st.underline && !p.st.dim,
+        strike: p.st.strike,
+    }
+}
+
+priv fn same_style(a: TextSpan, b: TextSpan) -> bool {
+    a.tint == b.tint && a.bold == b.bold && a.italic == b.italic && a.underline == b.underline && a.strike == b.strike
+}
+
+priv fn line_spans(move pieces: Vec<Piece>) -> Vec<TextSpan> {
+    let spans: Vec<TextSpan> = []
+    let only_space = true
+    for p in move pieces {
+        let span = piece_span(p)
+        if span.text.is_empty() { continue }
+        if !span.text.trim().is_empty() { only_space = false }
+        let k = spans.len()
+        if k > 0 && same_style(spans[k - 1], span) {
+            spans[k - 1].text = std.text.concat(spans[k - 1].text, span.text)
+        } else {
+            spans.push(span)
+        }
+    }
+    if only_space { [] } else { spans }
+}
+
+/// Markdown with its text wrapped to `cols` columns and its tables fitted to `table_cols`. Lines of code and long words can be wider.
+priv fn markdown_lines(source: str, cols: u64, table_cols: u64, method: ui.tokens.WidthMethod) -> Vec<StyledLine> {
+    // Escapes in the source are gone before the renderer adds its own, so every code the scanner sees came from the renderer.
+    let (text, tables) = lift_tables(sanitize_display_text(source))
+    let out: Vec<StyledLine> = []
+    for pieces in move scan_rendered(md.to_ansi(text, cols)) {
+        let line = StyledLine { spans: line_spans(move pieces) }
+        match marked_table(line, tables.len()) {
+            .Some((n, at)) => push_table(mut out, tables[n], line, at, table_cols, method)
+            .None => out.push(move line)
+        }
+    }
+    let keep = out.len()
+    while keep > 0 && out[keep - 1].spans.is_empty() {
+        keep -= 1
+    }
+    out.truncate(keep)
+    out
+}
+
+/// Adds the part of `spans` between two byte offsets into their text.
+priv fn push_part(mut out: Vec<TextSpan>, spans: Vec<TextSpan>, start: u64, end: u64) {
+    let at: u64 = 0
+    for span in spans {
+        let from = std.num.max<u64>(start, at)
+        let to = std.num.min<u64>(end, at + span.text.len())
+        if from < to { out.push(TextSpan { text: span.text[from - at..to - at].clone(), ..span.clone() }) }
+        at += span.text.len()
+    }
+}
+
+/// The color of the text at byte `at` of `spans`.
+priv fn tint_at(spans: Vec<TextSpan>, at: u64) -> Tint {
+    let end: u64 = 0
+    for span in spans {
+        end += span.text.len()
+        if at < end { return span.tint }
+    }
+    .Text
+}
+
+/// Where the quote bars and the indentation that `line` starts with end, or `cols` columns of them.
+priv fn lead_end(line: StyledLine, cols: u64) -> u64 {
+    let text = line.plain()
+    let end: u64 = 0
+    let used: u64 = 0
+    while used < cols && end < text.len() {
+        if text.byte(end) == ' ' {
+            end += 1
+            used += 1
+        } else if text[end..text.len()].starts_with("│ ") && tint_at(line.spans, end) == .Accent {
+            end += "│ ".len()
+            used += 2
+        } else {
+            break
+        }
+    }
+    end
+}
+
+/// Adds `line` in rows of at most `cols` columns. What follows its first `start` bytes is broken up, and every row after the first has `lead` in their place.
+priv fn push_folded(mut out: Vec<StyledLine>, move line: StyledLine, start: u64, lead: Vec<TextSpan>, cols: u64, method: ui.tokens.WidthMethod) {
+    let text = line.plain()
+    if ui.tokens.str_width_with(text, method) <= cols {
+        out.push(move line)
+        return
+    }
+    let room = std.num.max<u64>(cols.saturating_sub(ui.tokens.str_width_with(text[0..start], method)), 1)
+    let at = start
+    let spans: Vec<TextSpan> = []
+    push_part(mut spans, line.spans, 0, start)
+    while at <= text.len() {
+        let row = ui.tokens.next_wrapped_line_with(text, room, mut at, method)
+        push_part(mut spans, line.spans, row.start, row.end)
+        out.push(StyledLine { spans: std.mem.replace(mut spans, lead.clone()), block: line.block })
+    }
+}
+
+/// Breaks up lines that are wider than `cols`, such as code, which the Markdown renderer never wraps. The rest of a line starts where the line does.
+priv fn fold_lines(move lines: Vec<StyledLine>, cols: u64, method: ui.tokens.WidthMethod) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    for line in move lines {
+        let start = lead_end(line, cols / 2)
+        let lead: Vec<TextSpan> = []
+        push_part(mut lead, line.spans, 0, start)
+        push_folded(mut out, move line, start, lead, cols, method)
+    }
+    out
+}
+
+/// An encoder for `push_ansi_line`, which many lines can share.
+priv fn scrollback_encoder(depth: terminal.ColorDepth) -> terminal.Encoder {
+    let enc = terminal.new_encoder(false)
+    enc.depth = depth
+    enc
+}
+
+priv fn set_pen(mut out: std.bytes.Bytes, mut enc: terminal.Encoder, foreground: tui.Color, background: tui.Color, attributes: u16) {
+    let st = tui.to_term_style(foreground, background, attributes)
+    terminal.write_sgr(mut enc, terminal.pack_cell_a(32, st.attr, 1), terminal.pack_cell_b(st.fg, st.bg), mut out)
+}
+
+/// The column where `text` ends if it starts in column `from` and the terminal wraps it. A wide character goes to the next row as a whole.
+priv fn end_column(text: str, from: u64, layout: TranscriptLayout) -> u64 {
+    let col = from + ui.tokens.str_width_with(text, layout.width_method)
+    if col <= layout.cols { return col }
+    col = from
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let width = ui.tokens.cluster_width_with(text, at, next, layout.width_method)
+        col = if col + width > layout.cols { width } else { col + width }
+        at = next
+    }
+    col
+}
+
+/// Appends `line` as terminal output for scrollback, ending with a reset and without a newline. A background goes on to the edge of the window.
+priv fn push_ansi_line(mut out: std.bytes.Bytes, mut enc: terminal.Encoder, line: StyledLine, th: tui.Theme, layout: TranscriptLayout) {
+    enc.pen_known = true
+    enc.pen_attr = 0
+    enc.pen_b = 0
+    let user = line.block == .User
+    let bg = if user { th.raised } else { th.base }
+    let painted = !bg.is_default()
+    if user {
+        set_pen(mut out, mut enc, th.accent.foreground, bg, th.accent.attributes)
+        out.push_str("┃ ")
+    }
+    for span in line.spans {
+        let style = span_style(th, span)
+        let fg = if user && span.tint == .Text { th.title.foreground } else { style.foreground }
+        set_pen(mut out, mut enc, fg, bg, style.resolved_attributes())
+        out.push_str(span.text)
+    }
+    if painted {
+        // Behind a full row, a terminal would erase its last character.
+        if end_column(line.plain(), if user { 2 } else { 0 }, layout) < layout.cols {
+            set_pen(mut out, mut enc, tui.Color.default(), bg, 0)
+            // In a window that gets narrower, spaces would wrap onto a row of their own.
+            out.push_str("\u{1b}[K")
+        }
+    }
+    out.push_str("\u{1b}[0m")
+}

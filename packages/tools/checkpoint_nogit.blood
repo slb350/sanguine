@@ -253,7 +253,7 @@ priv fn nogit_diff_preview(
         }
         append_diff_entry(mut out, f.rel, cur_opt, snap_opt)
     }
-    out.to_str() ?? ""
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn apply_nogit_entry(

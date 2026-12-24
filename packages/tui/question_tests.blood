@@ -1,0 +1,55 @@
+namespace sanguine.tui
+
+test "a question spells out what a terminal would act on or not show" {
+    for (hidden, shown) in [
+        ("#\u{9d}\\nrm -rf ~/work\u{9c}", "#\\u{009d}\\nrm -rf ~/work\\u{009c}"), ("\u{1b}]0;rm -rf ~/work\u{7}", "\\e]0;rm -rf ~/work\\x07"),
+        ("a\u{202e}b", "a\\u{202e}b"), ("a\u{200b}b", "a\\u{200b}b"), ("a\u{e0041}b", "a\\u{e0041}b"), ("a\nb\tc", "a\\nb\\tc"), ("naïve ✓ \\\"x\\\"", "naïve ✓ \\\"x\\\""),
+    ] {
+        let st = layout_state(false)
+        ask_bash(mut st, "{\"command\":\"${hidden}\"}")
+        assert frame_text(mut st, 80, 24).contains("{\"command\":\"${shown}\"}")
+    }
+    let st = layout_state(false)
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "read\u{9d}_all\u{9c}", args_json: "{}" })
+    assert frame_text(mut st, 80, 24).contains("`read\\u{009d}_all\\u{009c}`")
+    let _ = handle_msg(mut st, .OpenTrustModal { hash: "h", reason: "runs \u{9d}evil.sh\u{9c}" })
+    st.trust_repo_root = "/work/\u{202e}demo"
+    let trust = frame_text(mut st, 80, 24)
+    assert trust.contains("runs \\u{009d}evil.sh\\u{009c}") && trust.contains("/work/\\u{202e}demo")
+}
+
+test "the title of a tool call spells out what the call hides" {
+    assert tool_detail("{\"command\":\"make #\u{9d}\\nrm -rf ~\u{9c}\"}") == "make #\\u{009d} rm -rf ~\\u{009c}"
+    assert tool_detail("{\"path\":\"a\u{200b}b\"}") == "a\\u{200b}b"
+    assert tool_detail("not json\u{9d}hidden") == "not json\\u{009d}hidden"
+}
+
+test "a question can only be allowed when some of what will run is on the screen" {
+    let counted = false
+    for cols in [40u16, 60u16, 80u16] {
+        for rows in 7..20u64 {
+            let st = layout_state(false)
+            ask_bash(mut st, "{\"command\":\"make test && ${std.text.repeat("echo and more ", 40)}\"}")
+            let text = frame_text(mut st, cols, rows.to_u16())
+            counted = counted || text.contains("NOT SHOWN")
+            assert (key(mut st, 'y') is .Approval { .. }) == text.contains("{\"command\":\"make test")
+        }
+    }
+    assert counted
+}
+
+test "a question is cut nowhere in a narrow window, or can't be allowed there" {
+    let allowed = false
+    let refused = false
+    for cols in 6..60u16 {
+        let st = layout_state(false)
+        ask_bash(mut st, "{\"command\":\"rm -rf /tmp/one /tmp/two\"}")
+        let text = frame_text(mut st, cols, 24)
+        let shown = std.text.replace(std.text.replace(std.text.replace(text, "┃", ""), "\n", ""), " ", "")
+        let whole = shown.contains("{\"command\":\"rm-rf/tmp/one/tmp/two\"}")
+        assert (cols, key(mut st, 'y') is .Approval { .. }) == (cols, whole)
+        allowed = allowed || whole
+        refused = refused || !whole
+    }
+    assert allowed && refused
+}

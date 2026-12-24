@@ -1,0 +1,43 @@
+namespace sanguine.llm
+
+priv fn config_error(src: str) -> str {
+    match (try SanguineConfig.parse_toml(src)) {
+        .Err(e) => e.message,
+        .Ok(_) => "",
+    }
+}
+
+test "parse_hex_color accepts #rrggbb and #rgb in either case, and rejects what is neither" {
+    assert parse_hex_color("#f0425f") == .Some(0xf0425f)
+    assert parse_hex_color("#F0425F") == parse_hex_color("#f0425f")
+    assert parse_hex_color("#abc") == .Some(0xaabbcc)
+    assert parse_hex_color("f0425f") == .None
+    assert parse_hex_color("#12345") == .None
+    assert parse_hex_color("#gggggg") == .None
+    assert parse_hex_color("") == .None
+}
+
+test "config without [theme] is the auto preset with no colors; [theme] loads its preset and colors" {
+    let plain = SanguineConfig.parse_toml("mode = \"auto\"\n[compaction]\ntier0_pct = 50\n")?
+    assert plain.theme.preset == .Auto && plain.theme.colors.is_empty()
+    assert plain.mode == .Auto && plain.compaction.tier0_pct == 50
+
+    let themed = SanguineConfig.parse_toml("[theme]\npreset = \"neutral\"\naccent = \"#ff3355\"\n")?
+    assert themed.theme.preset == .Neutral
+    assert themed.theme.colors.len() == 1
+    assert themed.theme.colors[0].slot == .Accent && themed.theme.colors[0].rgb == 0xff3355
+}
+
+test "an unknown preset, an unknown key, a non-string color, a bad color and a non-table theme each fail naming the culprit" {
+    let preset = config_error("[theme]\npreset = \"crimsonn\"\n")
+    assert preset.contains("crimsonn") && preset.contains("crimson-light") && preset.contains("neutral")
+    let key = config_error("[theme]\nacent = \"#ff3355\"\n")
+    assert key.contains("acent") && key.contains("preset,") && key.contains("accent,") && key.contains("border")
+    let kind = config_error("[theme]\naccent = 5\n")
+    assert kind.contains("accent") && kind.contains("#f0425f") && kind.contains("integer")
+    let color = config_error("[theme]\naccent = \"red\"\n")
+    assert color.contains("accent") && color.contains("\"red\"") && color.contains("#f0425f")
+    let table = config_error("theme = \"crimson\"\n")
+    assert table.contains("theme") && table.contains("table")
+    assert config_error("[theme]\npreset = 7\n").contains("preset")
+}

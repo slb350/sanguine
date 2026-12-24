@@ -1,0 +1,101 @@
+namespace sanguine.llm
+
+@derive(Copy, Eq, Show)
+pub enum ThemePreset {
+    /// Crimson on a dark terminal and crimson-light on a light one.
+    Auto
+    Crimson
+    CrimsonLight
+    Neutral
+}
+
+/// What a color under `[theme]` applies to.
+@derive(Copy, Eq, Show)
+pub enum ThemeSlot {
+    Background
+    Surface
+    Selected
+    Text
+    Muted
+    Faint
+    Accent
+    Highlight
+    Success
+    Warning
+    Error
+    Border
+}
+
+priv const THEME_PRESETS: [(str, ThemePreset); 4] = [
+    ("auto", .Auto), ("crimson", .Crimson), ("crimson-light", .CrimsonLight), ("neutral", .Neutral),
+]
+
+pub const THEME_COLOR_KEYS: [(str, ThemeSlot); 12] = [
+    ("background", .Background), ("surface", .Surface), ("selected", .Selected), ("text", .Text), ("muted", .Muted), ("faint", .Faint),
+    ("accent", .Accent), ("highlight", .Highlight), ("success", .Success), ("warning", .Warning), ("error", .Error), ("border", .Border),
+]
+
+@derive(Copy, Eq, Show)
+pub struct ThemeColor {
+    pub slot: ThemeSlot,
+    pub rgb: u32,
+}
+
+@derive(Eq, Show)
+pub struct ThemeConfig {
+    pub preset: ThemePreset = .Auto,
+    pub colors: Vec<ThemeColor> = [],
+}
+
+pub fn ThemePreset.parse(name: str) -> Option<ThemePreset> {
+    for (n, preset) in THEME_PRESETS {
+        if n == name { return .Some(preset) }
+    }
+    .None
+}
+
+pub fn ThemePreset.label(p: ThemePreset) -> str {
+    for (name, preset) in THEME_PRESETS {
+        if preset == p { return name.clone() }
+    }
+    ""
+}
+
+/// The preset names, joined by `sep`.
+pub fn ThemePreset.names(sep: str) -> str {
+    let names: Vec<str> = []
+    for (name, _) in THEME_PRESETS { names.push(name.clone()) }
+    std.text.join(names, sep)
+}
+
+/// `#rrggbb` or `#rgb`, in either case.
+priv fn parse_hex_color(raw: str) -> Option<u32> {
+    if !raw.starts_with("#") || !(raw.len() == 7 || raw.len() == 4) { return .None }
+    let v: u32 = 0
+    for i in 1..raw.len() {
+        let .Some(d) = std.enc.hex_nibble(raw.byte(i)) else { return .None }
+        v = v * 16 + d.to_u32()
+        if raw.len() == 4 { v = v * 16 + d.to_u32() }
+    }
+    .Some(v)
+}
+
+/// The `[theme]` table. Anything it does not understand fails, naming what was wrong.
+priv fn parse_theme_config(v: toml.Value) -> ThemeConfig fails { ConfigError } {
+    let known: Vec<str> = ["preset"]
+    for (name, _) in THEME_COLOR_KEYS { known.push(name.clone()) }
+    let t = config_table(v, "theme", known.view_of())?
+    let cfg = ThemeConfig {}
+    if t.value.get("preset") is .Some(raw) {
+        let named: Option<ThemePreset> = if raw is .Str(name) { ThemePreset.parse(name) } else { .None }
+        let .Some(preset) = named else { fail wrong_value("theme.preset", "one of ${ThemePreset.names(", ")}", raw) }
+        cfg.preset = preset
+    }
+    for (key, slot) in THEME_COLOR_KEYS {
+        let .Some(raw) = t.value.get(key) else { continue }
+        let color: Option<u32> = if raw is .Str(hex) { parse_hex_color(hex) } else { .None }
+        let .Some(rgb) = color else { fail wrong_value("theme.${key}", "a color like \"#f0425f\"", raw) }
+        cfg.colors.push(ThemeColor { slot, rgb })
+    }
+    cfg
+}

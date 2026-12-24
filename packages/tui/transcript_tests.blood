@@ -1,0 +1,363 @@
+namespace sanguine.tui
+
+priv fn tool_item(name: str, detail: str, body: str) -> TranscriptItem {
+    TranscriptItem { role: "tool", body: body.clone(), tool: .Some(ToolTitle { name: name.clone(), detail: detail.clone() }) }
+}
+
+priv fn failed_item(name: str, detail: str, body: str) -> TranscriptItem {
+    let item = tool_item(name, detail, body)
+    item.tool = .Some(ToolTitle { name: name.clone(), detail: detail.clone(), failed: true })
+    item
+}
+
+priv fn plain_rows(lines: Vec<StyledLine>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines { out.push(line.plain()) }
+    out
+}
+
+priv fn text_rows(role: str, body: str, cols: u64 = 100) -> Vec<StyledLine> {
+    transcript_lines(TranscriptItem { role: role.clone(), body: body.clone() }, TranscriptLayout { cols })
+}
+
+priv fn rows_of(item: TranscriptItem, layout: TranscriptLayout = TranscriptLayout {}) -> Vec<str> {
+    plain_rows(transcript_lines(item, layout))
+}
+
+/// The part of a screen above the prompt, whose placeholder has a `…` of its own.
+priv fn above_prompt(screen: str) -> str { screen.split("┃ Ask Sanguine")[0].clone() }
+
+priv fn press_ctrl(mut st: AppState, code: u32) -> EventOutcome {
+    handle_terminal_event(mut st, .Key { code, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }, b"")
+}
+
+priv fn run_slash(mut st: AppState, cmd: str) -> EventOutcome {
+    let _ = st.input.paste(cmd)
+    handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+}
+
+test "a prompt is a block, a reply is bare text, and errors and warnings carry their color" {
+    let asked = text_rows("user", "one\ntwo")
+    assert asked.len() == 2 && asked[0].block == .User && asked[1].block == .User
+    assert plain_rows(asked) == ["one", "two"]
+    let replied = text_rows("assistant", "fine")
+    assert replied.len() == 1 && replied[0].block == .Plain && replied[0].plain() == "fine"
+    let failed = text_rows("error", "no route")
+    assert failed[0].plain() == "✗ no route" && failed[0].spans[0].tint == .Error
+    assert text_rows("warning", "x")[0].spans[0].tint == .Warning
+    assert text_rows("system", "note")[0].spans[0].tint == .Muted
+}
+
+test "long prompts wrap to the window instead of being cut off" {
+    let rows = plain_rows(text_rows("user", "aaaa bbbb cccc dddd eeee ffff", 22))
+    assert rows == ["aaaa bbbb cccc dddd", "eeee ffff"]
+}
+
+test "a tool call is one title line, with output folded from the end that matters least" {
+    let output = "r1\nr2\nr3\nr4\nr5\nr6\nr7"
+    let bash = rows_of(tool_item("bash", "make", output))
+    assert bash == ["✓ $ make", "  … 2 more lines (ctrl+o)", "  r3", "  r4", "  r5", "  r6", "  r7"]
+    let grep = rows_of(tool_item("grep", "foo", output))
+    assert grep == ["✓ grep foo", "  r1", "  r2", "  r3", "  r4", "  r5", "  … 2 more lines (ctrl+o)"]
+    let open = rows_of(tool_item("bash", "make", output), TranscriptLayout { unfolded: true })
+    assert open.len() == 8 && open[1] == "  r1" && open[7] == "  r7"
+    assert rows_of(tool_item("bash", "make", "r1\nr2\nr3\nr4\nr5")).len() == 6
+}
+
+test "a file that was read shows its length, but a failed read shows why" {
+    assert rows_of(tool_item("read", "main.py", "a\nb")) == ["✓ read main.py  2 lines"]
+    let failed = transcript_lines(failed_item("read", "nope.py", "no such file"), TranscriptLayout {})
+    assert plain_rows(failed) == ["✗ read nope.py", "  no such file"]
+    assert failed[0].spans[0].tint == .Error
+    let open = transcript_lines(tool_item("read", "main.py", "a\nb"), TranscriptLayout { unfolded: true })
+    assert plain_rows(open) == ["✓ read main.py", "  a", "  b"]
+}
+
+test "an edit shows a colored diff" {
+    let edit = transcript_lines(tool_item("edit", "a.py", "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-x\n+y"), TranscriptLayout {})
+    assert edit.len() == 6
+    assert edit[4].plain() == "  -x" && edit[4].spans[1].tint == .Error
+    assert edit[5].plain() == "  +y" && edit[5].spans[1].tint == .Success
+}
+
+test "tool calls run together, and prompts and replies are set apart" {
+    let st = layout_state(true)
+    st.push_transcript_line("user", "go")
+    st.push_item(tool_item("write", "a", ""))
+    st.push_item(tool_item("write", "b", ""))
+    st.push_transcript_line("assistant", "done")
+    st.push_transcript_line("assistant", "really")
+    assert plain_rows(st.display_lines) == ["go", "", "✓ write a", "✓ write b", "", "done", "", "really"]
+}
+
+test "a tool call is titled by its telling argument, whole however long the arguments are" {
+    let st = layout_state(false)
+    let args = "{\"content\":\"${std.text.repeat("x", 500)}\",\"path\":\"src/a.py\"}"
+    st.apply_agent_event(.ToolCallStart { id: "c1", name: "write", args_json: args })
+    st.apply_agent_event(.ToolCallEnd { id: "c1", name: "write", is_error: false, diff_preview: .None })
+    assert plain_rows(st.display_lines) == ["✓ write src/a.py"]
+}
+
+test "a new width lays the transcript out again and keeps what scrollback already has" {
+    let st = layout_state(false)
+    st.set_layout(TranscriptLayout { cols: 100 })
+    st.push_transcript_line("user", "aaaa bbbb cccc dddd eeee ffff")
+    let first = take_unflushed_inline_turns(mut st)
+    assert first.contains("ffff")
+    st.push_transcript_line("assistant", "later")
+    st.set_layout(TranscriptLayout { cols: 22 })
+    assert plain_rows(st.display_lines) == ["aaaa bbbb cccc dddd", "eeee ffff", "", "later"]
+    let second = take_unflushed_inline_turns(mut st)
+    assert second.contains("later") && !second.contains("ffff")
+    assert take_unflushed_inline_turns(mut st) == ""
+}
+
+test "Ctrl+O unfolds tool output and folds it again" {
+    let st = layout_state(true)
+    st.push_item(tool_item("bash", "make", "r1\nr2\nr3\nr4\nr5\nr6\nr7"))
+    assert st.display_lines.len() == 7
+    assert press_ctrl(mut st, 'o') == .Redraw && st.display_lines.len() == 8
+    assert press_ctrl(mut st, 'o') == .Redraw && st.display_lines.len() == 7
+    let _ = press_ctrl(mut st, 'o')
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("r1") && st.input.text().is_empty()
+}
+
+test "/theme switches for this run, names the choices, and refuses a name it does not know" {
+    let st = layout_state(false)
+    st.theme_config = sanguine.llm.ThemeConfig { preset: .Crimson, colors: [sanguine.llm.ThemeColor { slot: .Accent, rgb: 0x123456 }] }
+    assert run_slash(mut st, "/theme") == .Redraw
+    assert st.status_notice.contains("current theme: crimson") && st.status_notice.contains("auto|crimson|crimson-light|neutral")
+    assert run_slash(mut st, "/theme crimsn") == .Redraw && st.status_notice.contains("unknown theme")
+    assert st.active_theme().preset == .Crimson && st.active_theme().colors.len() == 1
+
+    assert run_slash(mut st, "/theme crimson-light") == .Redraw
+    // The configured accent was picked for the configured preset.
+    assert st.active_theme().preset == .CrimsonLight && st.active_theme().colors.is_empty()
+    assert run_slash(mut st, "/theme crimson") == .Redraw && st.active_theme().colors.len() == 1
+    assert run_slash(mut st, "hello") is .StartTurn { .. }
+}
+
+test "scrollback has the theme's colors" {
+    let st = layout_state(false)
+    st.push_transcript_line("user", "hi")
+    st.push_item(failed_item("bash", "false", ""))
+    let out = take_unflushed_inline_turns(mut st)
+    assert out.contains("48;2;36;19;23") && out.contains("38;2;255;133;82")
+}
+
+test "the prompt shows mode, model and thinking level, and the footer shows folder and context" {
+    let st = layout_state(true)
+    st.cwd_label = short_path("/home/me/dev/app", "/home/me")
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("auto · glm-5.4 zai · high") && app.text().contains("~/dev/app") && app.text().contains("0% of 64k")
+    assert short_path("/home/me", "/home/me") == "~" && short_path("/home/melon", "/home/me") == "/home/melon"
+    assert short_count(839) == "839" && short_count(1_000_000) == "1M" && short_count(1_250_000) == "1.2M"
+}
+
+test "the newest text stays in view above an open picker and a long notice" {
+    let st = layout_state(true)
+    for i in 0..40u64 { st.push_transcript_line("system", "row-${i}-end") }
+    st.filtered_models = ["a/one", "a/two", "a/three"]
+    st.overlay = .ModelPicker
+    st.status_notice = std.text.repeat("word ", 60)
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("row-39-end") && app.text().contains("› a/one") && app.text().contains("Ask Sanguine")
+}
+
+test "a title says how long a file, an image and offloaded output are" {
+    assert rows_of(tool_item("read", "a.txt", std.text.repeat("x\n", 300))) == ["✓ read a.txt  300 lines"]
+    assert rows_of(tool_item("read", "a.txt", "x\n\n\n")) == ["✓ read a.txt  3 lines"]
+    let image = TranscriptItem { role: "tool", body: "", tool: .Some(ToolTitle { name: "read", detail: "s.png", note: "image/png 16x16" }) }
+    assert rows_of(image) == ["✓ read s.png  image/png 16x16"]
+    let big = TranscriptItem { role: "tool", body: "r1\nr2\nr3\nr4\nr5\nr6", tool: .Some(ToolTitle { name: "bash", detail: "make", failed: true, note: "900000 bytes offloaded" }) }
+    assert rows_of(big) == ["✗ $ make  900000 bytes offloaded", "  … 1 more line (ctrl+o)", "  r2", "  r3", "  r4", "  r5", "  r6"]
+}
+
+test "output wider than the window is cut to fit when folded and wrapped whole when unfolded" {
+    let call = tool_item("bash", "make", "+${std.text.repeat("a", 30)}end")
+    let folded = rows_of(call, TranscriptLayout { cols: 24 })
+    assert folded == ["✓ $ make", "  +${std.text.repeat("a", 20)}…"]
+    let open = rows_of(call, TranscriptLayout { cols: 24, unfolded: true })
+    assert open == ["✓ $ make", "  +${std.text.repeat("a", 21)}", "  ${std.text.repeat("a", 9)}end"]
+    // Each row of a wrapped diff line keeps the line's color.
+    let diff = transcript_lines(tool_item("edit", "a", "@@ -1 +1 @@\n+${std.text.repeat("a", 30)}"), TranscriptLayout { cols: 24, unfolded: true })
+    assert diff.len() == 4 && diff[2].spans[1].tint == .Success && diff[3].spans[1].tint == .Success
+}
+
+test "a title wider than the window is cut to fit" {
+    let rows = rows_of(tool_item("bash", std.text.repeat("a", 60), ""), TranscriptLayout { cols: 24 })
+    assert rows == ["✓ $ ${std.text.repeat("a", 19)}…"]
+}
+
+test "a resumed session shows its tool calls as they were shown live" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    let messages: Vec<sanguine.core.Message> = [
+        sanguine.core.Message.user_text("go"),
+        sanguine.core.Message { role: .Assistant, blocks: [
+            .Text { text: "Running both." },
+            .ToolUse { id: "t1", name: "bash", args_json: "{\"command\":\"make\"}" },
+            .ToolUse { id: "t2", name: "read", args_json: "{\"path\":\"s.png\"}" },
+        ] },
+        sanguine.core.Message { role: .Tool, blocks: [
+            .ToolResult { tool_use_id: "t1", content: [.Text { text: "oops\n" }, .Text { text: "\n[bash failed: exit 2]" }], is_error: true },
+            .ToolResult { tool_use_id: "t2", content: [.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }] },
+        ] },
+        sanguine.core.Message { role: .Assistant, blocks: [.Text { text: "Done." }] },
+    ]
+    for msg in messages { sess.active_leaf = .Some(sess.tree.append(sess.active_leaf, 1u64, .Message { msg: msg.clone() })) }
+    let st = layout_state(true)
+    st.replace_transcript(build_branch_transcript(sess))
+    assert plain_rows(st.display_lines) == [
+        "go", "", "Running both.", "", "✗ $ make", "  oops", "  [bash failed: exit 2]", "✓ read s.png  image/png 4x3", "", "Done.",
+    ]
+}
+
+test "a resumed call through call_tool is titled by the tool it ran" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    let messages: Vec<sanguine.core.Message> = [
+        sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "t1", name: "call_tool", args_json: "{\"name\":\"ext__ci__run\",\"arguments\":{\"path\":\"a.yml\"}}" }] },
+        sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "t1", content: [.Text { text: "ok" }] }] },
+    ]
+    for msg in messages { sess.active_leaf = .Some(sess.tree.append(sess.active_leaf, 1u64, .Message { msg: msg.clone() })) }
+    assert rows_of(build_branch_transcript(sess)[0]) == ["✓ ext__ci__run a.yml", "  ok"]
+}
+
+test "in a wave of calls, one without output does not take another's" {
+    let st = layout_state(true)
+    st.apply_agent_event(.ToolCallStart { id: "a", name: "write", args_json: "{\"path\":\"a\"}" })
+    st.apply_agent_event(.ToolCallStart { id: "b", name: "grep", args_json: "{\"pattern\":\"b\"}" })
+    st.apply_agent_event(.ToolOutputDelta { id: "b", chunk: "hit" })
+    st.apply_agent_event(.ToolCallEnd { id: "a", name: "write", is_error: false, diff_preview: .None })
+    st.apply_agent_event(.ToolCallEnd { id: "b", name: "grep", is_error: false, diff_preview: .None })
+    assert plain_rows(st.display_lines) == ["✓ write a", "✓ grep b", "  hit"]
+}
+
+test "a streamed reply is laid out again when it grows, when the window changes, and not left over in the next one" {
+    let st = layout_state(true)
+    let app = tui.TestApp.new<UiMsg>(100u16, 24u16)
+    st.apply_agent_event(.TextDelta { text: "Hello" })
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    st.apply_agent_event(.TextDelta { text: " world aaaa bbbb cccc" })
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("Hello world aaaa bbbb cccc")
+    app.resize(26u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("Hello world aaaa bbbb") && !app.text().contains("bbbb cccc")
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    st.apply_agent_event(.TextDelta { text: "Again" })
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("Again") && plain_rows(st.live.rows) == ["Again"]
+}
+
+test "a search is titled by its pattern and by where it looked" {
+    assert tool_detail("{\"path\":\"src\",\"pattern\":\"foo\"}") == "foo in src"
+    assert tool_detail("{\"pattern\":\"foo\"}") == "foo" && tool_detail("{\"path\":\"src\"}") == "src"
+    assert tool_detail("{\"artifact_id\":\"a1\",\"offset\":3}") == "a1"
+}
+
+test "a read of one line shows it, because it can be the reason that nothing was read" {
+    assert rows_of(tool_item("read", "a.txt", "(nothing to show: `a.txt` has 5 lines)")) == ["✓ read a.txt", "  (nothing to show: `a.txt` has 5 lines)"]
+    assert rows_of(tool_item("read", "a.txt", "one\ntwo\n")) == ["✓ read a.txt  2 lines"]
+}
+
+test "a tool's title keeps its own arguments when another tool of the wave ends first" {
+    let st = layout_state(true)
+    st.apply_agent_event(.ToolCallStart { id: "a", name: "bash", args_json: "{\"command\":\"make\"}" })
+    st.apply_agent_event(.ToolCallStart { id: "b", name: "grep", args_json: "{\"pattern\":\"x\"}" })
+    st.apply_agent_event(.ToolCallEnd { id: "b", name: "grep", is_error: false, diff_preview: .None })
+    assert plain_rows(live_lines(st, 8)) == ["• $ make"]
+}
+
+test "an error comes after the text it cut short" {
+    let st = layout_state(true)
+    st.apply_agent_event(.TextDelta { text: "The first half" })
+    st.apply_agent_event(.Error { message: "connection lost" })
+    st.apply_agent_event(.TurnDone { reason: .Error })
+    assert plain_rows(st.display_lines) == ["The first half", "", "✗ connection lost"]
+}
+
+test "a line of code wider than the window shows whole in fullscreen, and goes to scrollback in one piece" {
+    let code = "    let total = first_long_name + second_long_name + third_long_name + fourth_long_name;"
+    let url = "https://example.com/${std.text.repeat("segment/", 12)}end"
+    let st = layout_state(true)
+    st.push_transcript_line("assistant", "Run:\n\n```\n${code}\n```\n\nSee ${url}")
+    let app = tui.TestApp.new<UiMsg>(60u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert !above_prompt(app.text()).contains("…")
+    let shown = std.text.replace(std.text.replace(app.text(), "\n", ""), " ", "")
+    assert shown.contains(std.text.replace(code, " ", "")) && shown.contains(url)
+    // The rest of a line starts where the line does.
+    assert app.text().contains("\n      let total") && app.text().contains("\n      third_long_name")
+    st.apply_agent_event(.TextDelta { text: "```\n${code}\n```" })
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert !above_prompt(app.text()).contains("…")
+    let out = sanitize_display_text(take_unflushed_inline_turns(mut st))
+    assert out.contains(code.trim()) && out.contains(url)
+}
+
+test "only a real diff is colored as one, and by all of its lines when some are folded away" {
+    let go = "--- FAIL: TestX (0.00s)\n- wanted 1\n+ got 2\n${std.text.repeat("log\n", 9)}FAIL"
+    let rows = transcript_lines(tool_item("bash", "go test", go), TranscriptLayout {})
+    assert rows.len() == 7
+    for line in transcript_lines(tool_item("bash", "go test", go), TranscriptLayout { unfolded: true }) {
+        for sp in line.spans { assert !(sp.tint is .Error) && (sp.tint is .Success) == (sp.text == "✓ ") }
+    }
+    // The hunk starts above the rows that show, and its removed `-- x` looks like a file header.
+    let patch = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,60 +1,58 @@\n${std.text.repeat(" context\n", 57)}--- old comment\n-x\n context"
+    let shown = transcript_lines(tool_item("bash", "git diff", patch), TranscriptLayout {})
+    assert shown.len() == 42 && shown[39].plain() == "  --- old comment" && shown[39].spans[1].tint == .Error && shown[41].spans[1].tint == .Muted
+}
+
+test "a title that doesn't fit is cut while folded and whole when unfolded" {
+    let words: Vec<str> = []
+    for i in 0..40u64 { words.push("word${i}") }
+    let item = tool_item("bash", std.text.join(words, " "), "ok")
+    let folded = rows_of(item, TranscriptLayout { cols: 60 })
+    assert folded.len() == 2 && folded[0].ends_with("…") && ui.tokens.str_width_with(folded[0], .Unicode) <= 60
+    let whole = rows_of(item, TranscriptLayout { cols: 60, unfolded: true })
+    assert std.text.join(whole, " ").contains("word19") && std.text.join(whole, " ").contains("word39") && whole[whole.len() - 1] == "  ok"
+    for row in whole { assert ui.tokens.str_width_with(row, .Unicode) <= 60 }
+    let long_name = rows_of(tool_item("mcp__github__create_pull_request_review", "owner/repo", ""), TranscriptLayout { cols: 20 })
+    assert long_name == ["✓ mcp__github__crea…"]
+}
+
+test "a read that stops early says so" {
+    let text = "one\ntwo\n"
+    assert rows_of(tool_item("read", "big.txt", text)) == ["✓ read big.txt  2 lines"]
+    assert rows_of(tool_item("read", "big.txt", "${text}${sanguine.core.READ_CUT_OFF}")) == ["✓ read big.txt  2 lines, truncated"]
+    assert rows_of(tool_item("read", "big.txt", "${text}thr ${sanguine.core.READ_CUT_OFF}")) == ["✓ read big.txt  3 lines, truncated"]
+    assert rows_of(tool_item("read", "blank.txt", "\nhello\nworld\n")) == ["✓ read blank.txt  3 lines"]
+}
+
+test "a quote keeps its bar on every row that its text is broken into" {
+    let url = "https://example.com/${std.text.repeat("segment/", 12)}end"
+    for (source, bar) in [("> ${url}", "│ "), ("> > ${url}", "│ │ ")] {
+        let rows = reply_lines(source, TranscriptLayout { cols: 40, fullscreen: true })
+        assert rows.len() >= 3
+        // No row has the bar and nothing else.
+        for row in rows { assert row.plain().len() > bar.len() && row.plain().starts_with(bar) && row.spans[0].tint == .Accent && ui.tokens.str_width_with(row.plain(), .Unicode) <= 38 }
+    }
+}
+
+test "the title of a running command takes one row" {
+    let st = layout_state(true)
+    st.set_layout(TranscriptLayout { cols: 40 })
+    let command = "make ${std.text.repeat("target ", 30)}"
+    st.apply_agent_event(.ToolCallStart { id: "t", name: "bash", args_json: "{\"command\":\"${command}\"}" })
+    let rows = plain_rows(live_lines(st, 8))
+    assert rows.len() == 1 && rows[0].starts_with("• $ make target") && rows[0].ends_with("…") && ui.tokens.str_width_with(rows[0], .Unicode) <= 40
+}
+
+test "text without spaces fits the window in fullscreen and none of it is lost" {
+    let words = std.text.repeat("深红色主题的终端界面", 12)
+    let rows = plain_rows(reply_lines("${words}\n\n- ${words}", TranscriptLayout { cols: 50, fullscreen: true }))
+    for row in rows { assert ui.tokens.str_width_with(row, .Unicode) <= 48 }
+    let joined = std.text.replace(std.text.replace(std.text.join(rows, ""), " ", ""), "•", "")
+    assert joined == "${words}${words}"
+}

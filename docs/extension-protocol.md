@@ -126,3 +126,5 @@ All strings are sanitized for terminal hazards (`terminal.sanitize`) before rend
 { "type": "button", "id": "rerun", "label": "Rerun" }
 { "type": "list", "id": "items", "items": ["a", "b"], "selected": 0 }
 ```
+
+A badge's `tone` is `ok`, `warn`, `error`, `info` or `neutral`, and takes its color from the user's theme. `text` and `markdown` wrap to the columns they get. In a `row`, badges, buttons, progress bars and short texts get what they need, and the other children share the rest.

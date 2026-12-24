@@ -1,0 +1,100 @@
+namespace sanguine.llm
+
+/// A table of the config file. Reading a value of the wrong kind from it fails, naming the setting.
+priv struct ConfigTable {
+    /// Its own key, such as `lan` for `[providers.lan]`.
+    priv name: str
+    /// Its full name, or nothing for the file as a whole.
+    priv path: str
+    priv value: toml.Value
+}
+
+priv fn kind_of(v: toml.Value) -> str {
+    match v {
+        .Str(_) => "a string",
+        .Int { .. } => "an integer",
+        .Float { .. } => "a number",
+        .Bool { .. } => "a boolean",
+        .DateTime { .. } => "a date",
+        .Array { .. } => "a list",
+        .Table { .. } => "a table",
+    }
+}
+
+priv fn wrong_kind(setting: str, wanted: str, got: toml.Value) -> ConfigError {
+    ConfigError { message: "${setting} must be ${wanted} (got ${kind_of(got)})" }
+}
+
+/// Like `wrong_kind`, but shows a string. Only for settings where nobody would put an API key by mistake.
+priv fn wrong_value(setting: str, wanted: str, got: toml.Value) -> ConfigError {
+    let .Str(s) = got else { return wrong_kind(setting, wanted, got) }
+    ConfigError { message: "${setting} must be ${wanted} (got \"$s\")" }
+}
+
+priv fn setting_name(path: str, key: str) -> str {
+    if path.is_empty() { key.clone() } else { "${path}.${key}" }
+}
+
+/// `v` as the table `path`, which can have the settings `known` and no others.
+priv fn config_table(v: toml.Value, path: str, known: [str]) -> ConfigTable fails { ConfigError } {
+    let .Table(entries) = v else { fail wrong_kind(path, "a table", v) }
+    for e in entries {
+        if !known.any({ k => k == e.key }) {
+            fail ConfigError { message: "there is no setting `${setting_name(path, e.key)}`; it can be ${std.text.join(known.to_vec(), ", ")}" }
+        }
+    }
+    ConfigTable { name: path.clone(), path: path.clone(), value: v.clone() }
+}
+
+/// The tables under `section`, such as `[providers.lan]`, whose names are up to the user.
+priv fn named_tables(doc: toml.Value, section: str, known: [str]) -> Vec<ConfigTable> fails { ConfigError } {
+    let out: Vec<ConfigTable> = []
+    let .Some(v) = doc.get(section) else { return out }
+    let .Table(entries) = v else { fail wrong_kind(section, "a table", v) }
+    for e in entries {
+        let t = config_table(e.value, "${section}.${e.key}", known)?
+        t.name = e.key.clone()
+        out.push(move t)
+    }
+    out
+}
+
+priv fn str_at(t: ConfigTable, key: str) -> Option<str> fails { ConfigError } {
+    match t.value.get(key) {
+        .None => .None
+        .Some(.Str(v)) => .Some(v.clone())
+        .Some(other) => fail wrong_kind(setting_name(t.path, key), "a string", other)
+    }
+}
+
+priv fn bool_at(t: ConfigTable, key: str) -> Option<bool> fails { ConfigError } {
+    match t.value.get(key) {
+        .None => .None
+        .Some(.Bool(v)) => .Some(v)
+        .Some(other) => fail wrong_value(setting_name(t.path, key), "true or false", other)
+    }
+}
+
+priv fn number_at(t: ConfigTable, key: str, least: i64, most: i64, wanted: str) -> Option<u64> fails { ConfigError } {
+    let .Some(v) = t.value.get(key) else { return .None }
+    if v is .Int(n) {
+        if n >= least && n <= most { return .Some(n.to_u64()) }
+        fail ConfigError { message: "${setting_name(t.path, key)} must be ${wanted} (got ${n})" }
+    }
+    fail wrong_value(setting_name(t.path, key), wanted, v)
+}
+
+priv fn count_at(t: ConfigTable, key: str) -> Option<u64> fails { ConfigError } {
+    number_at(t, key, 1, std.i64.MAX, "a whole number above 0")?
+}
+
+priv fn strings_at(t: ConfigTable, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let .Some(v) = t.value.get(key) else { return out }
+    let .Array(items) = v else { fail wrong_kind(setting_name(t.path, key), "a list of strings", v) }
+    for it in items {
+        let .Str(s) = it else { fail wrong_kind(setting_name(t.path, key), "a list of strings", it) }
+        out.push(s.clone())
+    }
+    out
+}

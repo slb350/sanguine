@@ -262,7 +262,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
         assert req2.contains("\"signature\":\"sig_real_999\"")
         assert req2.contains("\"type\":\"image\"") && req2.contains("iVBORw==")
 
-        // Verify BudgetUpdate, TreeUpdate, real ToolCallStart args, and ToolOutputDelta emitted
+        // Verify BudgetUpdate, TreeUpdate, real ToolCallStart args, and the image named when the call ends
         let saw_budget = false
         let saw_tree = false
         let saw_real_args = false
@@ -272,7 +272,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
                 .BudgetUpdate { budget } => if budget.n_ctx > 0 { saw_budget = true }
                 .TreeUpdate { rows } => if !rows.is_empty() { saw_tree = true }
                 .ToolCallStart { args_json, .. } => if args_json.contains("s.png") { saw_real_args = true }
-                .ToolOutputDelta { chunk, .. } => if !chunk.is_empty() { saw_tool_out = true }
+                .ToolCallEnd { note, .. } => if note == "image/png 2x2" { saw_tool_out = true }
                 _ => {}
             }
         }

@@ -1,0 +1,126 @@
+namespace sanguine.tui
+
+priv fn busy_state() -> AppState {
+    let st = layout_state(true)
+    let _ = submit_input(mut st, "go", false)
+    st.busy = true
+    st.apply_agent_event(.TurnStart { model: "zai/glm-5.4:high", mode: .Auto })
+    st.apply_agent_event(.PromptTaken { text: "go" })
+    st
+}
+
+test "a prompt waits above the input until the model gets it, and then stands where it was read" {
+    let st = busy_state()
+    st.apply_agent_event(.TextDelta { text: "first half" })
+    let _ = submit_input(mut st, "look at the tests", false)
+    let _ = submit_input(mut st, "then run\nthe linter", true)
+    assert plain_rows(st.display_lines) == ["go"]
+    let waiting = plain_rows(notice_lines(st, false))
+    assert waiting == ["steer  look at the tests", "follow-up  then run the linter"]
+    st.apply_agent_event(.ToolCallStart { id: "t", name: "bash", args_json: "{\"command\":\"make\"}" })
+    st.apply_agent_event(.ToolCallEnd { id: "t", name: "bash", is_error: false, diff_preview: .None })
+    st.apply_agent_event(.PromptTaken { text: "look at the tests" })
+    assert plain_rows(notice_lines(st, false)) == ["follow-up  then run the linter"]
+    st.apply_agent_event(.TextDelta { text: "second half" })
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert notice_lines(st, false).len() == 1
+    st.apply_agent_event(.TurnStart { model: "zai/glm-5.4:high", mode: .Auto })
+    st.apply_agent_event(.PromptTaken { text: "then run\nthe linter" })
+    assert notice_lines(st, false).is_empty()
+    assert plain_rows(st.display_lines) == [
+        "go", "", "first half", "", "✓ $ make", "", "look at the tests", "", "second half", "", "then run", "the linter",
+    ]
+}
+
+test "a prompt sent while idle shows at once and only once, and one from an extension when it is taken" {
+    let st = layout_state(true)
+    let _ = submit_input(mut st, "go", false)
+    assert plain_rows(st.display_lines) == ["go"]
+    st.apply_agent_event(.PromptTaken { text: "go" })
+    assert plain_rows(st.display_lines) == ["go"]
+    // The same words again are another prompt.
+    st.apply_agent_event(.PromptTaken { text: "go" })
+    assert plain_rows(st.display_lines) == ["go", "", "go"]
+}
+
+test "a prompt that comes back and is sent again shows once each time" {
+    let st = layout_state(true)
+    let _ = submit_input(mut st, "go", false)
+    let _ = handle_msg(mut st, .ReturnPrompt { text: "go" })
+    assert st.input.text() == "go"
+    st.input.clear()
+    let _ = submit_input(mut st, "go", false)
+    st.apply_agent_event(.PromptTaken { text: "go" })
+    assert plain_rows(st.display_lines) == ["go", "", "go"]
+    // One that came back while it waited no longer waits.
+    st.busy = true
+    let _ = submit_input(mut st, "x", false)
+    let _ = submit_input(mut st, "y", true)
+    st.apply_agent_event(.PromptUnsent { text: "x" })
+    let _ = handle_msg(mut st, .ReturnPrompt { text: "y" })
+    assert st.queued.is_empty() && plain_rows(notice_lines(st, false)).is_empty()
+}
+
+test "a failed turn leaves the prompts behind it waiting" {
+    let st = busy_state()
+    let _ = submit_input(mut st, "and then this", true)
+    st.apply_agent_event(.Error { message: "no route" })
+    st.apply_agent_event(.TurnDone { reason: .Error })
+    assert plain_rows(notice_lines(st, false)) == ["follow-up  and then this"]
+    let _ = handle_msg(mut st, .WorkerIdle)
+    assert notice_lines(st, false).is_empty()
+}
+
+test "many waiting prompts are counted, and an image shows with its prompt" {
+    let st = busy_state()
+    st.pending_images = [.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }]
+    // The model gets the steers first, whenever they were typed.
+    for i in 0..9u64 { let _ = submit_input(mut st, "prompt ${i} ${std.text.repeat("long ", 40)}", i < 7) }
+    let rows = plain_rows(notice_lines(st, false))
+    assert rows.len() == 3 && rows[0].starts_with("steer  prompt 7 long") && rows[1].starts_with("steer  prompt 8") && rows[2] == "… 7 more waiting"
+    assert st.queued[2].text.starts_with("prompt 0") && st.queued[8].text.starts_with("prompt 6")
+    for row in rows { assert ui.tokens.str_width_with(row, .Unicode) <= prose_cols(st.layout) }
+    let one = busy_state()
+    one.pending_images = [.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }]
+    let _ = submit_input(mut one, "see", false)
+    assert plain_rows(notice_lines(one, false)) == ["steer  see [image #1 png 4x3]"]
+}
+
+test "what was not sent goes below the reply that was cancelled" {
+    let st = busy_state()
+    st.apply_agent_event(.TextDelta { text: "half an answer" })
+    let _ = submit_input(mut st, "queued", true)
+    let _ = st.input.paste("a draft")
+    // What `Esc` does, before the turn has ended.
+    st.queued.clear()
+    st.take_back_with_images("queued", [])
+    st.apply_agent_event(.TextDelta { text: " and a bit" })
+    st.apply_agent_event(.TurnDone { reason: .Cancelled })
+    assert plain_rows(st.display_lines) == ["go", "", "half an answer and a bit", "", "not sent: queued"]
+    // With no reply under way there is nothing to wait for.
+    st.take_back_with_images("another", [])
+    assert st.display_lines[st.display_lines.len() - 1].plain() == "not sent: another"
+}
+
+test "an extension's failure shows in the error color, and what it says itself does not" {
+    let st = layout_state(true)
+    let _ = handle_msg(mut st, .ExtToast { ext: "ci", text: "hook `tool_call` failed: gone", level: .Error })
+    assert st.notice_level == .Error && st.status_notice == "[ext:ci] hook `tool_call` failed: gone"
+    let _ = handle_msg(mut st, .ExtToast { ext: "ci", text: "green" })
+    assert st.notice_level == .Info
+}
+
+test "of two prompts sent while an image loads, neither is lost" {
+    let st = layout_state(false)
+    assert key(mut st, 'v', terminal.MOD_CTRL) == .PasteImage
+    let _ = st.input.paste("explain it")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    let _ = key(mut st, terminal.KEY_ENTER)
+    let _ = st.input.paste("and then")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    assert st.held_submit == .Some(("explain it", false)) && st.input.text() == "and then"
+    assert format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 0 }).contains("not sent: explain it")
+    st.held_submit = .Some(("explain it", false))
+    let _ = key(mut st, terminal.KEY_ESCAPE)
+    assert st.held_submit is .None && st.input.text() == "and then" && plain_rows(st.display_lines).contains("not sent: explain it")
+}

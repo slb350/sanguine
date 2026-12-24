@@ -4,23 +4,25 @@ priv fn set_latest_preview(latest: std.sync.Shared<std.sync.Mutex<str>>, oid: st
     std.sync.Shared.with_mutex(latest) { mut cur => cur = oid.clone() }
 }
 
-/// Renders one frame and explicitly sets keyboard focus onto `"prompt_input"` so extension
-/// `Button` widgets declared above the prompt never intercept `Space` or `Enter` by default.
-pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>, mut st: AppState) {
-    let _ = rt.render(0u64, { mut v => draw_frame(mut st, mut v) })
-    let n = rt.node_count()
-    for i in 0..n {
-        let idx = i.to_u32()
-        if rt.node_kind(idx) == .Some(.Input) {
-            let _ = rt.focus.set(rt.view.decl, rt.node_id(idx))
-            return
-        }
-    }
+priv fn prompt_id() -> tui.Id { tui.Id.root().child("prompt_input") }
+
+/// Puts keyboard focus on the prompt, so extension `Button` widgets declared above it never
+/// intercept `Space` or `Enter` by default.
+pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>) {
+    rt.focus.current = prompt_id()
+}
+
+/// A runtime that follows the terminal's background and color depth, with the keyboard focus on the prompt.
+priv fn new_runtime(background: ui.tokens.Theme, caps: terminal.Caps, cfg: tui.RunConfig) -> tui.Runtime<UiMsg> {
+    let rt = tui.Runtime.new<UiMsg>(100u16, 24u16, background, caps, cfg)
+    rt.set_ground_follow(true)
+    focus_prompt_input(mut rt)
+    rt
 }
 
 /// Runs the interactive terminal UI wired with live extensions, skills, MCP, interop report, and trust modal.
 /// The UI thread NEVER acquires `shared_sess`, `ext_host`, `shared_skills`, or `shared_mcp` mutexes while
-/// `tui.run` is active — all mutations route asynchronously through `cmd_ch` to `run_worker`, eliminating deadlocks.
+/// a screen is active — all mutations route asynchronously through `cmd_ch` to `run_worker`, eliminating deadlocks.
 pub fn run_interactive(
     move sess: sanguine.agent.AgentSession,
     reg: sanguine.llm.ModelRegistry,
@@ -51,7 +53,6 @@ pub fn run_interactive(
     sanguine.core.CheckpointStore,
     sanguine.core.ClipboardImage,
 } {
-    let caps = terminal.caps_from_env()
     let wch = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wch)
     let waker = wch.waker()
@@ -82,22 +83,18 @@ pub fn run_interactive(
     let state = AppState.new(
         sess.pinned_selector(),
         sess.mode,
-        sess.last_budget,
+        sess.measure_context(),
         reg.list_keys(),
         cfg.fullscreen,
     )
+    state.theme_config = s_cfg.theme.clone()
+    state.cwd_label = short_path(sess.cwd, extras.home)
     state.interop_report = extras.interop_report.clone()
     state.trust_repo_root = extras.trust_repo_root.clone()
     state.ext_commands = std.sync.Shared.with_mutex(ext_host) { h => h.registered_commands() }
-    for sw in extras.startup_warnings {
-        state.push_transcript_line("system", "warning: ${sanitize_display_text(sw)}")
-    }
-    if !extras.startup_warnings.is_empty() {
-        state.status_notice = "startup warning: ${sanitize_display_text(extras.startup_warnings[0])}"
-    }
+    state.now_ms = std.sys.Clock.now() / 1_000_000
     if extras.needs_trust_prompt {
         state.overlay = .RepoTrust
-        state.now_ms = std.sys.Clock.now() / 1_000_000
         state.question_since_ms = state.now_ms
         state.trust_repo_hash = extras.trust_repo_hash.clone()
         state.trust_repo_reason = extras.trust_repo_reason.clone()
@@ -111,13 +108,7 @@ pub fn run_interactive(
             h.replay_state(init_states.view_of(), .None)
         }
     }
-    for it in build_branch_transcript(sess) {
-        state.push_transcript_line(it.role, it.body)
-    }
-    state.flushed_transcript_count = state.transcript.len()
-    state.flushed_display_line_count = state.display_lines.len()
-    state.configured_inline_rows = cfg.inline_rows
-    state.last_inline_rows = cfg.inline_rows
+    state.open_transcript(build_branch_transcript(sess), extras.startup_warnings.view_of())
     state.compaction_tier0_pct = s_cfg.compaction.tier0_pct
     state.compaction_tier1_pct = s_cfg.compaction.tier1_pct
     state.decision_model_label = if s_cfg.decision_model.trim().is_empty() {
@@ -147,7 +138,7 @@ pub fn run_interactive(
     }
     defer WorkerCtx.release(move ctx)
 
-    let rc: i32 = 0
+    let lost = false
     provide {
         InteractiveApproval(rx_sink, waker, answers, jobs),
         sanguine.auth.AuthResolver.Captured(std.sys.Env.vars()),
@@ -156,27 +147,22 @@ pub fn run_interactive(
             let worker = fork { run_worker(ctx, cmd_ch, inbox, quit.token()) }
             let paster = fork { run_paste_worker(session_id, paste_ch, rx_sink, waker) }
 
+            // What the terminal has said about itself carries over to the next screen, which would otherwise start in the wrong colors.
+            let caps = terminal.caps_from_env()
+            let background: ui.tokens.Theme = .Dark
             loop {
                 let was_fullscreen = state.fullscreen
-                let reenter_screen = false
-                let flush_inline = false
-                let run_cfg = tui.RunConfig {
-                    alt_screen: state.fullscreen,
-                    inline_rows: cfg.inline_rows,
-                    title: "Sanguine",
-                }
-                let rt = tui.Runtime.new<UiMsg>(100u16, 24u16, .Dark, caps, run_cfg)
-                focus_prompt_input(mut rt, mut state)
-                rc = tui.run(
+                let run_cfg = tui.RunConfig { alt_screen: was_fullscreen, inline_rows: cfg.inline_rows, title: "Sanguine" }
+                let rt = new_runtime(background, caps, run_cfg)
+                let end = run_screen(
                     mut rt,
                     mut state,
-                    run_cfg,
+                    tui.open_host(run_cfg),
+                    cfg.inline_rows,
                     wch,
                     rx_ch,
-                    { mut st, mut v => draw_frame(mut st, mut v) },
                     { mut st, move m =>
                         st.now_ms = std.sys.Clock.now() / 1_000_000
-                        let is_worker_idle = m is .WorkerIdle
                         if m is .ExtWidgetEvent { ext, id, kind, value } {
                             ask(cmd_ch, jobs, .ExtWidgetEvent {
                                 ev: sanguine.ext.UiEventPayload {
@@ -186,7 +172,6 @@ pub fn run_interactive(
                                     value: value.clone(),
                                 },
                             })
-                            return .Redraw
                         }
                         let is_paste_done = m is .PasteDone { .. }
                         let act = handle_msg(mut st, move m)
@@ -205,12 +190,7 @@ pub fn run_interactive(
                                 _ => {}
                             }
                         }
-                        if is_worker_idle && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
-                            flush_inline = true
-                            .Quit
-                        } else {
-                            act
-                        }
+                        act
                     },
                     { mut st, ev, raw_rx =>
                         st.now_ms = std.sys.Clock.now() / 1_000_000
@@ -248,10 +228,6 @@ pub fn run_interactive(
                                 ask(cmd_ch, jobs, .DismissExtModal { exts })
                                 .Redraw
                             }
-                            .ToggleFullscreen => {
-                                reenter_screen = true
-                                .Quit
-                            }
                             .CancelTurn => {
                                 st.stop_everything(inbox, jobs)
                                 .Redraw
@@ -271,11 +247,11 @@ pub fn run_interactive(
                                 let res_model = try reg.resolve(selector)
                                 match move res_model {
                                     .Ok((spec, lvl)) => {
-                                        st.status_notice = "switching to $selector..."
+                                        st.notify("switching to $selector...")
                                         ask(cmd_ch, jobs, .SwitchModel { spec: move spec, thinking: lvl })
                                     }
                                     .Err(_) => {
-                                        st.status_notice = "unknown model: $selector"
+                                        st.notify("unknown model: $selector", .Warning)
                                     }
                                 }
                                 .Redraw
@@ -310,39 +286,19 @@ pub fn run_interactive(
                         }
                     },
                 )
-                if rc == 0 {
-                    let erase_rows = state.last_inline_rows
-                    if flush_inline && !state.fullscreen {
-                        let out = format_inline_transition_output(mut state, .InlineTurnFlush { erase_rows })
-                        if !out.is_empty() {
-                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
-                        }
-                        reenter_screen = true
-                    } else if reenter_screen && was_fullscreen && !state.fullscreen {
-                        let out = format_inline_transition_output(mut state, .FullscreenToInline)
-                        if !out.is_empty() {
-                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
-                        }
-                    } else if reenter_screen && !was_fullscreen && state.fullscreen {
-                        let out = format_inline_transition_output(mut state, .InlineToFullscreen { erase_rows })
-                        if !out.is_empty() {
-                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
-                        }
-                    } else if !reenter_screen {
-                        let tr: InlineTransition = if was_fullscreen {
-                            .ExitFromFullscreen
-                        } else {
-                            .ExitFromInline { erase_rows }
-                        }
-                        let out = format_inline_transition_output(mut state, tr)
-                        if !out.is_empty() {
-                            if (try std.sys.Stdio.write_out(out)) is .Err(_) {}
-                        }
-                    }
+                caps = rt.caps
+                background = rt.mode
+                lost = end == .Lost
+                if lost { break }
+                let erase_rows = state.last_inline_rows
+                let transition: InlineTransition = match (end, was_fullscreen) {
+                    (.Switched, true) => .FullscreenToInline
+                    (.Switched, false) => .InlineToFullscreen { erase_rows }
+                    (_, true) => .ExitFromFullscreen
+                    (_, false) => .ExitFromInline { erase_rows }
                 }
-                if !reenter_screen || rc != 0 {
-                    break
-                }
+                lost = (try std.sys.Stdio.write_out(format_inline_transition_output(mut state, transition))) is .Err(_)
+                if lost || end == .Quit { break }
             }
 
             quit.cancel()
@@ -353,5 +309,5 @@ pub fn run_interactive(
             let _ = std.tasks.Task.join(move paster)
         }
     }
-    if rc == 0 { 0u8 } else { 1u8 }
+    if lost { 1u8 } else { 0u8 }
 }

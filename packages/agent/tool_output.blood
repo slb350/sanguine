@@ -90,6 +90,14 @@ pub fn spill_oversized(
     }
 }
 
+/// The change an edit made, as the user sees it. The session keeps it, so only the start of a very long one stays.
+priv fn bounded_diff(diff: str) -> str {
+    if diff.len() <= MAX_VISIBLE_TOOL_BYTES { return diff.clone() }
+    let head = diff[0..diff.floor_char_boundary(MAX_VISIBLE_TOOL_BYTES)]
+    let cut = head.rfind("\n") ?? head.len()
+    "${head[0..cut]}\n… ${diff.len() - cut} more bytes"
+}
+
 priv fn collect_text_blocks(blocks: [sanguine.core.ContentBlock]) -> str {
     let acc = std.bytes.Bytes.new()
     for b in blocks {
@@ -236,19 +244,26 @@ priv fn finish_tool_output(
     drain_hook_signals(mut sess, inbox, out_events, cancel)
     tool_out = spill_oversized(sess.id, move tool_out)
 
-    let preview = tool_output_preview(tool_out)
-    if !preview.is_empty() {
-        emit(out_events, .ToolOutputDelta { id: req.id.clone(), chunk: preview })
+    let diff: Option<str> = match tool_out.diff_preview {
+        .Some(whole) => .Some(bounded_diff(whole))
+        .None => .None
+    }
+    let shown = sanguine.core.tool_display(tool_out.blocks.view_of())
+    // A diff goes with the end of the call and is shown instead.
+    if diff is .None && !shown.text.is_empty() {
+        emit(out_events, .ToolOutputDelta { id: req.id.clone(), chunk: shown.text })
     }
     emit(out_events, .ToolCallEnd {
         id: req.id.clone(),
         name: req.name.clone(),
         is_error: tool_out.is_error,
-        diff_preview: tool_out.diff_preview.clone(),
+        diff_preview: diff.clone(),
+        note: shown.note,
     })
     .ToolResult {
         tool_use_id: req.id.clone(),
         content: visible_blocks(tool_out.blocks.clone()),
         is_error: tool_out.is_error,
+        diff,
     }
 }

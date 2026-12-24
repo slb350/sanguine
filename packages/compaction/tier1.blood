@@ -12,13 +12,8 @@ priv fn single_line_preview(raw: str, max_bytes: u64) -> str {
 }
 
 priv fn candidate_label(msg: sanguine.core.Message) -> str {
-    let role = match msg.role {
-        .User => "user"
-        .Assistant => "assistant"
-        .Tool => "tool"
-        .System => "system"
-    }
-    let first = msg.first_text()
+    let role = msg.role.label()
+    let first = msg.text()
     if !first.is_empty() {
         return "${role}: ${single_line_preview(first, 80u64)}"
     }
@@ -191,7 +186,7 @@ priv fn serialize_branch_for_standalone(branch: [sanguine.core.SessionEntry], ma
         let e = branch[i]
         match e.kind {
             .Message { msg } => {
-                out.push_str("[${e.id}] ${std.text.show(msg.role)}:\n")
+                out.push_str("[${e.id}] ${msg.role.label()}:\n")
                 for b in msg.blocks {
                     match b {
                         .Text { text } => {

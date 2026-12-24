@@ -55,6 +55,7 @@ pub struct SanguineConfig {
     pub compaction: CompactionConfig = CompactionConfig {}
     pub interop: InteropConfig = InteropConfig {}
     pub oauth_providers: Vec<OAuthConfig> = []
+    pub theme: ThemeConfig = ThemeConfig {}
 }
 
 @derive(Eq, Show)
@@ -77,141 +78,94 @@ pub fn SanguineConfig.default() -> SanguineConfig {
     SanguineConfig {}
 }
 
+priv const TOP_KEYS: [str; 10] = ["default_model", "decision_model", "mode", "max_steps_per_turn", "compaction", "interop", "providers", "models", "oauth", "theme"]
+priv const PROVIDER_KEYS: [str; 5] = ["kind", "base_url", "api_key_env", "api_key_cmd", "replay_reasoning"]
+priv const MODEL_KEYS: [str; 4] = ["n_ctx", "max_output_tokens", "supports_images", "extra_body_json"]
+priv const OAUTH_KEYS: [str; 7] = ["auth_url", "token_url", "client_id", "scopes", "callback_port", "callback_path", "allowed_hosts"]
+
+/// Reads the config. A setting that it does not know, or of the wrong kind, fails: a typo in `mode` would otherwise run everything in `auto`.
 pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError } {
-    let doc_res = try toml.parse(src)
-    let .Ok(doc) = move doc_res else {
-        fail ConfigError { message: "invalid TOML config" }
+    let doc = match (try toml.parse(src)) {
+        .Ok(v) => v
+        .Err(e) => fail ConfigError { message: "not valid TOML at line ${e.line}, column ${e.col}: ${e.msg}" }
     }
+    let top = config_table(doc, "", TOP_KEYS)?
     let cfg = SanguineConfig.default()
-    if doc.get_str("default_model") is .Some(m) {
-        cfg.default_model = m
-    }
-    if doc.get_str("decision_model") is .Some(dm) {
-        cfg.decision_model = dm
-    }
-    if doc.get_str("mode") is .Some(mode_str) {
-        let parsed_mode = try sanguine.core.ExecutionMode.parse(mode_str)
-        match parsed_mode {
-            .Ok(em) => cfg.mode = em
-            .Err(_) => fail ConfigError { message: "unknown execution mode: $mode_str" }
+    cfg.default_model = str_at(top, "default_model")? ?? cfg.default_model
+    cfg.decision_model = str_at(top, "decision_model")? ?? cfg.decision_model
+    if str_at(top, "mode")? is .Some(name) {
+        let .Ok(mode) = try sanguine.core.ExecutionMode.parse(name) else {
+            fail wrong_value("mode", "auto, sdd or manual", .Str(name))
         }
+        cfg.mode = mode
     }
-    if doc.get("max_steps_per_turn") is .Some(ms_val) {
-        if ms_val is .Int(v) {
-            if v <= 0 {
-                fail ConfigError { message: "max_steps_per_turn must be > 0 (got $v)" }
-            }
-            cfg.max_steps_per_turn = v.to_u64()
-        } else {
-            fail ConfigError { message: "max_steps_per_turn must be a positive integer" }
-        }
-    }
-    if doc.get_table("compaction") is .Some(ct) {
-        if ct.get("tier0_pct") is .Some(t0_val) {
-            if t0_val is .Int(v) && v > 0 && v <= 100 {
-                cfg.compaction.tier0_pct = v.to_u64()
-            } else {
-                fail ConfigError { message: "compaction.tier0_pct must be an integer in 1..=100" }
-            }
-        }
-        if ct.get("tier1_pct") is .Some(t1_val) {
-            if t1_val is .Int(v) && v > 0 && v <= 100 {
-                cfg.compaction.tier1_pct = v.to_u64()
-            } else {
-                fail ConfigError { message: "compaction.tier1_pct must be an integer in 1..=100" }
-            }
-        }
+    cfg.max_steps_per_turn = count_at(top, "max_steps_per_turn")? ?? cfg.max_steps_per_turn
+    if doc.get("compaction") is .Some(v) {
+        let t = config_table(v, "compaction", ["tier0_pct", "tier1_pct"])?
+        cfg.compaction.tier0_pct = number_at(t, "tier0_pct", 1, 100, "a whole number from 1 to 100")? ?? cfg.compaction.tier0_pct
+        cfg.compaction.tier1_pct = number_at(t, "tier1_pct", 1, 100, "a whole number from 1 to 100")? ?? cfg.compaction.tier1_pct
         if cfg.compaction.tier0_pct > cfg.compaction.tier1_pct {
             fail ConfigError { message: "compaction.tier0_pct (${cfg.compaction.tier0_pct}) must be <= compaction.tier1_pct (${cfg.compaction.tier1_pct})" }
         }
     }
-    if doc.get_table("interop") is .Some(it) {
-        if it.get_bool("antigravity") is .Some(b) {
-            cfg.interop.antigravity = b
-        }
-        if it.get_bool("pi") is .Some(b) {
-            cfg.interop.pi = b
-        }
-        if it.get_bool("codex") is .Some(b) {
-            cfg.interop.codex = b
+    if doc.get("interop") is .Some(v) {
+        let t = config_table(v, "interop", ["antigravity", "pi", "codex"])?
+        cfg.interop = InteropConfig {
+            antigravity: bool_at(t, "antigravity")? ?? false,
+            pi: bool_at(t, "pi")? ?? false,
+            codex: bool_at(t, "codex")? ?? false,
         }
     }
-    if doc.get("providers") is .Some(pval) {
-        if pval is .Table(entries) {
-            for e in entries {
-                let pcfg = ProviderConfig { name: e.key.clone() }
-                if e.value.get_str("kind") is .Some(ks) {
-                    if ProviderKind.parse(ks) is .Some(k) {
-                        pcfg.kind = .Some(k)
-                    } else {
-                        fail ConfigError { message: "unknown provider kind: $ks" }
-                    }
-                }
-                if e.value.get_str("base_url") is .Some(bu) {
-                    pcfg.base_url = bu
-                }
-                if e.value.get_str("api_key_env") is .Some(ake) {
-                    pcfg.api_key_env = ake
-                }
-                if e.value.get("api_key_cmd") is .Some(cmd_val) {
-                    pcfg.api_key_cmd = string_items(cmd_val)
-                }
-                pcfg.replay_reasoning = e.value.get_bool("replay_reasoning")
-                cfg.providers.push(move pcfg)
-            }
+    for t in named_tables(doc, "providers", PROVIDER_KEYS)? {
+        let kind: Option<ProviderKind> = .None
+        if str_at(t, "kind")? is .Some(name) {
+            kind = ProviderKind.parse(name)
+            if kind is .None { fail wrong_value("${t.path}.kind", "anthropic, openai_chat, openai_responses, openrouter or local_openai", .Str(name)) }
         }
+        cfg.providers.push(ProviderConfig {
+            name: t.name.clone(),
+            kind,
+            base_url: str_at(t, "base_url")? ?? "",
+            api_key_env: str_at(t, "api_key_env")? ?? "",
+            api_key_cmd: strings_at(t, "api_key_cmd")?,
+            replay_reasoning: bool_at(t, "replay_reasoning")?,
+        })
     }
-    if doc.get("models") is .Some(mval) {
-        if mval is .Table(entries) {
-            for e in entries {
-                let mo = ModelOverride { selector: e.key.clone() }
-                if e.value.get_int("n_ctx") is .Some(v) && v > 0 {
-                    mo.n_ctx = v.to_u64()
-                }
-                if e.value.get_int("max_output_tokens") is .Some(v) && v > 0 {
-                    mo.max_output_tokens = v.to_u64()
-                }
-                if e.value.get_bool("supports_images") is .Some(b) {
-                    mo.supports_images = .Some(b)
-                }
-                if e.value.get_str("extra_body_json") is .Some(eb) {
-                    mo.extra_body_json = eb
-                }
-                cfg.models.push(move mo)
-            }
+    for t in named_tables(doc, "models", MODEL_KEYS)? {
+        let slash = (try t.name.find("/")).ok() ?? 0
+        if slash == 0 || slash + 1 == t.name.len() { fail ConfigError { message: "${t.path} must name the model as provider/model" } }
+        let extra_body_json = str_at(t, "extra_body_json")? ?? ""
+        if !extra_body_json.is_empty() && !((try std.json.Value.parse(extra_body_json)) is .Ok(.Object { .. })) {
+            fail ConfigError { message: "${t.path}.extra_body_json must be a JSON object" }
         }
+        cfg.models.push(ModelOverride {
+            selector: t.name.clone(),
+            n_ctx: count_at(t, "n_ctx")? ?? 0,
+            max_output_tokens: count_at(t, "max_output_tokens")? ?? 0,
+            supports_images: bool_at(t, "supports_images")?,
+            extra_body_json,
+        })
     }
-    if doc.get("oauth") is .Some(oval) {
-        if oval is .Table(entries) {
-            for e in entries {
-                let auth_url = e.value.get_str("auth_url") ?? ""
-                let token_url = e.value.get_str("token_url") ?? ""
-                let client_id = e.value.get_str("client_id") ?? ""
-                if !auth_url.is_empty() && !token_url.is_empty() && !client_id.is_empty() {
-                    let scopes = e.value.get_str("scopes") ?? ""
-                    let cb_port: u16 = match e.value.get_int("callback_port") {
-                        .Some(p) => if p > 0 && p <= 65535 { p.to_u64().to_u16() } else { 0u16 }
-                        .None => 0u16
-                    }
-                    let cb_path = e.value.get_str("callback_path") ?? "/callback"
-                    let hosts = match e.value.get("allowed_hosts") {
-                        .Some(v) => string_items(v)
-                        .None => []
-                    }
-                    hosts.retain({ h => !h.is_empty() })
-                    cfg.oauth_providers.push(OAuthConfig {
-                        name: e.key.clone(),
-                        auth_url,
-                        token_url,
-                        client_id,
-                        scopes,
-                        callback_port: cb_port,
-                        callback_path: cb_path,
-                        allowed_hosts: move hosts,
-                    })
-                }
-            }
+    for t in named_tables(doc, "oauth", OAUTH_KEYS)? {
+        let auth_url = str_at(t, "auth_url")? ?? ""
+        let token_url = str_at(t, "token_url")? ?? ""
+        let client_id = str_at(t, "client_id")? ?? ""
+        if auth_url.is_empty() || token_url.is_empty() || client_id.is_empty() {
+            fail ConfigError { message: "${t.path} needs auth_url, token_url and client_id" }
         }
+        let hosts = strings_at(t, "allowed_hosts")?
+        hosts.retain({ h => !h.is_empty() })
+        cfg.oauth_providers.push(OAuthConfig {
+            name: t.name.clone(),
+            auth_url,
+            token_url,
+            client_id,
+            scopes: str_at(t, "scopes")? ?? "",
+            callback_port: (number_at(t, "callback_port", 0, 65_535, "a port from 0 to 65535")? ?? 0).to_u16(),
+            callback_path: str_at(t, "callback_path")? ?? "/callback",
+            allowed_hosts: move hosts,
+        })
     }
+    if doc.get("theme") is .Some(v) { cfg.theme = parse_theme_config(v)? }
     cfg
 }

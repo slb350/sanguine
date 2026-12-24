@@ -1,0 +1,418 @@
+namespace sanguine.tui
+
+priv fn key(mut st: AppState, code: u32, mods: u8 = 0u8) -> EventOutcome {
+    handle_terminal_event(mut st, .Key { code, mods, kind: terminal.KEY_PRESS }, b"")
+}
+
+priv fn ask_bash(mut st: AppState, args_json: str) {
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: args_json.clone() })
+    st.now_ms += 5_000
+}
+
+/// The first and last `n` of the `row-n-end` lines on a screen.
+priv fn row_span(text: str) -> (u64, u64) {
+    let first = std.u64.MAX
+    let last: u64 = 0
+    let parts = text.split("row-")
+    for i in 1..parts.len() {
+        let digits = parts[i].split("-")[0].clone()
+        let found: Option<u64> = try std.num.parse_u64(digits)
+        if found is .Some(n) {
+            first = std.num.min<u64>(first, n)
+            last = std.num.max<u64>(last, n)
+        }
+    }
+    (first, last)
+}
+
+priv fn count_of(text: str, what: str) -> u64 {
+    let parts = text.split(what)
+    parts.len() - 1
+}
+
+/// How many rows of a screen end above the one that `what` is on.
+priv fn row_of(text: str, what: str) -> u64 { count_of(text[0..(try text.find(what)).ok() ?? 0], "\n") }
+
+test "blanks between the arguments' tokens can't push the command out of a question" {
+    for (cols, rows, fullscreen) in [(60u16, 16u16, false), (80u16, 16u16, false), (100u16, 40u16, true)] {
+        for blank in ["\n", " \n\t", "\r\n", " "] {
+            let st = layout_state(fullscreen)
+            let gap = std.text.repeat(blank, 300)
+            ask_bash(mut st, "{${gap}\"command\":${gap}\"rm -rf  build\"${gap}}")
+            let text = frame_text(mut st, cols, rows)
+            assert has_prompt(text) && text.contains("{ \"command\": \"rm -rf  build\" }") && text.contains("[y] once")
+        }
+    }
+}
+
+test "the rows of a question end at line breaks and after spaces, and what is left out is counted" {
+    assert wrap_lines("one\ntwo", 16, 7) == ["one", "two"]
+    assert wrap_lines("echo first && echo second", 16, 7) == ["echo first && ", "echo second"]
+    assert wrap_lines(std.text.repeat("x", 40), 16, 7) == [std.text.repeat("x", 16), std.text.repeat("x", 16), std.text.repeat("x", 8)]
+    assert wrap_lines("a\n\n\n\nb", 16, 3) == ["a", "", "NOT SHOWN: 3 more bytes"]
+    let st = layout_state(false)
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "a\nb", args_json: "{}" })
+    assert frame_text(mut st, 80, 16).contains("Allow mutating tool `a b`?")
+}
+
+test "a window too small for a question says so, and then only Esc answers it" {
+    let told_at_all = false
+    for cols in [40u16, 60u16, 80u16] {
+        for rows in 7..20u64 {
+            for fullscreen in [false, true] {
+                let st = layout_state(fullscreen)
+                long_notice(mut st)
+                ask_bash(mut st, "{\"command\":\"make test\"}")
+                let text = frame_text(mut st, cols, rows.to_u16())
+                assert has_prompt(text)
+                let whole = text.contains("make test") && text.contains("[y] once") && text.contains("deny")
+                let told = text.contains("too small")
+                told_at_all = told_at_all || told
+                assert whole != told
+                assert (key(mut st, 'y') == .Approval { id: 1, decision: .AllowOnce }) == whole
+                if told { assert key(mut st, terminal.KEY_ESCAPE) is .Approval { decision: .Deny { .. }, .. } }
+
+                let _ = handle_msg(mut st, .OpenTrustModal { hash: std.text.repeat("ab", 32), reason: "a new repository" })
+                st.trust_repo_root = "/work/demo"
+                st.now_ms += 5_000
+                st.input.clear()
+                let trust = frame_text(mut st, cols, rows.to_u16())
+                let shown = trust.contains("/work/demo") && trust.contains("a new repository") && trust.contains("Skip") && count_of(trust, "ab") >= 30 && trust.contains("SHA256")
+                assert has_prompt(trust) && shown != trust.contains("too small")
+                assert (key(mut st, 'y') == .TrustRepo) == shown
+            }
+        }
+    }
+    assert told_at_all
+}
+
+test "paging through a transcript skips no row, even while a reply streams" {
+    let st = layout_state(true)
+    for i in 0..200u64 { st.push_transcript_line("system", "row-${i}-end") }
+    st.busy = true
+    st.apply_agent_event(.TextDelta { text: std.text.repeat("word\n\n", 40) })
+    let (first, last) = row_span(frame_text(mut st, 80, 24))
+    assert last == 199
+    for _ in 0..12u64 {
+        let _ = key(mut st, terminal.KEY_PAGE_UP)
+        let (up_first, up_last) = row_span(frame_text(mut st, 80, 24))
+        assert up_first < first && up_last + 1 >= first
+        first = up_first
+    }
+}
+
+test "paging does nothing inline, where the terminal has the history" {
+    let st = layout_state(false)
+    for i in 0..100u64 { st.push_transcript_line("system", "row-${i}-end") }
+    let _ = frame_text(mut st, 80, 16)
+    for _ in 0..4u64 { let _ = key(mut st, terminal.KEY_PAGE_UP) }
+    st.fullscreen = true
+    assert frame_text(mut st, 80, 24).contains("row-99-end")
+}
+
+test "panel titles are whole at 60 columns" {
+    for overlay in [OverlayKind.ContextHud, OverlayKind.Tree, OverlayKind.Rewind, OverlayKind.ModelPicker, OverlayKind.Interop, OverlayKind.Help] {
+        let st = layout_state(false)
+        st.checkpoint_rows = [CheckpointRow { entry_id: "e", before_id: "b", oid: "nogit:1", note: "hi" }]
+        st.overlay = overlay
+        let panel = open_panel(st, panel_columns(60), 9)
+        assert panel is .Some(p) && cells(p.title) <= panel_columns(60) && p.title.contains("Esc")
+    }
+}
+
+test "a notice that is cut off ends in an ellipsis" {
+    let st = layout_state(false)
+    long_notice(mut st)
+    let rows = notice_lines(st, false)
+    assert rows.len() == 4 && rows[2].plain().ends_with("…") && !rows[1].plain().ends_with("…")
+    assert notice_lines(st, true).len() == 1 && notice_lines(st, true)[0].plain().ends_with("…")
+    st.notify("short")
+    assert notice_lines(st, true)[0].plain() == "short"
+}
+
+test "/help shows every command and shortcut, and Esc closes it" {
+    for cols in [50u16, 80u16, 120u16] {
+        let st = layout_state(false)
+        assert run_slash(mut st, "/help") == .Redraw && st.overlay == .Help
+        let text = std.text.replace(frame_text(mut st, cols, 16), "\n", " ")
+        for word in ["/context", "/compact", "/rewind", "/paste", "/clear-images", "/tree", "/model", "/mode", "/theme", "/reload", "/skill:", "/interop", "/fullscreen", "/quit", "Ctrl+V", "Ctrl+F", "Ctrl+O", "PgUp", "Esc"] {
+            assert text.contains(word)
+        }
+        let _ = key(mut st, terminal.KEY_ESCAPE)
+        assert st.overlay == .None
+    }
+}
+
+test "an extension's dialog may cover the transcript to show its button" {
+    let st = layout_state(false)
+    for i in 0..60u64 { st.push_transcript_line("system", "row-${i}-end") }
+    let nodes: Vec<sanguine.ext.WidgetNode> = []
+    for i in 0..8u64 { nodes.push(.Text { text: "step-${i}-end" }) }
+    nodes.push(.Button { id: "go", label: "Proceed" })
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .Modal, node: .Some(.Panel { id: "p", title: "Sure?", children: nodes }) })
+    let text = frame_text(mut st, 80, 16)
+    assert has_prompt(text) && text.contains("step-7-end") && text.contains("Proceed")
+}
+
+test "a long list in a widget keeps its selected entry in view and counts the rest" {
+    for (n, selected) in [(30u64, 0u64), (30u64, 20u64), (30u64, 29u64), (12u64, 11u64)] {
+        let items: Vec<str> = []
+        for i in 0..n { items.push("item-${i}-end") }
+        let text = widget_screen(.List { id: "l", items, selected }, 80)
+        assert text.contains("› item-${selected}-end")
+        assert text.contains("… 19 more") == (n == 30) && text.contains("more") == (n == 30)
+    }
+}
+
+test "status items leave room in the footer for the use of the context" {
+    for cols in [40u16, 80u16] {
+        let st = layout_state(false)
+        st.cwd_label = "~/dev/demo"
+        for ext in ["a", "b"] {
+            st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: ext.clone(), slot: .StatusItem, node: .Some(.Text { text: std.text.repeat("status ", 30) }) })
+        }
+        let text = frame_text(mut st, cols, 16)
+        assert text.contains("0% of 64k") && text.contains("status") && text.contains("…")
+    }
+}
+
+test "a terminal that never says how light it is gets a background to read on" {
+    let base = "48;2;20;11;13"
+    let st = layout_state(false)
+    let rt = runtime(false)
+    let (_, at_first) = drawn(mut rt, mut st)
+    assert !at_first.contains(base)
+    st.look_overdue = true
+    rt.mark_dirty()
+    let (_, silent) = drawn(mut rt, mut st)
+    assert silent.contains(base)
+    let dark: terminal.Event = .Background { light: false, rgb: .None }
+    // The library sees no change in that, since it takes a terminal for dark to begin with.
+    assert handle_terminal_event(mut st, dark, b"") == .Redraw && handle_terminal_event(mut st, dark, b"") == .None
+    rt.mark_dirty()
+    let _ = rt.route_event(dark)
+    st.push_transcript_line("system", "note")
+    let (_, known) = drawn(mut rt, mut st)
+    assert !known.contains(base) && !take_unflushed_inline_turns(mut st).contains(base)
+}
+
+test "leaving an inline screen erases the rows that were drawn, one at a time" {
+    // tmux moves a screen that is cleared from its top left into its history.
+    assert erase_inline_region_seq(2) == "\r\u{1b}[1A\u{1b}[2K\u{1b}[1A\u{1b}[2K" && erase_inline_region_seq(0) == ""
+}
+
+test "names from outside reach the screen without escape codes, on one line" {
+    let st = layout_state(true)
+    st.pinned_model = "lab/foo\u{1b}]52;c;ZXZp\u{7}b\nar:high"
+    for sp in prompt_status(st) { assert !terminal.has_term_hazard(sp.text) && !sp.text.contains("\n") }
+    st.apply_agent_event(.ToolCallStart { id: "t", name: "de\nploy", args_json: "{}" })
+    assert live_lines(st, 9)[0].plain() == "• de ploy"
+    st.apply_agent_event(.ToolCallEnd { id: "t", name: "de\nploy", is_error: false, diff_preview: .None, note: "9\nbytes" })
+    assert st.display_lines[0].plain() == "✓ de ploy  9 bytes"
+    assert choice_line("a\nb", false).plain() == "  a b"
+    assert badge_span("a\nb", "ok").text == "[a b]"
+    st.decision_model_label = "a\nb"
+    for line in context_lines(st) { assert !line.plain().contains("\n") }
+}
+
+test "an extension's button gives the keyboard back once it is pressed, and when typing starts" {
+    let prompt = tui.Id.root().child("prompt_input")
+    let st = layout_state(true)
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "go", label: "Go" }) })
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+    focus_prompt_input(mut app.rt)
+    for typed in [false, true] {
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        let _ = app.press(terminal.KEY_TAB, 0)
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        assert app.rt.focus.current != prompt
+        if typed {
+            let _ = key(mut st, 'h')
+        } else {
+            assert app.press(terminal.KEY_ENTER, 0) is .Some(_)
+            let _ = handle_msg(mut st, .ExtWidgetEvent { ext: "ci", id: "go", kind: "click", value: "Go" })
+        }
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        assert app.rt.focus.current == prompt
+        assert app.press(' ', 0) is .None
+    }
+}
+
+test "shortcuts take exactly Ctrl, with or without Caps Lock" {
+    let caps_lock = 64u8
+    let st = layout_state(true)
+    let _ = key(mut st, 'O', terminal.MOD_CTRL | caps_lock)
+    assert st.layout.unfolded && st.input.text().is_empty()
+    for mods in [terminal.MOD_CTRL | terminal.MOD_ALT, terminal.MOD_CTRL | terminal.MOD_SUPER] {
+        let _ = key(mut st, 'o', mods)
+        assert st.layout.unfolded
+        let _ = key(mut st, 'f', mods)
+        assert st.fullscreen
+        assert key(mut st, 'v', mods) != .PasteImage
+    }
+    assert key(mut st, 'F', terminal.MOD_CTRL | caps_lock) == .Redraw && !st.fullscreen
+    assert key(mut st, 'V', terminal.MOD_CTRL | caps_lock) == .PasteImage
+    assert key(mut st, 'C', terminal.MOD_CTRL | caps_lock) == .Quit
+}
+
+/// Ctrl and a key that types `own` where a US keyboard has `us`.
+priv fn ctrl_at(own: u32, us: u32) -> EventOutcome {
+    let st = layout_state(true)
+    handle_terminal_event(mut st, .Key { code: own, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS, key: own, us_key: .Some(us) }, b"")
+}
+
+test "Ctrl shortcuts work on a keyboard without Latin letters" {
+    assert ctrl_at(0x441u32, 'c') == .Quit && ctrl_at(0x43cu32, 'v') == .PasteImage
+    // With Latin letters of its own, the layout decides.
+    assert ctrl_at('j', 'c') != .Quit && ctrl_at('c', 'j') == .Quit
+}
+
+test "an open panel has the keyboard, not an extension's button" {
+    let st = layout_state(true)
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "go", label: "Go" }) })
+    let app = tui.TestApp.new<UiMsg>(80, 24)
+    focus_prompt_input(mut app.rt)
+    for open in [false, true] {
+        if open { st.overlay = .Help }
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        let _ = app.press(terminal.KEY_TAB, 0)
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+        assert (app.press(terminal.KEY_ENTER, 0) is .None) == open
+        st.refocus_prompt = true
+        let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    }
+}
+
+test "a narrow window clips no text" {
+    let words: Vec<str> = []
+    for i in 0..12u64 { words.push("w${10 + i}") }
+    let text = std.text.join(words, " ")
+    for cols in [8u16, 12u16, 18u16, 21u16] {
+        let st = layout_state(true)
+        for role in ["user", "assistant", "system"] { st.push_transcript_line(role, text) }
+        st.layout.unfolded = true
+        st.push_item(tool_item("bash", "ls", text))
+        let shown = frame_text(mut st, cols, 90)
+        for w in words { assert (cols, count_of(shown, w)) == (cols, 4) }
+        for line in take_unflushed_inline_turns(mut st).split("\n") { assert cells(sanitize_display_text(line)) <= cols.to_u64() }
+    }
+}
+
+test "the cursor stays in view in a prompt longer than the window" {
+    for fullscreen in [false, true] {
+        let st = layout_state(fullscreen)
+        let _ = st.input.paste("START${std.text.repeat("x", 300)}日本END")
+        let end = frame_text(mut st, 60, 16)
+        assert end.contains("日本END") && !end.contains("START")
+        let _ = key(mut st, terminal.KEY_HOME)
+        let start = frame_text(mut st, 60, 16)
+        assert start.contains("START") && !start.contains("END")
+    }
+}
+
+test "a notice goes away when the next prompt is sent, and a question clears what is only information" {
+    let st = layout_state(false)
+    st.notify("tool denied by user")
+    let _ = submit_input(mut st, "go on", false)
+    assert st.status_notice.is_empty()
+    st.notify("approved once")
+    ask_bash(mut st, "{}")
+    assert st.status_notice.is_empty()
+    st.notify("compaction failed", .Error)
+    ask_bash(mut st, "{}")
+    assert st.status_notice == "compaction failed"
+}
+
+test "an error shows once" {
+    let st = layout_state(false)
+    st.apply_agent_event(.Error { message: "no route" })
+    assert count_of(frame_text(mut st, 80, 16), "no route") == 1
+}
+
+test "a block that is still going stands where it will stand when it is done" {
+    let st = layout_state(true)
+    st.push_transcript_line("user", "ask")
+    st.busy = true
+    st.apply_agent_event(.TextDelta { text: "answer" })
+    let live = frame_text(mut st, 80, 24)
+    st.apply_agent_event(.ToolCallStart { id: "a", name: "bash", args_json: "{\"command\":\"make one\"}" })
+    let done = frame_text(mut st, 80, 24)
+    assert row_of(live, "answer") == row_of(done, "answer") && row_of(live, "answer") == row_of(live, "ask") + 2
+    st.apply_agent_event(.ToolCallEnd { id: "a", name: "bash", is_error: false, diff_preview: .None })
+    assert row_of(done, "make one") == row_of(frame_text(mut st, 80, 24), "make one")
+    // Tool calls run together.
+    st.apply_agent_event(.ToolCallStart { id: "b", name: "bash", args_json: "{\"command\":\"make two\"}" })
+    let next = frame_text(mut st, 80, 24)
+    assert row_of(next, "make two") == row_of(next, "make one") + 1
+}
+
+test "a resumed session opens inline with its last exchange and says what came before" {
+    let st = layout_state(false)
+    let items: Vec<TranscriptItem> = []
+    for (role, body) in [("user", "first ask"), ("assistant", "first answer"), ("user", "second ask"), ("assistant", "second answer")] {
+        items.push(TranscriptItem { role: role.clone(), body: body.clone() })
+    }
+    st.open_transcript(items, ["extension `a` is broken", "extension `b` is broken"])
+    let text = frame_text(mut st, 80, 16)
+    assert text.contains("second ask") && text.contains("second answer") && text.contains("`a` is broken") && text.contains("`b` is broken")
+    assert !text.contains("first answer") && text.contains("Ctrl+F")
+    let out = take_unflushed_inline_turns(mut st)
+    assert out.contains("second answer") && out.contains("`b` is broken") && !out.contains("first answer")
+}
+
+test "quitting while a reply streams leaves what there is of it in the terminal" {
+    for transition in [InlineTransition.ExitFromInline { erase_rows: 16 }, InlineTransition.ExitFromFullscreen] {
+        let st = layout_state(false)
+        st.push_transcript_line("user", "ask")
+        st.busy = true
+        st.apply_agent_event(.TextDelta { text: "half an ans" })
+        let out = format_inline_transition_output(mut st, transition)
+        assert out.contains("ask") && out.contains("half an ans")
+    }
+}
+
+test "checkpoints outside git have labels that tell them apart" {
+    let a = sanguine.core.short_checkpoint_id("nogit:1798098777606823000-15049682485614090352")
+    let b = sanguine.core.short_checkpoint_id("nogit:1798098777606823000-15049682485614090353")
+    assert a != b && a.len() <= 14 && a.starts_with("nogit:")
+    assert sanguine.core.short_checkpoint_id("0123456789abcdef0123456789abcdef01234567") == "0123456789ab"
+    assert sanguine.core.short_checkpoint_id("nogit:123456é8901234") == "nogit:é8901234"
+}
+
+test "a line with nothing to show leaves no gap" {
+    let st = layout_state(true)
+    for (role, body) in [("user", "hi"), ("assistant", "[a]: https://example.com"), ("assistant", "next")] { st.push_transcript_line(role, body) }
+    assert plain_rows(st.display_lines) == ["hi", "", "next"]
+}
+
+test "an escape before a tab doesn't swallow the text after it" {
+    assert sanitize_display_text("\u{1b}\thello") == "    hello"
+    assert sanitize_display_text("a\t\tb") == "a        b"
+    assert !terminal.has_term_hazard(sanitize_display_text("\u{1b}[31\tmred\u{1b}]0;a\tb\u{7}"))
+}
+
+test "another branch, or a rewind, shows how the conversation ends now" {
+    let items: Vec<TranscriptItem> = []
+    for (role, body) in [("user", "first question"), ("assistant", "first answer"), ("user", "last question"), ("assistant", "last answer")] {
+        items.push(TranscriptItem { role: role.clone(), body: body.clone() })
+    }
+    for msg in [UiMsg.TranscriptReplaced { items: items.clone() }, UiMsg.RewindApplied { leaf_id: "l", scope: .Both, transcript: items.clone(), prompt: .None }] {
+        let st = layout_state(false)
+        st.push_transcript_line("user", "the old branch")
+        st.mark_flushed()
+        let _ = handle_msg(mut st, msg.clone())
+        let text = frame_text(mut st, 80, 16)
+        assert text.contains("last question") && text.contains("last answer") && !text.contains("first") && !text.contains("old branch")
+        let out = take_unflushed_inline_turns(mut st)
+        assert out.contains("last answer") && !out.contains("first")
+    }
+}
+
+test "what /interop says is whole in a narrow window" {
+    let st = layout_state(true)
+    st.overlay = .Interop
+    assert plain_rows(interop_lines(st, 40, 18)) == ["(no external harnesses mounted; enable", "under [interop] in", "~/.sanguine/config.toml)"]
+    st.interop_report = "MCP servers (1):\n  - a-server-with-a-long-name from a config file"
+    assert std.text.join(plain_rows(interop_lines(st, 30, 18)), "|").contains("config file")
+    assert interop_lines(st, 30, 2).len() == 2
+}

@@ -156,10 +156,12 @@ priv fn append_diff_entry(
     let patch = diff.format_unified(cur_bytes.view_of(), snap_bytes.view_of(), old_lbl, new_lbl, 3u64)
     let room = CKPT_MAX_DIFF_BYTES - out.len()
     let take = std.num.min<u64>(patch.len(), room)
-    out.push_bytes(patch.view_of()[0..take])
     if patch.len() > take {
-        out.push_str("\n... [diff preview truncated]\n")
+        // Only whole lines, so that none is shown as something it isn't.
+        while take > 0 && patch.view_of()[take - 1] != '\n' { take -= 1 }
     }
+    out.push_bytes(patch.view_of()[0..take])
+    if patch.len() > take { out.push_str("... [diff preview truncated]\n") }
 }
 
 priv fn git_diff_preview(
@@ -232,7 +234,7 @@ priv fn git_diff_preview(
         }
         append_diff_entry(mut out, rel, cur_opt, snap_opt)
     }
-    out.to_str() ?? ""
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn build_target_ignore(

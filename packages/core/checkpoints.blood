@@ -33,6 +33,12 @@ pub struct RestoreResult {
     pub files: Vec<str> = []
 }
 
+/// The start of a commit id. The ids of checkpoints outside git start with the time, so for those it is the end.
+pub fn short_checkpoint_id(oid: str) -> str {
+    if oid.starts_with("nogit:") && oid.len() > 14 { return "nogit:${oid[oid.floor_char_boundary(oid.len() - 8)..oid.len()]}" }
+    oid[0..oid.floor_char_boundary(12)].clone()
+}
+
 /// Workspace checkpoint backend: shadow-git snapshots in git repositories, per-file backup blobs
 /// outside git, or `Noop` in non-interactive/test runs.
 pub shareable service CheckpointStore default CheckpointStore.Noop {

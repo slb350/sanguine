@@ -73,7 +73,18 @@ codex = true
 ```
 Sanguine NEVER mutates `~/.gemini/`, `~/.pi/agent/`, or `~/.codex/`. External global rules and `SYSTEM.md` are inspect/import-only (`sanguine interop import <src>`).
 
+## Changing the Colors
+Set these in `~/.sanguine/config.toml`; they apply the next time Sanguine starts:
+```toml
+[theme]
+preset = "auto"        # auto (follows the terminal), crimson, crimson-light, neutral
+accent = "#ff3355"     # any of the keys below, as #rrggbb or #rgb
+```
+Keys: `background`, `surface`, `selected`, `text`, `muted`, `faint`, `accent`, `highlight`, `success`, `warning`, `error`, `border`. An unknown key or a wrong value, here or anywhere else in the file, stops Sanguine from starting, with a message that names it.
+
 ## Built-In Interactive Power Commands
+- `/theme [name]` — switch preset for this run, or show the current one
+- `Ctrl+O` — unfold or fold tool output
 - `/compact [instructions]` — manual Tier 1 + Tier 2 reversible compaction (automatic Tier 0 masking runs at 55% `n_ctx` and Tier 1/2 at 75%; after compaction, `recall_session` searches or expands earlier turns)
 - `/rewind [node_id]` — live unified diff preview and transactional rollback (`[1]` Conversation, `[2]` Files, `[3/Enter]` Both) backed by byte-exact shadow-git snapshots (or non-git per-file backups)
 - `Ctrl+V` / `/paste` and `/clear-images` — macOS clipboard PNG/TIFF image paste into multimodal user turns (including mid-turn steers and follow-ups)

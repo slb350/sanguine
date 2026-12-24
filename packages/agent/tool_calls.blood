@@ -6,31 +6,6 @@ pub const MAX_PARALLEL_TOOL_CALLS: u64 = 16
 /// What the model is told about a call that the user cancelled before it ran.
 priv const CANCELLED_CALL: str = "tool skipped: cancelled by user"
 
-priv fn tool_output_preview(out: sanguine.core.ToolOutput) -> str {
-    if out.diff_preview is .Some(dp) && !dp.trim().is_empty() {
-        let cut = dp.floor_char_boundary(360)
-        return dp[0..cut].clone()
-    }
-    let raw = out.first_text()
-    if !raw.is_empty() {
-        let cut = raw.floor_char_boundary(360)
-        return raw[0..cut].clone()
-    }
-    for b in out.blocks {
-        match b {
-            .Image { media_type, width, height, .. } => {
-                return "[image ${media_type.mime()} ${width}x${height}]"
-            }
-            .ArtifactRef { byte_len, preview, .. } => {
-                let cut = preview.floor_char_boundary(240)
-                return "[${byte_len} bytes offloaded] ${preview[0..cut]}"
-            }
-            _ => {}
-        }
-    }
-    ""
-}
-
 /// Tool output for the model. Blank text is dropped before it is recorded, because providers may
 /// refuse it and nothing already recorded can be changed.
 priv fn visible_blocks(move blocks: Vec<sanguine.core.ContentBlock>) -> Vec<sanguine.core.ContentBlock> {
@@ -45,19 +20,13 @@ priv fn tool_result(id: str, text: str, is_error: bool) -> sanguine.core.Content
 /// Resolves a `call_tool` request to the tool it names, so hooks, approvals, and the UI all see
 /// the real call and the dispatcher can't be used to get around them.
 priv fn unwrap_dispatch(move req: ToolRequest) -> ToolRequest {
-    if req.name != DISPATCH_TOOL || req.problem is .Some(_) {
+    if req.name != sanguine.core.DISPATCH_TOOL || req.problem is .Some(_) {
         return req
     }
-    let cur = std.json.Cursor.new(req.args_json)
-    let name = (try { cur.field("name")?.as_str()? }).ok() ?? ""
-    if name.trim().is_empty() || name == DISPATCH_TOOL {
-        req.problem = .Some("`$DISPATCH_TOOL` was not run: `name` must be the name of another tool.")
+    let (name, nested) = sanguine.core.resolve_call(req.name, req.args_json)
+    if name == sanguine.core.DISPATCH_TOOL {
+        req.problem = .Some("`$name` was not run: `name` must be the name of another tool.")
         return req
-    }
-    // Models sometimes send the nested arguments as a string of JSON.
-    let nested = match (try { cur.field("arguments")?.as_str()? }) {
-        .Ok(s) => s
-        .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
     }
     tool_request(req.id, name, nested, false)
 }
@@ -226,6 +195,7 @@ priv fn ensure_turn_checkpoint(
             if !cancel.is_cancelled() {
                 emit(out_events, .StatusNotice {
                     text: "checkpoint skipped (${e.message}); running ${tool_name} without checkpoint",
+                    level: .Warning,
                 })
             }
         }

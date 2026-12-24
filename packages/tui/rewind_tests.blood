@@ -2,6 +2,7 @@ namespace sanguine.tui
 
 priv struct RewindStubCkptState {
     pub diff_text: str = "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-after\n+before\n"
+    pub files: Vec<str> = ["app.txt"]
     pub fail_restore: bool = false
     pub restore_calls: Vec<(str, str)> = []
     pub rollback_calls: Vec<(str, str)> = []
@@ -24,7 +25,7 @@ priv layer RewindStubCheckpoints(
     fn restore_with_rollback(cwd: str, oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
         let (should_fail, files) = std.sync.Shared.with_mutex(st) { mut s =>
             s.restore_calls.push((cwd.clone(), oid.clone()))
-            (s.fail_restore, extract_diff_paths(s.diff_text))
+            (s.fail_restore, s.files.clone())
         }
         if should_fail {
             fail sanguine.core.CheckpointError { message: "disk full while restoring" }
@@ -267,6 +268,7 @@ test "a files-only rewind tells the model" {
 
         let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {
             diff_text: "--- a/src/lib.blood\n+++ b/src/lib.blood\n@@ -1 +1 @@\n-new\n+old\n--- a/extra.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-temp\n",
+            files: ["src/lib.blood", "extra.txt"],
         })
         defer std.sync.Shared.release_mutex(move ckpt_st)
 
@@ -279,7 +281,7 @@ test "a files-only rewind tells the model" {
 
         let (req, _) = sanguine.agent.build_request(after_sess.active_branch().view_of(), 64_000u64)
         assert !req.messages.is_empty()
-        let last_txt = req.messages[req.messages.len() - 1u64].first_text()
+        let last_txt = req.messages[req.messages.len() - 1u64].text()
         assert last_txt.contains("<context-update>")
         assert last_txt.contains("src/lib.blood")
         assert last_txt.contains("extra.txt")

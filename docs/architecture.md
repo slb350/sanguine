@@ -23,8 +23,8 @@ sanguine.core      (caps: []) — messages, .jsonl SessionTree (ObservationMask,
   │     └── strictly read-only discovery of Antigravity (~/.gemini/), pi (~/.pi/agent/), Codex (~/.codex/)
   ├── sanguine.tools   (deps: core, diff, git, pty, regex, walk) — prefix-free read, read_artifact, write, edit, bash, grep, find, LiveCheckpoints (shadow-git + non-git backup blobs), MacOsClipboardImage
   ├── sanguine.agent   (deps: core, llm, compaction; caps: [.Fs, .Clock, .Scheduler, .Random]) — append-only context, 16-wide parallel tool waves, output hooks & spilling, scoped bash approvals, auto/manual compaction, turn auto-checkpointing, multimodal turns
-  ├── sanguine.tui     (deps: core, auth, llm, agent, ext, interop, tui, terminal, md, fuzzy)
-  │     └── inline-first + fullscreen TUI, /compact, transactional /rewind overlay, Ctrl+V / /paste image chips, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
+  ├── sanguine.tui     (deps: core, auth, llm, curl, agent, ext, interop, tui, terminal, md, ui.tokens, fuzzy)
+  │     └── inline-first + fullscreen TUI, `[theme]` colors, /compact, transactional /rewind overlay, Ctrl+V / /paste image chips, parallel active-tool display, declarative widget renderer, /reload, /skill, /interop, trust modal
   └── sanguine.cli     (entry binary: target/sanguine) — lock-split CompositeTools, LiveCheckpoints, MacOsClipboardImage, auth/interop/docs/models/doctor CLI
 ```
 
@@ -60,7 +60,15 @@ The UI thread only sends commands; the worker in `packages/tui/worker.blood` own
 
 Quitting cancels the scope that `worker_loop` runs in. Every RPC wait checks `std.tasks.scope_cancelled()`, so a stuck extension or MCP server doesn't hold up the exit. Cancel notices to HTTP MCP servers get half a second. `finish_session` runs outside that scope, so `session_end` hooks still complete. OAuth refreshes are not cut short.
 
-`y`, `a`, and `n` answer an approval or trust question only when the prompt is empty and the question has been on screen for half a second. Otherwise they are typed into the prompt. With Ctrl, Alt, or Super held they never answer. `Esc` always declines. Questions are numbered, so an answer can't apply to the one that follows, and a question whose call was cancelled is taken down.
+`y`, `a`, and `n` answer an approval or trust question only when the prompt is empty, the window has room for the question, and it has been on screen for half a second. Otherwise they are typed into the prompt. With Ctrl, Alt, or Super held they never answer. `Esc` always declines. Questions are numbered, so an answer can't apply to the one that follows, and a question whose call was cancelled is taken down.
+
+## The Screen
+
+`run_screen` (`packages/tui/screen_loop.blood`) runs the terminal in place of the library's `tui.run`, which has to close the terminal before anything can go to the scrollback. Closing it drops unread keys and the part of a paste that has arrived, and the rest of the paste then counts as typed, with an `Enter` after every line. Only leaving Sanguine and switching between inline and fullscreen close it.
+
+Inline, the screen is a region of up to 16 rows under the terminal's own text. The end of a turn, `WorkerIdle` and the opening of a session set `AppState.turn_ended`, and the next frame blanks the region, writes the new rows of the transcript where it was, and starts it again below them. That happens before the next message is handled, so a branch switch that was waiting for the turn can't replace it first. `AppState.flushed_transcript_count` says how much of the transcript the terminal has.
+
+`draw_frame` works out the colors for every frame, since a terminal may say only later whether it is light and how many colors it has. `resolve_theme` starts from the library's theme and applies the preset, then the user's colors. Everything drawn gets its color from there through a `Tint`.
 
 ## File Tool Limits
 

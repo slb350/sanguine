@@ -9,29 +9,11 @@ priv fn session_decision_target(sess: AgentSession) -> sanguine.compaction.Decis
 }
 
 priv fn emit_budget_reset(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget: ContextBudget) {
-    emit(out_events, .BudgetUpdate {
-        budget: sanguine.core.ContextBudgetSnapshot {
-            n_ctx: budget.n_ctx,
-            system_tokens: budget.system_tokens,
-            tools_tokens: budget.tools_tokens,
-            history_tokens: budget.history_tokens,
-            image_tokens: budget.image_tokens,
-        },
-        replace_total: true,
-    })
+    emit(out_events, .BudgetUpdate { budget: budget.snapshot(), replace_total: true })
 }
 
 priv fn emit_budget(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget: ContextBudget) {
-    emit(out_events, .BudgetUpdate {
-        budget: sanguine.core.ContextBudgetSnapshot {
-            n_ctx: budget.n_ctx,
-            system_tokens: budget.system_tokens,
-            tools_tokens: budget.tools_tokens,
-            history_tokens: budget.history_tokens,
-            image_tokens: budget.image_tokens,
-        },
-        replace_total: false,
-    })
+    emit(out_events, .BudgetUpdate { budget: budget.snapshot(), replace_total: false })
 }
 
 priv fn brake_target_tokens(cur_tokens: u64, n_ctx: u64) -> u64 {
@@ -232,6 +214,7 @@ priv fn maybe_auto_compact(
                 sess.compact_again_at = brake_target_tokens(new_budget.total_tokens, n_ctx)
                 emit(out_events, .StatusNotice {
                     text: "context still above ${sess.compaction.tier1_pct}% after compaction; pausing auto-compact until +10% growth",
+                    level: .Warning,
                 })
             } else {
                 sess.compact_again_at = 0u64
@@ -240,12 +223,12 @@ priv fn maybe_auto_compact(
         }
         .Vetoed { reason } => {
             sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
-            emit(out_events, .StatusNotice { text: "auto-compaction vetoed by hook: ${reason}" })
+            emit(out_events, .StatusNotice { text: "auto-compaction vetoed by hook: ${reason}", level: .Warning })
             if tier0_ran { .Compacted } else { .Unchanged }
         }
         .Failed { message } => {
             sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
-            emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, api_key, dm_key)}); continuing" })
+            emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, api_key, dm_key)}); continuing", level: .Error })
             if tier0_ran { .Compacted } else { .Unchanged }
         }
     }
@@ -268,7 +251,7 @@ priv fn try_overflow_compaction(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting once and retrying..." })
+    emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting once and retrying...", level: .Warning })
     let n_ctx = sess.model_spec.n_ctx
     let branch = sess.active_branch()
     let (req, budget) = build_request(branch.view_of(), n_ctx)
@@ -342,7 +325,7 @@ pub fn compact_session_now(
     std.tasks.Tasks,
 } {
     if sess.decision_model_error is .Some(err_msg) {
-        emit(out_events, .StatusNotice { text: "compaction failed: ${err_msg}" })
+        emit(out_events, .StatusNotice { text: "compaction failed: ${err_msg}", level: .Error })
         return .Failed { message: err_msg.clone() }
     }
     let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
@@ -377,13 +360,13 @@ pub fn compact_session_now(
         }
         .Vetoed { reason } => {
             let msg = "compaction vetoed by hook: ${reason}"
-            emit(out_events, .StatusNotice { text: msg.clone() })
+            emit(out_events, .StatusNotice { text: msg.clone(), level: .Warning })
             TurnOutcome.Failed { message: msg }
         }
         .Cancelled => TurnOutcome.Cancelled
         .Failed { message } => {
             let clean = redact_compact_error(message, api_key, dm_key)
-            emit(out_events, .StatusNotice { text: "compaction failed: ${clean}" })
+            emit(out_events, .StatusNotice { text: "compaction failed: ${clean}", level: .Error })
             TurnOutcome.Failed { message: clean }
         }
         .NotNeeded | .Tier0Applied { .. } => TurnOutcome.Completed

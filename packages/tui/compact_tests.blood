@@ -19,7 +19,8 @@ test "slash /compact dispatches Compact outcome and /context HUD renders Tier 0 
     // /context HUD displays Tier 0, Tier 1, Decision model, and last compaction note
     st.overlay = .ContextHud
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
-    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    sanguine.tui.focus_prompt_input(mut app.rt)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     let txt = app.text()
     assert txt.contains("Tier 0:  55%")
     assert txt.contains("Tier 1:  75%")

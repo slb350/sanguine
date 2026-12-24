@@ -1,0 +1,31 @@
+namespace sanguine.tui
+
+/// The reply being streamed. Its rows are kept until it grows or the window changes, because frames are drawn for many other reasons.
+pub struct LiveReply {
+    priv text: std.bytes.Bytes
+    priv rows: Vec<StyledLine> = []
+    /// What `rows` is laid out for, or none when it is out of date.
+    priv laid_out: Option<TranscriptLayout> = .None
+}
+
+pub fn LiveReply.new() -> LiveReply { LiveReply { text: std.bytes.Bytes.new() } }
+
+pub fn LiveReply.push(mut r: LiveReply, text: str) {
+    r.text.push_str(sanitize_display_text(text))
+    r.laid_out = .None
+}
+
+/// Ends the reply and returns its text.
+pub fn LiveReply.take(mut r: LiveReply) -> str {
+    let text = r.text.to_str() ?? ""
+    r.text.clear()
+    r.rows.clear()
+    r.laid_out = .None
+    text
+}
+
+pub fn LiveReply.lay_out(mut r: LiveReply, layout: TranscriptLayout) {
+    if r.laid_out == .Some(layout) { return }
+    r.rows = reply_lines(r.text.to_str() ?? "", TranscriptLayout { fullscreen: true, ..layout })
+    r.laid_out = .Some(layout)
+}

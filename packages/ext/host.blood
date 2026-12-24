@@ -321,7 +321,7 @@ pub fn execute_prepared_ext_call(
         }
         .Err(err) => {
             let why = rpc_error_text(err)
-            outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "tool failed: $why" })
+            outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "tool failed: $why", level: .Error })
             sanguine.core.ToolOutput.error("extension `${ext_name}` tool `$raw_tool` failed: $why")
         }
     }
@@ -366,7 +366,7 @@ pub fn ExtensionHost.send_ui_event(
         if e.manifest.name != ev.ext_name { continue }
         let params = "{\"id\":${std.json.encode(ev.id)},\"kind\":${std.json.encode(ev.kind)},\"value\":${std.json.encode(ev.value)}}"
         if (try e.call("ui.event", params, h.outbox, .Some(cancel))) is .Err(err) {
-            outbox_push_ui(h.outbox, .Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${rpc_error_text(err)}" })
+            outbox_push_ui(h.outbox, .Toast { ext: ev.ext_name.clone(), text: "ui.event failed: ${rpc_error_text(err)}", level: .Error })
         }
         return
     }
@@ -391,7 +391,7 @@ pub fn ExtensionHost.replay_state(
     let results = await_group(h.exts.view_of(), move calls, h.outbox, cancel)
     for i in 0..results.len() {
         if results[i] is .Some(.Err(err)) {
-            outbox_push_ui(h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "state.restore failed: ${rpc_error_text(err)}" })
+            outbox_push_ui(h.outbox, .Toast { ext: h.exts[i].manifest.name.clone(), text: "state.restore failed: ${rpc_error_text(err)}", level: .Error })
         }
     }
 }

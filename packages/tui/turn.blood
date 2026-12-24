@@ -19,7 +19,7 @@ priv fn forward_ext_ui(
     while (try ui_ch.recv()) is .Ok(cb) {
         match move cb {
             .SetWidget { update } => tell_ui(ui, waker, .ExtWidgetUpdate { update })
-            .Toast { ext, text } => tell_ui(ui, waker, .ExtToast { ext, text })
+            .Toast { ext, text, level } => tell_ui(ui, waker, .ExtToast { ext, text, level })
         }
     }
 }
@@ -176,11 +176,11 @@ pub fn WorkerCtx.run_compact(
     sanguine.core.HookBus,
 } {
     if w.refresh_oauth() is .Some(message) {
-        w.tell(.StatusNotice { text: message })
+        w.tell(.StatusNotice { text: message, level: .Error })
         return
     }
     if w.refresh_decision_oauth() is .Some(message) {
-        w.tell(.StatusNotice { text: message })
+        w.tell(.StatusNotice { text: message, level: .Error })
         return
     }
     let ev_ch = std.sync.Channel.new<sanguine.core.AgentEvent>(0)

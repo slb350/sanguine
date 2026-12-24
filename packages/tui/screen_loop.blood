@@ -1,0 +1,172 @@
+namespace sanguine.tui
+
+/// How many messages may be handled before the next frame.
+priv const MESSAGES_A_FRAME: u64 = 256
+/// How soon to draw again after a frame that did not settle.
+priv const REDRAW_NS: u64 = 16_000_000
+/// How long a terminal gets to say what its background is.
+priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
+
+/// Why a screen ended.
+@derive(Copy, Eq, Show)
+priv enum ScreenEnd {
+    Quit
+    /// The other of inline and fullscreen comes next.
+    Switched
+    /// The terminal is gone, or could not be used in the first place.
+    Lost
+}
+
+/// `wanted` rows, but one less than the terminal has. The first row of an inline region as tall as the terminal scrolls away before it can be erased.
+priv fn inline_region(wanted: u16, terminal_rows: u16) -> u16 {
+    if terminal_rows > 1 { std.num.min<u16>(wanted, terminal_rows - 1) } else { wanted }
+}
+
+/// Fits the inline region to the terminal, whose height may have changed.
+priv fn fit_region(mut rt: tui.Runtime<UiMsg>, wanted: u16, size: terminal.Winsize) {
+    let rows = inline_region(wanted, size.ws_row)
+    if rt.inline_rows == 0 || rt.inline_rows == rows { return }
+    rt.inline_rows = rows
+    rt.resize(size.ws_col, size.ws_row)
+}
+
+/// The inline frame that is in the terminal: the window it was drawn for, and how many columns of each row have text.
+priv struct LastFrame {
+    priv window: terminal.Winsize
+    priv used: Vec<u64> = []
+}
+
+/// How far below the top of the frame the cursor is, and how many rows the frame takes, once a window of `cols` columns has wrapped it. In the frame the cursor was at `col` of `row`. A terminal may also wrap a row for the background that goes on after its text, and then a piece of the frame stays behind. To erase a row too many would be worse, since that one belongs to someone else.
+priv fn once_wrapped(f: LastFrame, row: u64, col: u64, cols: u64) -> (u64, u64) {
+    let above: u64 = 0
+    let all: u64 = 0
+    for i in 0..f.used.len() {
+        // Behind the text, the cursor stays on the last row of it.
+        if i == row { above = all + std.num.min<u64>(col, f.used[i].saturating_sub(1)) / cols }
+        all += std.num.max<u64>((f.used[i] + cols - 1) / cols, 1)
+    }
+    (above, all)
+}
+
+/// Whether `kind` is known to wrap what is on the screen when the window gets narrower.
+priv fn wraps_on_resize(kind: terminal.Kind) -> bool { !(kind is .Unknown | .XTerm | .Screen | .Zellij | .Rxvt) }
+
+/// What finished turns added to the transcript, for the scrollback of a window of `size`.
+priv fn finished_turns(rt: tui.Runtime<UiMsg>, mut st: AppState, size: terminal.Winsize) -> str {
+    note_terminal(mut st, rt.theme(), size.ws_col.to_u64(), rt.caps.width_method)
+    // The terminal is in raw mode, where a line feed only goes down.
+    std.text.join(take_unflushed_inline_turns(mut st).split("\n"), "\r\n")
+}
+
+/// Draws a frame. Inline, what a finished turn added to the transcript goes above it, into the terminal's scrollback.
+priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastFrame, mut h: terminal.Host) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let above = ""
+    let size = h.size()
+    let ended = std.mem.take(mut st.turn_ended) && !st.fullscreen && st.flushed_transcript_count < st.transcript.len()
+    let resized = !last.used.is_empty() && (size.ws_col != last.window.ws_col || size.ws_row != last.window.ws_row)
+    if ended || resized {
+        let (row, rows) = if size.ws_col < last.window.ws_col && wraps_on_resize(rt.caps.kind) {
+            once_wrapped(last, rt.enc.row, rt.enc.col, std.num.max<u64>(size.ws_col.to_u64(), 1))
+        } else {
+            (rt.enc.row, last.used.len())
+        }
+        above = "${leave_region_seq(row, rows)}${if ended { finished_turns(rt, mut st, size) } else { "" }}"
+        // The region starts over where the cursor is then.
+        rt.enc.note_resume()
+        rt.resize(size.ws_col, size.ws_row)
+    }
+    let _ = rt.render(h.now()) { mut v => draw_frame(mut st, mut v) }
+    if !st.fullscreen { last = LastFrame { window: size, used: [ui.tokens.str_width_with(rt.capture_row(i), rt.view.width_method) for i in 0..rt.rows.to_u64()] } }
+    (above.is_empty() || h.write(above)) && rt.flush(mut h)
+}
+
+/// Whether `act` ends the screen.
+priv fn ends(mut rt: tui.Runtime<UiMsg>, act: tui.Action) -> bool {
+    if act == .Redraw { rt.mark_dirty() }
+    act == .Quit
+}
+
+/// Runs the screen on `h` until it has to end. With `tui.run`, the terminal would have to be closed for every write to the scrollback. That loses what is being typed, and the rest of a paste would arrive as keys, with an Enter after every line.
+priv fn run_screen(
+    mut rt: tui.Runtime<UiMsg>,
+    mut st: AppState,
+    move h: terminal.Host,
+    inline_rows: u16,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<UiMsg>,
+    on: |mut AppState, move UiMsg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> ScreenEnd needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let end = handle_screen(mut rt, mut st, mut h, inline_rows, wch, rx_ch, on, on_event)
+    // That is how far closing it goes down, also when the last frame was laid out for another height.
+    st.last_inline_rows = h.inline_rows()
+    if terminal.Host.close(move h) == 0 { end } else { .Lost }
+}
+
+priv fn handle_screen(
+    mut rt: tui.Runtime<UiMsg>,
+    mut st: AppState,
+    mut h: terminal.Host,
+    inline_rows: u16,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<UiMsg>,
+    on: |mut AppState, move UiMsg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> ScreenEnd needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !h.is_tty() { return .Lost }
+    let size = h.size()
+    rt.resize(size.ws_col, size.ws_row)
+    rt.note_host_size(size)
+    let fullscreen = st.fullscreen
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let last = LastFrame { window: size }
+    let give_up = h.now() + BACKGROUND_WAIT_NS
+    loop {
+        let handled: u64 = 0
+        let more = false
+        while !more && rx_ch.try_recv() is .Ok(msg) {
+            if ends(mut rt, on(mut st, move msg)) { return .Quit }
+            handled += 1
+            // A turn that has ended goes to the scrollback before the next message can replace it.
+            more = handled == MESSAGES_A_FRAME || st.turn_ended
+        }
+        // Checked here so that keys that came together with Ctrl+F have been handled.
+        if st.fullscreen != fullscreen { return .Switched }
+        if !h.is_tty() || !h.apply(mut rt.modes) { return .Lost }
+        if !st.look_reported && !st.look_overdue && h.now() >= give_up {
+            st.look_overdue = true
+            rt.mark_dirty()
+        }
+        // 0 is no deadline.
+        let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }
+        if rt.is_dirty() || st.turn_ended {
+            fit_region(mut rt, inline_rows, h.size())
+            if !show_frame(mut rt, mut st, mut last, mut h) { return .Lost }
+            if rt.is_dirty() { next = h.now() + REDRAW_NS }
+        }
+        rt.compact_rx()
+        // A deadline that has passed already only looks whether there is input.
+        let deadline = if more { 1 } else { rt.keys.wait_deadline(next) }
+        if rt.poll_host(mut h, wch, deadline, mut scratch) < 0 { return .Lost }
+        let now = h.now()
+        events.clear()
+        rt.step_host_bytes(b"", false, now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            if rt.layout_dirty {
+                // An event goes to what the ones before it have left on the screen.
+                rt.paint_with_canvas(now, { mut v => draw_frame(mut st, mut v) }, { _, _, _ => })
+                rt.dirty = true
+            }
+            let act: tui.Action = match rt.route_event(ev) {
+                .Some(i) => match rt.msg_at(i) {
+                    .Some(msg) => on(mut st, move msg)
+                    .None => .None
+                }
+                .None => on_event(mut st, ev, rt.rx.view_of())
+            }
+            if ends(mut rt, act) { return .Quit }
+        }
+    }
+}

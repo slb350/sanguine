@@ -8,6 +8,15 @@ pub enum Role {
     Tool
 }
 
+pub fn Role.label(r: Role) -> str {
+    match r {
+        .System => "system"
+        .User => "user"
+        .Assistant => "assistant"
+        .Tool => "tool"
+    }
+}
+
 @derive(Copy, Eq, Show, std.Json)
 pub enum ImageMediaType {
     Png
@@ -47,7 +56,8 @@ pub enum ContentBlock {
     Thinking { text: str, signature: Option<str> = .None }
     RedactedThinking { data: str }
     ToolUse { id: str, name: str, args_json: str }
-    ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false }
+    /// `diff` is what an edit changed. It is kept for the user and never sent.
+    ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false, diff: Option<str> = .None }
     Image { media_type: ImageMediaType, artifact_id: str, width: u32, height: u32 }
     ArtifactRef { artifact_id: str, preview: str, byte_len: u64 }
     /// A provider's own output item, kept verbatim so it can be replayed to that provider: OpenAI
@@ -69,13 +79,13 @@ pub fn Message.assistant_text(text: str) -> Message {
     Message { role: .Assistant, blocks: [.Text { text: text.clone() }] }
 }
 
-pub fn Message.first_text(m: Message) -> str {
+/// All of a message's text, with a blank line between its blocks.
+pub fn Message.text(m: Message) -> str {
+    let parts: Vec<str> = []
     for b in m.blocks {
-        if b is .Text { text } {
-            return text.clone()
-        }
+        if b is .Text { text } && !text.is_empty() { parts.push(text.clone()) }
     }
-    ""
+    std.text.join(parts, "\n\n")
 }
 
 @derive(Copy, Eq, Show, std.Json)

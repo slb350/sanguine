@@ -1,5 +1,44 @@
 # Changelog
 
+## Unreleased
+
+### 2026-12-24: crimson theme
+
+Look:
+
+- Sanguine is crimson: `crimson` on a dark terminal, `crimson-light` on a light one, and `neutral` for the colors it had before. `[theme]` in `config.toml` sets the preset and any of 12 colors, and `/theme` switches for the run.
+- Prompts are tinted blocks. Replies keep their Markdown styling, and tables fit the window. Each tool call is a title line with the end of its output folded under it, and an edit shows a colored diff. `Ctrl+O` unfolds.
+- Mode, model and thinking level are in the prompt panel, whose bar has the color of the mode. The folder, status widgets and the use of the context window are in a footer. The top bar is gone.
+- Text wraps to the window, and a long prompt scrolls to where you type.
+- Inline scrollback has the colors of the screen, except that plain text keeps the terminal's own color unless `text` is set.
+- A notice has the color of its level, so failures stand out, those of extensions included.
+- `/help` opens a panel.
+- In widgets, a badge's `tone` sets its color, `text` wraps, and the small children of a `row` keep the columns they need.
+
+Transcript and sessions:
+
+- Unfolded tool output is all of what the model got. It used to end after 360 bytes, before the line that says why a command failed.
+- Prompts sent during a turn wait above the input, steers first, until the model gets them.
+- A resumed session shows its tool calls, diffs and whole replies, and its use of the context window from the start. A call that never finished says so. Inline, `--continue`, `/tree` and `/rewind` show the last exchange.
+- `/tree` rows for tool messages name the tools called or show the first line returned. They were blank.
+- With follow-ups waiting, each turn goes to the scrollback when it ends, not all of them after the last.
+- `-p` separates the replies of different steps with a blank line.
+
+Fixed:
+
+- A paste that was still arriving when a turn ended lost its first part, and each remaining line went to the model as a prompt of its own. The terminal now stays open from one turn to the next (`packages/tui/screen_loop.blood`).
+- Inline, the first frame after each turn moved up 15 rows before clearing, which wiped most of the turn just printed and, at startup, the shell output above the prompt.
+- An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
+- Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
+- Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay.
+- Quitting during a reply keeps what there is of it in the terminal, and names the prompts that were not sent.
+- A second `Enter` while an image was still loading from the clipboard replaced the prompt that waited for it.
+- `Ctrl` shortcuts work on keyboard layouts without Latin letters, in terminals with the Kitty keyboard protocol.
+- Tool output no longer replaces the notice line.
+- The `/rewind` preview was empty for files that are not UTF-8.
+- An unknown setting in `config.toml`, or a value of the wrong kind, is an error that names it. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
+- `sanguine doctor` printed escape codes from the config to the terminal.
+
 ## v0.4.0-m3b (2026-12-23)
 
 - **Three-tier reversible smart compaction (`packages/compaction/`, `packages/agent/compact.blood`):**
@@ -20,8 +59,6 @@
 - **Output-replacing `tool_result` hooks & post-hook spilling (`packages/ext/host.blood`, `packages/agent/tool_output.blood`):** `tool_result` hooks now run sequentially with full `{name, args, output, is_error}` (capped at 512 KiB when subscribed) before `>32 KiB` artifact spilling, supporting `replace_output` chaining and `fail_closed` output/diff withholding.
 - **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** Manual-mode `bash` session approvals scope either to the exact command line or to a metacharacter-free script's canonical path + SHA-256 hash (invalidated on any edit).
 - **16-wide parallel tool waves & split host locks (`packages/agent/tool_calls.blood`, `packages/ext/mcp_conn.blood`, `packages/ext/host.blood`):** Consecutive parallel-safe calls (`read`, `grep`, `find`, `read_artifact`, `readOnlyHint` MCP tools after approval, and non-mutating `parallel_safe_tools` extension tools) run up to 16 concurrently in exact request order across per-server/per-extension mutexes and lock-free Streamable HTTP; TUI displays overlapping active tools.
-
-## Unreleased
 
 ### 2026-12-23: fixes after the M2 review
 

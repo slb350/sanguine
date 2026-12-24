@@ -18,6 +18,24 @@ pub fn ContextBudget.percent_used(b: ContextBudget) -> u64 {
     if pct > 100 { 100 } else { pct }
 }
 
+/// The budget as the UI gets it.
+pub fn ContextBudget.snapshot(b: ContextBudget) -> sanguine.core.ContextBudgetSnapshot {
+    sanguine.core.ContextBudgetSnapshot {
+        n_ctx: b.n_ctx,
+        system_tokens: b.system_tokens,
+        tools_tokens: b.tools_tokens,
+        history_tokens: b.history_tokens,
+        image_tokens: b.image_tokens,
+    }
+}
+
+/// Works out how much of the context window the open branch takes.
+pub fn AgentSession.measure_context(mut s: AgentSession) -> ContextBudget {
+    let (_, budget) = build_request(s.active_branch().view_of(), s.model_spec.n_ctx)
+    s.last_budget = budget
+    budget
+}
+
 priv fn approx_tokens(text: str) -> u64 {
     (text.len() + 3) / 4
 }
@@ -94,7 +112,7 @@ priv fn output_blocks(blocks: [sanguine.core.ContentBlock]) -> Vec<sanguine.core
         out.push(b.clone())
     }
     if out.is_empty() {
-        out.push(.Text { text: "(no output)" })
+        out.push(.Text { text: sanguine.core.NO_OUTPUT })
     }
     out
 }
@@ -107,7 +125,7 @@ priv fn sendable(msg: sanguine.core.Message, keep_reasoning: bool) -> sanguine.c
     for b in msg.blocks {
         match b {
             .Text { text } => if !text.is_empty() { kept.push(b.clone()) }
-            .ToolResult { tool_use_id, content, is_error } => kept.push(.ToolResult {
+            .ToolResult { tool_use_id, content, is_error, .. } => kept.push(.ToolResult {
                 tool_use_id: tool_use_id.clone(),
                 content: output_blocks(content.view_of()),
                 is_error,
@@ -126,6 +144,9 @@ priv fn sendable(msg: sanguine.core.Message, keep_reasoning: bool) -> sanguine.c
     sanguine.core.Message { role: msg.role, blocks: move kept }
 }
 
+/// The result of a call that has none on record.
+pub const CALL_INTERRUPTED: str = "interrupted before it finished; it may have run partly or not at all"
+
 /// Gives every tool call a result. A session that was killed while a tool ran, or a `/tree` jump to
 /// a tool call, leaves calls unanswered, and providers reject every later request on such a branch.
 priv fn answer_open_calls(move msgs: Vec<sanguine.core.Message>) -> Vec<sanguine.core.Message> {
@@ -143,7 +164,7 @@ priv fn answer_open_calls(move msgs: Vec<sanguine.core.Message>) -> Vec<sanguine
         if !open.is_empty() {
             let missing: Vec<sanguine.core.ContentBlock> = []
             for id in open {
-                missing.push(tool_result(id, "interrupted before it finished; it may have run partly or not at all", true))
+                missing.push(tool_result(id, CALL_INTERRUPTED, true))
             }
             open = []
             if answers {

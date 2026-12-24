@@ -4,6 +4,7 @@ namespace sanguine.tui
 @derive(Eq, Show)
 pub struct ApprovalQuestion {
     pub id: u64
+    /// This and `args` are as the user sees them, with nothing left out.
     pub tool: str
     pub args: str
 }
@@ -73,7 +74,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     }
     if cmd == "/tree" {
         if s.busy {
-            s.status_notice = "finish or cancel (Esc) the active turn first"
+            s.notify("finish or cancel (Esc) the active turn first", .Warning)
             return true
         }
         s.overlay = .Tree
@@ -82,11 +83,11 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     }
     if cmd == "/rewind" || cmd.starts_with("/rewind ") {
         if s.busy {
-            s.status_notice = "finish or cancel (Esc) the active turn first"
+            s.notify("finish or cancel (Esc) the active turn first", .Warning)
             return true
         }
         if s.checkpoint_rows.is_empty() {
-            s.status_notice = "no checkpoints yet (recorded automatically before the first file mutation in a turn)"
+            s.notify("no checkpoints yet (recorded automatically before the first file mutation in a turn)")
             return true
         }
         let arg = if cmd.len() > 7 { cmd[7..cmd.len()].trim() } else { "" }
@@ -94,7 +95,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         if !arg.is_empty() {
             let found: Option<u64> = for i in 0..s.checkpoint_rows.len() {
                 let r = s.checkpoint_rows[i]
-                if r.entry_id == arg || r.before_id == arg || r.oid.starts_with(arg) {
+                if r.entry_id == arg || r.before_id == arg || r.oid.starts_with(arg) || sanguine.core.short_checkpoint_id(r.oid) == arg {
                     break .Some(i)
                 }
             } else {
@@ -103,7 +104,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
             match found {
                 .Some(fi) => idx = fi
                 .None => {
-                    s.status_notice = "no checkpoint matching `${sanitize_display_text(arg)}`"
+                    s.notify("no checkpoint matching `${sanitize_display_text(arg)}`", .Warning)
                     return true
                 }
             }
@@ -128,10 +129,14 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         s.overlay = .ModelPicker
         return true
     }
+    if cmd == "/theme" || cmd.starts_with("/theme ") {
+        s.pick_theme(if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" })
+        return true
+    }
     if cmd == "/mode" || cmd.starts_with("/mode ") {
         let arg = if cmd.len() > 5 { cmd[5..cmd.len()].trim() } else { "" }
         if arg.is_empty() {
-            s.status_notice = "current mode: ${s.mode.label()} (use /mode auto|sdd|manual)"
+            s.notify("current mode: ${s.mode.label()} (use /mode auto|sdd|manual)")
             return true
         }
         let parsed_mode = try sanguine.core.ExecutionMode.parse(arg)
@@ -139,45 +144,45 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
             .Ok(m) => {
                 s.mode = m
                 s.pending_mode_switch = .Some(m)
-                s.status_notice = "mode switched to ${m.label()}"
+                s.notify("mode switched to ${m.label()}")
             }
             .Err(_) => {
-                s.status_notice = "invalid mode `$arg` (expected: auto, sdd, manual)"
+                s.notify("invalid mode `$arg` (expected: auto, sdd, manual)", .Warning)
             }
         }
         return true
     }
     if cmd == "/compact" || cmd.starts_with("/compact ") {
         if s.busy {
-            s.status_notice = "finish or cancel (Esc) the active turn first"
+            s.notify("finish or cancel (Esc) the active turn first", .Warning)
             return true
         }
         let inst = if cmd.len() > 8 { cmd[8..cmd.len()].trim() } else { "" }
         s.pending_compact = .Some(inst)
-        s.status_notice = "compacting session..."
+        s.notify("compacting session...")
         return true
     }
     if cmd == "/paste" {
         s.pending_paste_image = true
-        s.status_notice = "reading clipboard image..."
+        s.notify("reading clipboard image...")
         return true
     }
     if cmd == "/clear-images" {
         let dropped = s.clear_pending_images()
-        s.status_notice = if dropped == 0u64 {
+        s.notify(if dropped == 0u64 {
             "no pending images to clear"
         } else {
             "cleared ${dropped} pending image(s)"
-        }
+        })
         return true
     }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /compact [focus] /rewind [id] /paste (Ctrl+V) /clear-images /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        s.overlay = .Help
         return true
     }
     if cmd == "/reload" {
         s.pending_reload = true
-        s.status_notice = "reloading extensions and skills..."
+        s.notify("reloading extensions and skills...")
         return true
     }
     if cmd == "/interop" {
@@ -187,20 +192,20 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
     if cmd.starts_with("/skill:") {
         let name = cmd[7..cmd.len()].trim()
         if name.is_empty() {
-            s.status_notice = "usage: /skill:<name>"
+            s.notify("usage: /skill:<name>", .Warning)
         } else {
             s.pending_skill_load = .Some(name.clone())
-            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+            s.notify("loading skill `${sanitize_display_text(name)}`...")
         }
         return true
     }
     if cmd == "/skill" || cmd.starts_with("/skill ") {
         let name = if cmd.len() > 6 { cmd[6..cmd.len()].trim() } else { "" }
         if name.is_empty() {
-            s.status_notice = "usage: /skill:<name>"
+            s.notify("usage: /skill:<name>", .Warning)
         } else {
             s.pending_skill_load = .Some(name.clone())
-            s.status_notice = "loading skill `${sanitize_display_text(name)}`..."
+            s.notify("loading skill `${sanitize_display_text(name)}`...")
         }
         return true
     }
@@ -223,7 +228,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         }
     }
     s.pending_unknown_slash = true
-    s.status_notice = "unknown command: ${sanitize_display_text(cmd)} (try /help)"
+    s.notify("unknown command: ${sanitize_display_text(cmd)} (try /help)", .Warning)
     true
 }
 
@@ -232,6 +237,7 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
     if trimmed.is_empty() && s.pending_images.is_empty() {
         return .Empty
     }
+    s.status_notice = ""
     if !trimmed.is_empty() && handle_slash_command(mut s, trimmed) {
         if s.pending_quit {
             s.pending_quit = false
@@ -241,20 +247,39 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
     }
     let images = std.mem.take(mut s.pending_images)
     if !images.is_empty() && !s.model_supports_images {
-        s.status_notice = "warning: ${s.pinned_model} does not declare image input support; sending text placeholder instead"
+        s.notify("${s.pinned_model} does not declare image input support; sending text placeholder instead", .Warning)
     }
     let shown = format_prompt_transcript(trimmed, images.view_of())
     if s.busy {
-        s.push_transcript_line("user", shown)
-        if as_followup {
-            s.queued_followups.push(trimmed.clone())
-            return .QueueFollowUp { text: trimmed, images: move images }
+        s.queue_prompt(QueuedLine { text: trimmed.clone(), shown, steer: !as_followup })
+        return if as_followup {
+            .QueueFollowUp { text: trimmed, images: move images }
+        } else {
+            .QueueSteer { text: trimmed, images: move images }
         }
-        s.queued_steers.push(trimmed.clone())
-        return .QueueSteer { text: trimmed, images: move images }
     }
     s.push_transcript_line("user", shown)
+    s.sent = .Some(trimmed.clone())
     .StartTurn { text: trimmed, images: move images }
+}
+
+priv fn AppState.queue_prompt(mut s: AppState, move q: QueuedLine) {
+    let at = s.queued.len()
+    if q.steer {
+        at = 0
+        while at < s.queued.len() && s.queued[at].steer { at += 1 }
+    }
+    if (try s.queued.insert(at, move q)) is .Err(_) {}
+}
+
+/// Takes a prompt off the list of those that wait.
+pub fn AppState.forget_queued(mut s: AppState, text: str) {
+    for i in 0..s.queued.len() {
+        if s.queued[i].text == text {
+            if (try s.queued.remove(i)) is .Err(_) {}
+            return
+        }
+    }
 }
 
 /// How long a question must have been on screen before a letter key answers it.
@@ -264,17 +289,14 @@ priv const QUESTION_SETTLE_MS: u64 = 500
 pub fn AppState.ask_approval(mut s: AppState, move q: ApprovalQuestion) {
     s.approval = .Some(move q)
     s.question_since_ms = s.now_ms
+    // Next to a new question, `approved once` would seem to be about that one.
+    if s.notice_level == .Info { s.status_notice = "" }
 }
 
 /// Whether letter keys answer the open question. They don't while something is being typed, or
-/// right after the question appeared: those keys were meant for the prompt.
+/// right after the question appeared: those keys were meant for the prompt. Nor do they when the window has no room to show it.
 pub fn AppState.question_takes_letters(s: AppState) -> bool {
-    s.input.text().is_empty() && s.now_ms >= s.question_since_ms + QUESTION_SETTLE_MS
-}
-
-/// Puts a prompt that wasn't sent back where it can be sent again.
-pub fn AppState.take_back(mut s: AppState, text: str) {
-    s.take_back_with_images(text, [])
+    s.question_shown && s.input.text().is_empty() && s.now_ms >= s.question_since_ms + QUESTION_SETTLE_MS
 }
 
 /// Stops everything asked for so far and gives the user back what they had queued, except for what
@@ -295,8 +317,7 @@ pub fn AppState.stop_everything(
     }
     // After the inbox, so that nothing in it passes for something newer.
     press_esc(jobs)
-    s.queued_steers.clear()
-    s.queued_followups.clear()
+    s.queued.clear()
     for pair in move unsent { s.take_back_with_images(pair.0, pair.1.view_of()) }
 }
 
@@ -308,14 +329,12 @@ pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
     if s.held_submit is .Some((held_txt, _)) {
         let restored = held_txt.clone()
         s.held_submit = .None
-        if s.input.text().is_empty() && !restored.is_empty() {
-            let _ = s.input.paste(restored)
-        }
-        s.status_notice = "cancelled pending send"
+        if s.input.text().is_empty() { let _ = s.input.paste(restored) } else { s.take_back_with_images(restored, []) }
+        s.notify("cancelled pending send")
         return .Empty
     }
     if s.busy {
-        s.status_notice = "cancelling..."
+        s.notify("cancelling...")
         return .CancelTurn
     }
     .Empty
