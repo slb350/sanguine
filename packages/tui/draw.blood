@@ -100,6 +100,11 @@ priv fn waiting_lines(s: AppState) -> Vec<StyledLine> {
         ] })
     }
     if most < s.queued.len() { out.push(one_span("… ${s.queued.len() - most} more waiting", .Faint)) }
+    if s.held_submit is .Some((text, _)) {
+        let label = "waits for its image  "
+        let shown = ui.tokens.fit_with(one_line(text), prose_cols(s.layout).saturating_sub(label.len()), .Right, s.layout.width_method)
+        out.push(StyledLine { spans: [TextSpan { text: label, tint: .Highlight }, TextSpan { text: shown, tint: .Muted }] })
+    }
     out
 }
 
@@ -130,12 +135,18 @@ priv fn notice_lines(s: AppState, panel_open: bool) -> Vec<StyledLine> {
 
 /// The transcript and what the turn in progress adds to it, as one text. Fullscreen scrolls through all of it. Inline shows the end of what is not in the terminal's scrollback yet.
 priv fn draw_transcript(mut s: AppState, rows: u64, mut v: tui.View<UiMsg>) {
+    // What is about to show needs the rows of this layout first.
+    while s.fullscreen && s.old_items > 0 {
+        let last = s.display_lines.len().saturating_sub(rows)
+        if s.item_rows[s.old_items - 1].end <= std.num.min<u64>(s.scroll_top ?? last, last) { break }
+        lay_out_older(mut s)
+    }
     let total = s.display_lines.len()
     let recent: Vec<StyledLine> = []
     if !s.fullscreen {
         // The scrollback gets long lines in one piece, but here they have to be broken up.
-        for i in std.num.max<u64>(s.flushed_display_line_count, total.saturating_sub(rows))..total { recent.push(s.display_lines[i].clone()) }
-        recent = fold_lines(move recent, full_cols(s.layout), s.layout.width_method)
+        for i in std.num.max<u64>(s.flushed_rows(), total.saturating_sub(rows))..total { recent.push(s.display_lines[i].clone()) }
+        recent = fold_lines(move recent, s.layout.cols, s.layout.width_method)
     }
     let past = if s.fullscreen { total } else { recent.len() }
     let running = running_lines(s)
@@ -147,8 +158,11 @@ priv fn draw_transcript(mut s: AppState, rows: u64, mut v: tui.View<UiMsg>) {
     let end = running_at + running.len()
     let end_top = end.saturating_sub(rows)
     let top = if s.fullscreen && s.scroll_top is .Some(t) && t < end_top { t } else { end_top }
-    if top == end_top { s.scroll_top = .None }
-    s.view = TranscriptView { top, rows, end_top }
+    // Inline always shows the end, and leaves the place in fullscreen as it is.
+    if s.fullscreen {
+        if top == end_top { s.scroll_top = .None }
+        s.view = TranscriptView { top, rows, end_top }
+    }
     // Inline, the prompt follows the text as it would in a shell.
     let height: tui.Sizing = if s.fullscreen { .Fill } else { .Hug }
     v.col(tui.Box { width: .Fill, height, clip: true }) { mut v =>
@@ -171,12 +185,18 @@ priv fn draw_transcript(mut s: AppState, rows: u64, mut v: tui.View<UiMsg>) {
 /// Whether a question or another panel is in front.
 priv fn panel_open(s: AppState) -> bool { s.shown_overlay() != .None || s.approval is .Some(_) }
 
+/// Whether a question is in front.
+priv fn question_open(s: AppState) -> bool { s.overlay == .RepoTrust || s.approval is .Some(_) }
+
 priv fn prompt_status(s: AppState) -> Vec<TextSpan> {
     let model = one_line(s.pinned_model)
     let cut = model.rfind(":") ?? model.len()
     let name = model[0..cut]
     let slash = name.find("/") ?? name.len()
-    let out: Vec<TextSpan> = [TextSpan { text: s.mode.label(), tint: mode_tint(s.mode), bold: true }, TextSpan { text: " · ", tint: .Faint }]
+    let out: Vec<TextSpan> = [TextSpan { text: s.mode.label(), tint: mode_tint(s.mode), bold: true }]
+    // A draft hides the placeholder, and a low window the rest of the question.
+    if question_open(s) && !s.question_readable { out.push(TextSpan { text: "  question, esc for no", tint: .Warning }) }
+    out.push(TextSpan { text: " · ", tint: .Faint })
     if slash < name.len() {
         out.push(TextSpan { text: name[slash + 1..name.len()].clone() })
         out.push(TextSpan { text: " ${name[0..slash]}", tint: .Muted })
@@ -195,7 +215,7 @@ priv fn prompt_status(s: AppState) -> Vec<TextSpan> {
 priv fn draw_prompt(mut s: AppState, with_status: bool, mut v: tui.View<UiMsg>) {
     let th = v.theme()
     let bar = tint_color(th, mode_tint(s.mode))
-    let placeholder = if panel_open(s) && s.shown_overlay() is .None | .RepoTrust {
+    let placeholder = if question_open(s) {
         if !s.question_readable {
             "A question is waiting. Enlarge the window, or press Esc for no"
         } else if s.overlay == .RepoTrust {

@@ -208,7 +208,7 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             .Redraw
         }
         .ToggleFullscreen => {
-            s.fullscreen = !s.fullscreen
+            s.switch_screen()
             .Redraw
         }
         .Quit => .Quit
@@ -415,7 +415,7 @@ pub fn handle_terminal_event(
             }
 
             if is_ctrl(code, mods, 'f') {
-                st.fullscreen = !st.fullscreen
+                st.switch_screen()
                 return .Redraw
             }
             if is_ctrl(code, mods, 'o') {

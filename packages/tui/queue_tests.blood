@@ -168,3 +168,44 @@ test "an image attached before a rewind is still there after it" {
     let _ = handle_msg(mut st, .RewindApplied { leaf_id: "n", scope: .Both, transcript: [], prompt: .Some("old prompt"), prompt_images: [old.clone()] })
     assert st.input.text() == "old prompt" && st.pending_images == [old, image] && st.rewind_saved_images.is_empty()
 }
+
+test "a prompt that waits for its image is listed with those that wait" {
+    let st = layout_state(false)
+    let _ = key(mut st, 'v', terminal.MOD_CTRL)
+    let _ = st.input.paste("describe this screenshot")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    let _ = handle_msg(mut st, .ExtToast { ext: "ci", text: "hello" })
+    assert frame_text(mut st, 80, 16).contains("describe this screenshot")
+}
+
+/// What is left in the terminal when the user quits now.
+priv fn left_behind(mut st: AppState) -> str { sanitize_display_text(format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 0 })).trim() }
+
+test "quitting names a prompt that no turn has taken" {
+    for flushed in [false, true] {
+        let st = layout_state(false)
+        let _ = submit_input(mut st, "fix the bug", false)
+        if flushed { st.mark_flushed() }
+        assert left_behind(mut st) == "not sent: fix the bug"
+    }
+    let st = layout_state(false)
+    let _ = submit_input(mut st, "fix the bug", false)
+    st.apply_agent_event(.PromptTaken { text: "fix the bug" })
+    assert left_behind(mut st) == "┃ fix the bug"
+}
+
+test "quitting while only an image waits says so" {
+    let st = layout_state(false)
+    let _ = key(mut st, 'v', terminal.MOD_CTRL)
+    let _ = key(mut st, terminal.KEY_ENTER)
+    assert left_behind(mut st) == "not sent: an image"
+}
+
+test "quitting keeps the calls that are done behind one that still runs" {
+    let st = layout_state(false)
+    st.busy = true
+    for (id, name) in [("a", "grep"), ("b", "read")] { st.apply_agent_event(.ToolCallStart { id: id.clone(), name: name.clone(), args_json: "{\"path\":\"${id}\",\"pattern\":\"x\"}" }) }
+    st.apply_agent_event(.ToolOutputDelta { id: "b", chunk: "quick output" })
+    st.apply_agent_event(.ToolCallEnd { id: "b", name: "read", is_error: false, diff_preview: .None })
+    assert left_behind(mut st).contains("quick output")
+}

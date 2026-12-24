@@ -106,10 +106,14 @@ test "a new width lays the transcript out again and keeps what scrollback alread
     assert first.contains("ffff")
     st.push_transcript_line("assistant", "later")
     st.set_layout(TranscriptLayout { cols: 22 })
-    assert plain_rows(st.display_lines) == ["aaaa bbbb cccc dddd", "eeee ffff", "", "later"]
+    // What the scrollback has is laid out again only when fullscreen shows it.
+    assert plain_rows(st.display_lines) == ["aaaa bbbb cccc dddd eeee ffff", "", "later"]
     let second = take_unflushed_inline_turns(mut st)
     assert second.contains("later") && !second.contains("ffff")
     assert take_unflushed_inline_turns(mut st) == ""
+    st.fullscreen = true
+    let _ = frame_text(mut st, 22, 20)
+    assert plain_rows(st.display_lines) == ["aaaa bbbb cccc dddd", "eeee ffff", "", "later"]
 }
 
 test "Ctrl+O unfolds tool output and folds it again" {

@@ -119,7 +119,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/fullscreen" {
-        s.fullscreen = !s.fullscreen
+        s.switch_screen()
         return true
     }
     if cmd == "/model" || cmd.starts_with("/model ") {
@@ -245,6 +245,8 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
         }
         return .SlashHandled
     }
+    // What comes of it is at the end.
+    s.scroll_top = .None
     let images = std.mem.take(mut s.pending_images)
     if !images.is_empty() && !s.model_supports_images {
         s.notify("${s.pinned_model} does not declare image input support; sending text placeholder instead", .Warning)

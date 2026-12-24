@@ -85,3 +85,9 @@ test "a prompt without a word in it is refused" {
     }
     assert parse_args(["-p", "", "go"])? is .Print
 }
+
+test "without a terminal, the interactive mode says what works instead" {
+    provide { std.sys.Stdio.Capture } {
+        assert !has_terminal() && std.sys.Stdio.CaptureControl.stderr_text()?.contains("sanguine -p")
+    }
+}

@@ -20,40 +20,52 @@ priv const BAR_COLS: u64 = 10
 /// What stands next to a progress bar.
 priv fn progress_text(label: str, pct: u64) -> str { "${std.num.min<u64>(pct, 100u64)}% ${one_line(label)}" }
 
-/// The columns that a child of a row asks for.
+/// The columns that a child of a row can't do without, and those it has a use for.
 @derive(Copy, Eq, Show)
-priv enum Wish {
-    /// It can't wrap, so it needs all of them.
-    Fixed { cols: u64 }
-    /// It can wrap, and has no use for more.
-    UpTo { cols: u64 }
-    /// It fills what it gets.
-    Rest
+priv struct Wish {
+    priv least: u64 = MIN_CELL_COLS
+    priv most: u64 = std.u64.MAX
 }
 
 priv fn wish(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> Wish {
     match node {
-        .Text { .. } => .UpTo { cols: own_cols(node, ext, v) }
-        .Badge { .. } | .Button { .. } => .Fixed { cols: own_cols(node, ext, v) }
-        // The library lays a bar out as wide as it can be.
-        .Progress { label, pct } => .Fixed { cols: BAR_COLS + 1 + ui.tokens.str_width_with(progress_text(label, pct), v.width_method) }
-        .Row { children } => {
-            let sum: u64 = 0
-            let wraps = false
-            for ch in children {
-                match wish(ch, ext, v) {
-                    .Fixed { cols } => sum += cols
-                    .UpTo { cols } => {
-                        sum += cols
-                        wraps = true
-                    }
-                    .Rest => return .Rest
-                }
-            }
-            if wraps { .UpTo { cols: sum } } else { .Fixed { cols: sum } }
+        .Text { .. } => {
+            let cols = std.num.max<u64>(own_cols(node, ext, v), 1)
+            Wish { least: std.num.min<u64>(cols, MIN_CELL_COLS), most: cols }
         }
-        _ => .Rest
+        .Badge { .. } | .Button { .. } => {
+            let cols = own_cols(node, ext, v)
+            Wish { least: cols, most: cols }
+        }
+        // The library lays a bar out as wide as it can be.
+        .Progress { label, pct } => {
+            let cols = BAR_COLS + 1 + ui.tokens.str_width_with(progress_text(label, pct), v.width_method)
+            Wish { least: cols, most: cols }
+        }
+        .Row { children } => {
+            let gaps = children.len().saturating_sub(1)
+            let all = Wish { least: gaps, most: gaps }
+            for ch in children {
+                let w = wish(ch, ext, v)
+                all = Wish { least: all.least + w.least, most: all.most.saturating_add(w.most) }
+            }
+            all
+        }
+        .Col { children } => widest(children, ext, v)
+        // It fills what it gets, and leaves a column free on either side.
+        .Panel { children, .. } => Wish { least: widest(children, ext, v).least + 2 }
+        _ => Wish {}
     }
+}
+
+/// What children under each other ask for together.
+priv fn widest(children: Vec<sanguine.ext.WidgetNode>, ext: str, v: tui.View<UiMsg>) -> Wish {
+    let all = Wish { least: 1, most: 1 }
+    for ch in children {
+        let w = wish(ch, ext, v)
+        all = Wish { least: std.num.max<u64>(all.least, w.least), most: std.num.max<u64>(all.most, w.most) }
+    }
+    all
 }
 
 /// The columns that `node` takes when nothing limits it.
@@ -67,36 +79,15 @@ priv fn own_cols(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) ->
     laid.content_w[0]
 }
 
-/// How `cols` columns go to the children of a row. Those that can't wrap come first. Of the others, whoever needs less than an even share gets just that, and the rest share what is left.
+/// How `cols` columns go to the children of a row: an even share each, but no less than a child needs and no more than it has a use for. Without room for all of them side by side there are no shares.
 priv fn row_shares(wishes: Vec<Wish>, cols: u64) -> Vec<u64> {
-    let shares: Vec<u64> = [0 for _ in wishes]
-    let left = cols
-    let open: u64 = 0
-    for i in 0..wishes.len() {
-        if wishes[i] is .Fixed { cols: need } {
-            shares[i] = std.num.max<u64>(std.num.min<u64>(need, left), 1)
-            left = left.saturating_sub(shares[i])
-        } else {
-            open += 1
-        }
+    for less in 0..cols + 1 {
+        let shares: Vec<u64> = [std.num.max<u64>(std.num.min<u64>(w.most, cols - less), w.least) for w in wishes]
+        let sum: u64 = 0
+        for n in shares { sum += n }
+        if sum <= cols { return shares }
     }
-    let settled = false
-    while !settled && open > 0 {
-        settled = true
-        let even = left / open
-        for i in 0..wishes.len() {
-            if shares[i] == 0 && wishes[i] is .UpTo { cols: need } && need <= even {
-                shares[i] = std.num.max<u64>(need, 1)
-                left = left.saturating_sub(shares[i])
-                open -= 1
-                settled = false
-            }
-        }
-    }
-    for i in 0..wishes.len() {
-        if shares[i] == 0 { shares[i] = std.num.max<u64>(left / open, 1) }
-    }
-    shares
+    []
 }
 
 priv fn draw_widget_node_depth(
@@ -112,8 +103,12 @@ priv fn draw_widget_node_depth(
     }
     match node {
         .Row { children } => {
-            let shares = row_shares([wish(ch, ext, v) for ch in children], cols)
-            v.row(tui.Box { width: .Fill }) { mut v =>
+            let shares = row_shares([wish(ch, ext, v) for ch in children], cols.saturating_sub(children.len().saturating_sub(1)))
+            if shares.is_empty() {
+                for ch in children { draw_widget_node_depth(ch, ext, mut v, cols, depth + 1, focusable) }
+                return
+            }
+            v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
                 for i in 0..children.len() {
                     // Some draw several rows, which belong under each other.
                     v.col { mut v => draw_widget_node_depth(children[i], ext, mut v, shares[i], depth + 1, focusable) }
@@ -141,7 +136,7 @@ priv fn draw_widget_node_depth(
             for line in move reply_lines(source, TranscriptLayout { cols: cols + 2, fullscreen: true, width_method: v.width_method }) { draw_line(line, mut v) }
         }
         .Badge { label, tone } => {
-            draw_spans([badge_span(label, tone), TextSpan { text: " " }], mut v)
+            draw_spans([badge_span(label, tone)], mut v)
         }
         .Progress { label, pct } => {
             let th = v.theme()

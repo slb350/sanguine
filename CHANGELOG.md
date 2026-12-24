@@ -7,18 +7,19 @@
 Look:
 
 - Sanguine is crimson: `crimson` on a dark terminal, `crimson-light` on a light one, and `neutral` for the colors it had before. `[theme]` in `config.toml` sets the preset and any of 12 colors, and `/theme` switches for the run.
-- Prompts are tinted blocks. Replies keep their Markdown styling, and tables fit the window. Each tool call is a title line with the first five lines of its output under it, or the last five for `bash`, and an edit shows a colored diff. `Ctrl+O` shows the rest.
+- Prompts are tinted blocks. Replies keep their Markdown styling, and tables fit the window. Each tool call is a title line with the first five lines of its output under it, or the last five for `bash`. An edit shows a colored diff, and a file that was read only its number of lines. `Ctrl+O` shows the rest; inline, turns that have ended stay as they are.
 - Mode, model and thinking level are in the prompt panel, whose bar has the color of the mode. The folder, status widgets and the use of the context window are in a footer. The top bar is gone.
 - Text wraps to the window, and a long prompt scrolls to where you type.
 - Inline scrollback has the colors of the screen, except that plain text keeps the terminal's own color unless `text` is set.
 - A notice has the color of its level, so failures stand out, those of extensions included.
 - `/help` opens a panel.
-- In widgets, a badge's `tone` sets its color, `text` wraps, and the small children of a `row` keep the columns they need.
+- In widgets, a badge's `tone` sets its color, `text` wraps, and the children of a `row` keep the columns they need. Where they have no room side by side, they go under each other.
+- The window gets its own title back when Sanguine ends.
 
 Transcript and sessions:
 
-- Unfolded tool output is what the model got, without window titles and text that was overwritten, such as a progress bar. It used to end after 360 bytes, before the line that says why a command failed.
-- In fullscreen, a streaming reply scrolls with the rest of the transcript. It used to show only its last 8 rows. `Ctrl+O` and a new window width keep the place you scrolled to.
+- Unfolded tool output is what the model got. It used to end after 360 bytes, before the line that says why a command failed. What a command printed shows as a terminal has it in the end, without window titles and overwritten text such as a progress bar.
+- In fullscreen, a streaming reply scrolls with the rest of the transcript. It used to show only its last 8 rows. `Ctrl+O`, `Ctrl+F` and a new window width keep the place you scrolled to, and sending a prompt goes to the end.
 - Prompts sent during a turn wait above the input, steers first, until the model gets them. Every steer now goes into the next request, the first one of a turn included, and follow-ups keep their order when a turn fails.
 - The text of a reply that broke off, after `Esc` or a lost connection, stays in the session, so the model knows what it had said.
 - A resumed session shows its tool calls, diffs and whole replies, and its use of the context window from the start. A call that never finished says so. Inline, `--continue`, `/tree` and `/rewind` show the last exchange.
@@ -39,13 +40,15 @@ Fixed:
 - An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
 - Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
 - Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay.
-- Quitting during a reply keeps what there is of it in the terminal, and names the prompts that were not sent.
+- Quitting during a reply keeps what there is of it in the terminal, and names the prompts that no turn has taken.
+- A line that Markdown takes for a link definition, such as `[Answer]: 42`, was missing from replies.
+- Without a terminal, `sanguine` exited with 1 and no message. It now says that it needs one.
 - A second `Enter` while an image was still loading from the clipboard replaced the prompt that waited for it.
 - `Ctrl` shortcuts work on keyboard layouts without Latin letters, in terminals with the Kitty keyboard protocol.
 - Tool output no longer replaces the notice line.
 - The `/rewind` preview and the diff of an edit were empty for files that are not UTF-8.
 - `grep` on a single file left out its name.
-- A prompt that an extension queued during `/compact` was lost, and `/compact` said nothing when there was nothing to compact.
+- A prompt that an extension queued during `/compact` was lost, and `/compact` reported a failure when there was nothing to compact.
 - An unknown setting in `config.toml`, a value of the wrong kind, or a model name that no model can have is an error that names it. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
 - `sanguine doctor` and `sanguine interop inspect` printed escape codes from the files they read to the terminal, which let a repository hide its own entries.
 

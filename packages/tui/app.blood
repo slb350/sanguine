@@ -145,6 +145,8 @@ pub fn run_interactive(
             let worker = fork { run_worker(ctx, cmd_ch, inbox, quit.token()) }
             let paster = fork { run_paste_worker(session_id, paste_ch, rx_sink, waker) }
 
+            // The window gets its own title back in the end.
+            let _ = (try std.sys.Stdio.write_out("\u{1b}[22;2t")).ok()
             // What the terminal has said about itself carries over to the next screen, which would otherwise start in the wrong colors.
             let caps = terminal.caps_from_env()
             let background: ui.tokens.Theme = .Dark
@@ -298,6 +300,7 @@ pub fn run_interactive(
                 lost = (try std.sys.Stdio.write_out(format_inline_transition_output(mut state, transition))) is .Err(_)
                 if lost || end == .Quit { break }
             }
+            if !lost { let _ = (try std.sys.Stdio.write_out("\u{1b}[23;2t")).ok() }
 
             quit.cancel()
             ask(cmd_ch, jobs, .Shutdown)

@@ -63,15 +63,18 @@ test "a long text wraps to the room it has, and leaves what is next to it whole"
     }
 }
 
+priv fn badge(cols: u64) -> Wish { Wish { least: cols, most: cols } }
+
+priv fn text(cols: u64) -> Wish { Wish { least: 8, most: cols } }
+
 test "the small children of a row get what they need, and the others share the rest" {
-    assert row_shares([.Fixed { cols: 5 }, .Rest], 80) == [5, 75]
-    assert row_shares([.UpTo { cols: 50 }, .UpTo { cols: 5 }], 80) == [50, 5]
-    assert row_shares([.Rest, .UpTo { cols: 30 }, .Rest], 80) == [26, 26, 26]
-    assert row_shares([.UpTo { cols: 200 }, .UpTo { cols: 3 }, .UpTo { cols: 200 }], 83) == [40, 3, 40]
-    assert row_shares([], 80).is_empty() && row_shares([.Rest, .Rest, .Rest], 2) == [1, 1, 1]
-    // Only text can wrap.
-    assert row_shares([.Fixed { cols: 40 }, .UpTo { cols: 200 }, .Rest], 60) == [40, 10, 10]
-    assert row_shares([.Fixed { cols: 50 }, .Fixed { cols: 50 }], 80) == [50, 30]
+    assert row_shares([badge(5), Wish {}], 80) == [5, 75]
+    assert row_shares([text(50), Wish { least: 5, most: 5 }], 80) == [50, 5]
+    assert row_shares([Wish {}, text(30), Wish {}], 80) == [26, 26, 26]
+    assert row_shares([text(200), badge(3), text(200)], 83) == [40, 3, 40]
+    assert row_shares([badge(40), text(200), Wish {}], 60) == [40, 10, 10]
+    // Without room for what each of them needs, they can't stand side by side.
+    assert row_shares([badge(50), badge(50)], 80).is_empty() && row_shares([Wish {}, Wish {}, Wish {}], 23).is_empty()
 }
 
 test "what can't wrap keeps its columns in a row, also in a row inside it" {
@@ -98,4 +101,45 @@ test "an extension gets an entry of its list back as it sent it" {
     let at = row_of(app.text(), "src/a.c")
     let hit = app.click(3u16, at.to_u16())
     assert hit is .Some(i) && app.rt.msg_at(i) == .Some(.ExtWidgetEvent { ext: "ci", id: "l\u{200b}1", kind: "select", value: "src/a.c\t12" })
+}
+
+priv fn drawn_text(node: sanguine.ext.WidgetNode, cols: u16) -> str { above_prompt(widget_screen(node, cols)).trim() }
+
+test "a row whose children have no room side by side puts them under each other" {
+    let row: sanguine.ext.WidgetNode = .Row { children: [
+        .Progress { label: "unit tests", pct: 40 }, .Progress { label: "integration tests", pct: 40 }, .Badge { label: "2 flaky", tone: "warn" },
+        .Text { text: "3 failures in packages/tui, see the log" },
+    ] }
+    let text = drawn_text(row, 70)
+    assert count_of(text, "\n") == 3 && text.contains("[2 flaky]") && text.contains("\n3 failures in packages/tui, see the log")
+    let long: sanguine.ext.WidgetNode = .Row { children: [.Progress { label: std.text.repeat("abcdefgh", 8), pct: 40 }, .Text { text: "All of the tests passed." }] }
+    assert drawn_text(long, 80).contains("\nAll of the tests passed.")
+}
+
+test "a row inside a row gets what its children can't do without" {
+    let inner: sanguine.ext.WidgetNode = .Row { children: [.Badge { label: "CI", tone: "ok" }, .Progress { label: "integration tests", pct: 40 }, .Text { text: "ok now" }] }
+    let node: sanguine.ext.WidgetNode = .Row { children: [.Text { text: std.text.repeat("abcd ", 20) }, move inner] }
+    for cols in [40u16, 60u16, 70u16, 100u16] {
+        let text = drawn_text(node, cols)
+        assert !text.contains("…") && count_of(text, "abcd") == 20 && text.contains("40% integration tests") && text.contains("ok now")
+    }
+}
+
+test "the children of a row don't run together" {
+    let bars: sanguine.ext.WidgetNode = .Row { children: [.Progress { label: "unit tests", pct: 40 }, .Progress { label: "lint", pct: 80 }] }
+    assert drawn_text(bars, 80).contains("40% unit tests █")
+    let texts: sanguine.ext.WidgetNode = .Row { children: [.Badge { label: "CI", tone: "ok" }, .Text { text: "passed" }, .Text { text: "in 3 min" }, .Text { text: "" }] }
+    assert drawn_text(texts, 80).contains("[CI] passed in 3 min")
+}
+
+test "a column or a panel in a row gets what its children can't do without" {
+    let list: Vec<sanguine.ext.WidgetNode> = [.Progress { label: "integration tests", pct: 40 }, .Badge { label: "CI", tone: "ok" }]
+    let nodes: [sanguine.ext.WidgetNode; 2] = [.Col { children: list.clone() }, .Panel { id: "p", title: "Checks", children: move list }]
+    for inner in nodes {
+        let node: sanguine.ext.WidgetNode = .Row { children: [.Text { text: std.text.repeat("abcd ", 20) }, inner.clone()] }
+        for cols in [40u16, 60u16, 70u16, 100u16] {
+            let text = drawn_text(node, cols)
+            assert !text.contains("…") && count_of(text, "abcd") == 20 && text.contains("40% integration tests") && text.contains("[CI]")
+        }
+    }
 }

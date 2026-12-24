@@ -99,3 +99,32 @@ test "the prompt says what Esc does, and that a question waits in a window too l
     st.overlay = .Help
     assert !frame_text(mut st, 80, 24).contains("esc to stop")
 }
+
+test "a question that has no room is announced, also over a draft" {
+    for (rows, cols) in [(4u16, 60u16), (5u16, 60u16), (4u16, 40u16)] {
+        let st = layout_state(false)
+        st.busy = true
+        ask_bash(mut st, "{\"command\":\"make test\"}")
+        let _ = st.input.paste("my draft")
+        let text = frame_text(mut st, cols, rows)
+        assert text.contains("my draft") && text.contains("question, esc for no")
+    }
+    let st = layout_state(false)
+    ask_bash(mut st, "{\"command\":\"make test\"}")
+    assert !frame_text(mut st, 80, 24).contains("question, esc")
+}
+
+test "a taller window never says less about a repository" {
+    let noted = false
+    for rows in 5..24u16 {
+        let st = layout_state(true)
+        let _ = handle_msg(mut st, .OpenTrustModal { hash: std.text.repeat("ab", 32), reason: "a new repository" })
+        st.trust_repo_root = "/work/demo"
+        let text = frame_text(mut st, 100, rows)
+        let note = text.contains("The hash covers")
+        assert note || !noted
+        assert note || !text.contains("Approval Required")
+        noted = noted || note
+    }
+    assert noted
+}

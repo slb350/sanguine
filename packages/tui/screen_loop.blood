@@ -59,11 +59,16 @@ priv fn finished_turns(rt: tui.Runtime<UiMsg>, mut st: AppState, size: terminal.
     std.text.join(take_unflushed_inline_turns(mut st).split("\n"), "\r\n")
 }
 
+/// Whether text waits to go to the scrollback, where its colors stay, until the terminal has said what goes with its background.
+priv fn waits_for_look(st: AppState) -> bool {
+    st.turn_ended && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() && !st.look_reported && !st.look_overdue
+}
+
 /// Draws a frame. Inline, what a finished turn added to the transcript goes above it, into the terminal's scrollback.
 priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastFrame, mut h: terminal.Host) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let above = ""
     let size = h.size()
-    let ended = std.mem.take(mut st.turn_ended) && !st.fullscreen && st.flushed_transcript_count < st.transcript.len()
+    let ended = !waits_for_look(st) && std.mem.take(mut st.turn_ended) && !st.fullscreen && st.flushed_transcript_count < st.transcript.len()
     let resized = !last.used.is_empty() && (size.ws_col != last.window.ws_col || size.ws_row != last.window.ws_row)
     if ended || resized {
         let (row, rows) = if size.ws_col < last.window.ws_col && wraps_on_resize(rt.caps.kind) {
@@ -129,7 +134,8 @@ priv fn handle_screen(
         let handled: u64 = 0
         let more = false
         st.now_ms = h.now() / NS_PER_MS
-        while !more && rx_ch.try_recv() is .Ok(msg) {
+        // A message could replace the text that waits.
+        while !more && !waits_for_look(st) && rx_ch.try_recv() is .Ok(msg) {
             if ends(mut rt, on(mut st, move msg)) { return .Quit }
             handled += 1
             // A turn that has ended goes to the scrollback before the next message can replace it.
@@ -141,6 +147,8 @@ priv fn handle_screen(
         if !st.look_reported && !st.look_overdue && h.now() >= give_up {
             st.look_overdue = true
             rt.mark_dirty()
+            // Messages may have waited for this.
+            more = true
         }
         // 0 is no deadline.
         let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }

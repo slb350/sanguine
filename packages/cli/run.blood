@@ -270,6 +270,13 @@ priv fn decide_interactive_trust(cwd: str, trust_flag: bool) -> TrustDecision ne
     TrustDecision { trusted: true, warning }
 }
 
+/// Whether there is a terminal to draw in. If not, says what works without one.
+priv fn has_terminal() -> bool needs { std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) { return true }
+    write_stderr("sanguine: this needs a terminal for its input and output; `sanguine -p \"...\"` answers a prompt without one")
+    false
+}
+
 priv fn run_interactive(fullscreen: bool, opts: RunOptions, place: RunPlace) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
@@ -289,6 +296,7 @@ priv fn run_interactive(fullscreen: bool, opts: RunOptions, place: RunPlace) -> 
     terminal.TermWakeCtlSys,
     terminal.TermWakeSys,
 } {
+    if !has_terminal() { return 1u8 }
     let loaded = try read_config_or_refuse()
     let start_cfg = match move loaded {
         .Ok(c) => move c

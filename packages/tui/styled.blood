@@ -103,13 +103,14 @@ priv fn tool_detail(tool: str, args_json: str) -> str {
         if value.is_empty() && tool == "find" && !path.is_empty() { value = "*" }
         if !value.is_empty() {
             let place = if (tool == "grep" || tool == "find") && !path.is_empty() { " in ${path}" } else { "" }
-            return spell_out_lines("${value}${place}")
+            return spell_out_lines("${value.trim_end()}${place}")
         }
     }
     spell_out_lines(args_json)
 }
 
 /// Where a unified diff is being read. The header of a hunk says how many lines it has, which tells a deleted `-- x` from the file header `--- x`.
+@derive(Copy)
 priv struct DiffReader {
     priv old_left: u64 = 0
     priv new_left: u64 = 0
@@ -135,10 +136,10 @@ priv fn diff_tint(mut d: DiffReader, line: str) -> Tint {
         .Highlight
     } else if !in_hunk && (line.starts_with("--- ") || line.starts_with("+++ ")) {
         .Muted
-    } else if line.starts_with("+") {
+    } else if in_hunk && line.starts_with("+") {
         d.new_left = d.new_left.saturating_sub(1)
         .Success
-    } else if line.starts_with("-") {
+    } else if in_hunk && line.starts_with("-") {
         d.old_left = d.old_left.saturating_sub(1)
         .Error
     } else {
@@ -331,35 +332,62 @@ priv fn line_spans(move pieces: Vec<Piece>) -> Vec<TextSpan> {
     if only_space { [] } else { spans }
 }
 
-/// Puts a backslash before every link definition that no link in `source` uses. The Markdown renderer drops definitions, and so would drop a line such as `[Answer]: 42`.
-priv fn keep_definitions(source: str) -> str {
-    if !source.contains("]:") { return source.clone() }
-    let code: Vec<md.Span> = []
-    md.parse_events(source, .Document, { batch, mut _scratch =>
+/// The addresses that the links and images of `source` have, once entities and backslashes are decoded. `blocks` gets the place of every block of text.
+priv fn link_addresses(source: str, mut blocks: Vec<md.Span>) -> Set<str> {
+    let found: Set<str> = Set.new()
+    md.parse_events(source, .Document, { batch, mut inlines =>
         for i in 0..batch.events.len {
-            if batch.events[i] is .Code { .. } { code.push(batch.sources[i]) }
-        }
-    })
-    let folded = std.text.ascii_lower_str(source)
-    let out = std.bytes.Bytes.with_capacity(source.len())
-    let at: u64 = 0
-    for line in source.split("\n") {
-        let indent = line.len() - line.trim_start().len()
-        let rest = line[indent..line.len()].clone()
-        let close: u64 = if rest.starts_with("[") { rest.find("]:") ?? 0 } else { 0 }
-        if close > 1 && !code.any({ c => at >= c.start && at < c.end }) {
-            let label = folded[at + indent..at + indent + close + 1].clone()
-            let uses = folded.split(label).len() - folded.split("${label}:").len()
-            if uses == 0 {
-                out.push_str(line[0..indent])
-                out.push_byte('\\')
-                out.push_str(rest)
-                out.push_byte('\n')
-                at += line.len() + 1
-                continue
+            match batch.events[i] {
+                .Para { text, .. } | .Heading { text, .. } | .Table { text, .. } => {
+                    blocks.push(batch.sources[i])
+                    inlines.parse(text.slice(batch.text), { part =>
+                        match part {
+                            .Link { dest, .. } | .Image { dest, .. } => { let _ = found.insert(std.text.from_utf8_lossy(dest)) }
+                            _ => {}
+                        }
+                    })
+                }
+                .Code { .. } | .Raw { .. } => blocks.push(batch.sources[i])
+                _ => {}
             }
         }
-        out.push_str(line)
+    })
+    found
+}
+
+/// Puts a backslash before every link definition whose address no link shows. The Markdown renderer drops definitions, and so would drop a line such as `[Answer]: 42`.
+priv fn keep_definitions(source: str) -> str {
+    if !source.contains("]:") { return source.clone() }
+    let blocks: Vec<md.Span> = []
+    let shown = link_addresses(source, mut blocks)
+    let out = std.bytes.Bytes.with_capacity(source.len())
+    let lines = source.split("\n")
+    let at: u64 = 0
+    let b: u64 = 0
+    let kept = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let open = line.find("[") ?? line.len()
+        while b < blocks.len() && blocks[b].end <= at + open { b += 1 }
+        let rest = line[open..line.len()]
+        let close = rest.find("]") ?? 0
+        // Definitions are the only text that the parser puts in no block.
+        let defines = close > 1 && rest[close..rest.len()].starts_with("]:") && (b == blocks.len() || at + open < blocks[b].start)
+        let unused = false
+        if defines {
+            let after = rest[close + 2..rest.len()].trim()
+            if after.is_empty() && i + 1 < lines.len() { after = lines[i + 1].trim() }
+            let address = after.split(" ")[0].clone()
+            if address.starts_with("<") && address.ends_with(">") { address = address[1..address.len() - 1].clone() }
+            let place: Vec<md.Span> = []
+            unused = !shown.contains(address) && link_addresses("[x](<${address}>)", mut place).is_disjoint(shown)
+            // In one paragraph with the text of the line before, this would not define anything.
+            if kept && !unused { out.push_byte('\n') }
+        }
+        kept = unused
+        out.push_str(line[0..open])
+        if unused { out.push_byte('\\') }
+        out.push_str(rest)
         out.push_byte('\n')
         at += line.len() + 1
     }

@@ -384,7 +384,7 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
     assert flushed.starts_with(seq) && flushed.contains("\u{1b}[K")
     assert flushed.contains("┃ ") && flushed.contains("first prompt") && !flushed.contains("[user]")
     assert flushed.contains("Checking file first.") && flushed.contains("All done!")
-    assert st.flushed_transcript_count == 4 && st.flushed_display_line_count == st.display_lines.len()
+    assert st.flushed_transcript_count == 4 && st.flushed_rows() == st.display_lines.len()
 
     // Inline draw_frame MUST NOT re-render already-flushed turns (no duplication below scrollback!)
     let app_inline = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 16u16)

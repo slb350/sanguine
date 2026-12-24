@@ -271,3 +271,21 @@ test "a definition that no link uses stays in the reply" {
     // Nothing is added to code.
     assert plain_rows(markdown("```\n[x]: 1\n```\n\n    [y]: 2", 60)) == ["  [x]: 1", "", "  [y]: 2"]
 }
+
+test "a definition that nothing shows stays, in quotes and lists too, and links go on working" {
+    for (source, shown) in [
+        ("- [Answer]: 42", "• [Answer]: 42"), ("> [Note]: remember", "│ [Note]: remember"), ("`argv[0]` holds:\n\n[0]: name", "argv[0] holds:\n\n[0]: name"),
+        ("[WARN]: timeout\n[WARN]: retry\n\nThe [WARN] lines", "[WARN]: retry\n\nThe WARN timeout lines"),
+        // One that is not used comes before one that is.
+        ("see [docs][2]\n\n[1]: https://a.example\n[2]: https://b.example", "see docs https://b.example\n\n[1]: https://a.example"),
+        ("[a]\n\n[a]: https://a.example/?x=1&amp;y=2", "a https://a.example/?x=1&y=2"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}
+
+test "nothing is added to code, and labels match as they do in Markdown" {
+    for (source, shown) in [
+        ("- a\n\n      [x]: 1", "• a\n    [x]: 1"), ("<pre>\n[x]: 1\n</pre>", "  <pre>\n  [x]: 1\n  </pre>"),
+        ("[the docs][Foo  Bar]\n\n[foo bar]: https://a.example", "the docs https://a.example"), ("[Übersicht]\n\n[übersicht]: https://a.example", "Übersicht https://a.example"),
+        ("[a]\n\n[a]:\nhttps://a.example", "a https://a.example"), ("[a]\n\n[a]: <https://a.example>", "a https://a.example"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}

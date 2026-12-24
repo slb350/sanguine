@@ -101,13 +101,17 @@ pub struct AppState {
     pub overlay: OverlayKind
     pub transcript: Vec<TranscriptItem>
     pub display_lines: Vec<StyledLine>
-    /// Where the rows of each item of `transcript` start in `display_lines`.
-    pub item_rows: Vec<u64> = []
+    /// Where the rows of each item of `transcript` are in `display_lines`.
+    pub item_rows: Vec<ItemRows> = []
+    /// How many of the first items still have the rows of an earlier layout.
+    pub old_items: u64 = 0
     /// The role of the last item that has lines on display.
     pub last_shown_role: str = ""
     /// The row at the top of the view in fullscreen, or none while the view follows the end.
     pub scroll_top: Option<u64> = .None
-    /// What the last frame showed of the transcript.
+    /// When a long item fills the view, how much of its text is above the view. It outlasts the rows, which start elsewhere at every width.
+    pub scroll_text: u64 = 0
+    /// What the last fullscreen frame showed of the transcript.
     pub view: TranscriptView = TranscriptView {}
     pub layout: TranscriptLayout = TranscriptLayout {}
     pub theme_config: sanguine.llm.ThemeConfig = sanguine.llm.ThemeConfig {}
@@ -141,7 +145,6 @@ pub struct AppState {
     /// Whether the transcript has all of a turn that ended after the last frame.
     pub turn_ended: bool = false
     pub flushed_transcript_count: u64 = 0
-    pub flushed_display_line_count: u64 = 0
     /// The rows of the last inline frame, which have to be erased when it ends.
     pub last_inline_rows: u16 = 16u16
     pub pending_quit: bool = false
@@ -205,7 +208,6 @@ pub fn AppState.new(
         model_picker_idx: 0,
         tree_picker_idx: 0,
         flushed_transcript_count: 0,
-        flushed_display_line_count: 0,
         last_inline_rows: 16u16,
         pending_quit: false,
         pending_unknown_slash: false,
@@ -266,7 +268,7 @@ pub fn AppState.clear_ext_modals(mut s: AppState) -> Vec<str> {
 }
 
 /// Moves the calls that are over to the transcript, up to the first that is still running, or all of them when `every`.
-priv fn AppState.end_calls(mut s: AppState, every: bool) {
+pub fn AppState.end_calls(mut s: AppState, every: bool) {
     let calls = std.mem.take(mut s.running)
     let waits = false
     for call in move calls {

@@ -197,6 +197,7 @@ test "Tab and Enter press an extension's button, but a paste goes to the prompt"
 test "startup warnings are in the scrollback before anything can replace them" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let st = layout_state(false)
+        st.look_reported = true
         st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], ["extension `a` is broken"])
         let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
         let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Tell { msgs: [.TranscriptReplaced { items: other }] }, .See { text: "in another branch" }, .Type { text: "\u{3}" }])?
@@ -252,7 +253,9 @@ test "a narrower window wraps the rows of the last frame, and all of them are er
 test "a turn that ends as the window changes is wrapped for the new one" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
         let words: UiMsg = .SystemLine { text: std.text.repeat("word ", 20) }
-        let (_, seen) = shown_on_pty(mut layout_state(false), [
+        let st = layout_state(false)
+        st.look_reported = true
+        let (_, seen) = shown_on_pty(mut st, [
             .See { text: "Ask" }, .Size { cols: 40, rows: 24, told: false }, .Tell { msgs: [words, .WorkerIdle] }, .See { text: "Ask" }, .Type { text: "\u{3}" },
         ])?
         let text = seen.split(ROWS_BLANKED)[1].split("\u{1b}[J")[0].clone()
@@ -301,5 +304,16 @@ test "what is erased at the end is what the terminal still holds, not the size o
         let full = layout_state(true)
         let (end, _) = shown_on_pty(mut full, [.See { text: "Ask" }, .Type { text: "\u{6}a" }])?
         assert end == .Switched && full.last_inline_rows == 0
+    }
+}
+
+test "what a resumed session starts with is written in the colors for the terminal's background" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], [])
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\" }, .See { text: "48;2;251;236;239" }, .Type { text: "x" }, .See { text: "x" }, .Type { text: "\u{3}" }])?
+        // Lines of the scrollback end like this, and rows of the region don't.
+        let kept: Vec<str> = [l.clone() for l in seen.split("\r\n") if l.contains("the last question") && l.ends_with("\u{1b}[K\u{1b}[0m")]
+        assert kept.len() == 1 && kept[0].split("\u{1b}[2K")[count_of(kept[0], "\u{1b}[2K")].contains("48;2;251;236;239")
     }
 }

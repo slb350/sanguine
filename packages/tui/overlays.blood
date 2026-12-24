@@ -23,6 +23,8 @@ priv struct Panel {
     priv question: bool = false
     /// Whether `lines` are only a note that the question does not fit.
     priv unreadable: bool = false
+    /// Whether something was left out that is not counted.
+    priv short: bool = false
     priv lines: Vec<StyledLine>
 }
 
@@ -39,7 +41,7 @@ priv fn open_panel(s: AppState, cols: u64, rows: u64) -> Option<Panel> {
     let narrow = cols < LEAST_QUESTION_COLS
     if framed >= LEAST_PANEL_LINES {
         let .Some(titled) = panel_with(s, cols, framed) else { return .None }
-        if titled.lines.len() <= framed && !(titled.question && narrow) { return .Some(move titled) }
+        if titled.lines.len() <= framed && !titled.short && !(titled.question && narrow) { return .Some(move titled) }
     }
     let .Some(p) = panel_with(s, cols, rows) else { return .None }
     p.title = ""
@@ -191,10 +193,9 @@ priv fn rewind_lines(s: AppState, cols: u64, rows: u64) -> Vec<StyledLine> {
     let room = std.num.max<u64>(rows.saturating_sub(note.len() + 1), 2)
     let diff: Vec<StyledLine> = []
     let reader = DiffReader {}
-    for line in s.rewind_diff_text.trim_end().split("\n") {
-        let text = sanitize_display_text(line)
-        let tint = diff_tint(mut reader, text)
-        diff.push(one_span(text, tint))
+    for line in spell_out_lines(s.rewind_diff_text.trim_end()).split("\n") {
+        let tint = diff_tint(mut reader, line)
+        diff.push(one_span(line, tint))
     }
     let entries = std.num.min<u64>(REWIND_ROWS, std.num.max<u64>(room.saturating_sub(diff.len()), room / 2))
     let out = picker_lines(s.checkpoint_rows.len(), s.rewind_picker_idx, entries, "(no checkpoints recorded)") { i =>
@@ -257,7 +258,7 @@ priv fn trust_panel(s: AppState, cols: u64, rows: u64) -> Panel {
     }
     let out: Vec<StyledLine> = []
     for line in lines { out.push(one_span(line, .Text)) }
-    Panel { key: "repo_trust", title: "Repository Trust Approval Required", question: true, lines: move out }
+    Panel { key: "repo_trust", title: "Repository Trust Approval Required", question: true, short: !with_note, lines: move out }
 }
 
 /// JSON with one space for every run of blanks between its tokens, so that they can't push the rest of it out of sight. Blanks in strings are part of what the tool gets.

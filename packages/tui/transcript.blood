@@ -25,6 +25,13 @@ pub struct TranscriptView {
     pub end_top: u64 = 0
 }
 
+/// Where the rows of an item start and end.
+@derive(Copy, Eq, Show)
+pub struct ItemRows {
+    pub start: u64
+    pub end: u64
+}
+
 /// What the title of a tool call says.
 @derive(Eq, Show)
 pub struct ToolTitle {
@@ -227,7 +234,8 @@ priv fn AppState.push_rows(mut s: AppState, i: u64) {
     let lines = transcript_lines(s.transcript[i], s.layout)
     let role = s.transcript[i].role.clone()
     if !lines.is_empty() && sets_apart(s, role) { s.display_lines.push(StyledLine { spans: [] }) }
-    s.item_rows.push(s.display_lines.len())
+    let start = s.display_lines.len()
+    s.item_rows.push(ItemRows { start, end: start + lines.len() })
     if lines.is_empty() { return }
     s.display_lines.append_move(move lines)
     s.last_shown_role = role
@@ -244,8 +252,13 @@ pub fn AppState.push_item(mut s: AppState, item: TranscriptItem) {
         })
         .None => .None
     }
-    // A diff says what was written to a file, so it shows what a terminal would hide.
-    let body = if tool is .None { sanitize_display_text(item.body).trim_end().clone() } else if is_diff(item.body.trim_start()) { spell_out_lines(item.body) } else { output_text(item.body) }
+    let body = match tool {
+        .None => sanitize_display_text(item.body).trim_end().clone()
+        // Only a command writes for a terminal.
+        .Some(t) if t.name == "bash" => output_text(item.body)
+        // A diff says what was written to a file, so it shows what a terminal would hide.
+        .Some(_) => if is_diff(item.body.trim_start()) { spell_out_lines(item.body) } else { sanitize_display_text(item.body) }
+    }
     s.transcript.push(TranscriptItem { role: item.role.clone(), body, tool })
     s.push_rows(s.transcript.len() - 1)
 }
@@ -255,18 +268,26 @@ pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
 }
 
 /// Marks everything so far as written to scrollback.
-pub fn AppState.mark_flushed(mut s: AppState) {
-    s.flushed_transcript_count = s.transcript.len()
-    s.flushed_display_line_count = s.display_lines.len()
-}
+pub fn AppState.mark_flushed(mut s: AppState) { s.flushed_transcript_count = s.transcript.len() }
+
+/// How many of the rows are of items that the scrollback has.
+pub fn AppState.flushed_rows(s: AppState) -> u64 { if s.flushed_transcript_count > 0 { s.item_rows[s.flushed_transcript_count - 1].end } else { 0 } }
+
+priv const RESUMED: str = "resumed a session; Ctrl+F shows what came before"
 
 /// What there is to see at the start: the session that is resumed, and then every startup warning.
 pub fn AppState.open_transcript(mut s: AppState, move items: Vec<TranscriptItem>, warnings: [str]) {
     s.replace_transcript(move items)
-    if s.flushed_transcript_count > 0 && !s.fullscreen { s.notify("resumed a session; Ctrl+F shows what came before") }
+    if s.flushed_transcript_count > 0 && !s.fullscreen { s.notify(RESUMED) }
     for w in warnings { s.push_transcript_line("warning", w) }
     // Inline, all of that goes to the scrollback with the first frame.
     s.turn_ended = true
+}
+
+/// Goes from inline to fullscreen or back.
+pub fn AppState.switch_screen(mut s: AppState) {
+    s.fullscreen = !s.fullscreen
+    if s.status_notice == RESUMED { s.status_notice = "" }
 }
 
 /// Shows another conversation. Inline it starts with its last exchange, which says where the user is now.
@@ -274,6 +295,7 @@ pub fn AppState.replace_transcript(mut s: AppState, move items: Vec<TranscriptIt
     s.transcript.clear()
     s.display_lines.clear()
     s.item_rows.clear()
+    s.old_items = 0
     s.scroll_top = .None
     let last: u64 = 0
     for i in 0..items.len() {
@@ -293,31 +315,104 @@ pub fn AppState.set_layout(mut s: AppState, layout: TranscriptLayout) {
     s.lay_out_again()
 }
 
+/// How much text is in `lines`, without blanks and rules, which depend on the width.
+priv fn text_in(lines: [StyledLine]) -> u64 {
+    let n: u64 = 0
+    for line in lines {
+        for span in line.spans {
+            if span.tint != .Faint { n += span.text.len() - std.bytes.count_byte(span.text, ' ') }
+        }
+    }
+    n
+}
+
+/// The row of `lines` with the text that comes after the first `passed` bytes of it, or else the last one.
+priv fn row_after(lines: [StyledLine], passed: u64) -> u64 {
+    let left = passed
+    for i in 0..lines.len {
+        let here = text_in(lines[i..i + 1])
+        if left < here { return i }
+        left -= here
+    }
+    lines.len.saturating_sub(1)
+}
+
+/// Lays out the items from `first` up to `end`, after the rows of those before them. Later items lose their rows.
+priv fn AppState.lay_out_items(mut s: AppState, first: u64, end: u64) {
+    s.display_lines.truncate(if first > 0 { s.item_rows[first - 1].end } else { 0 })
+    s.item_rows.truncate(first)
+    let shown = first
+    while shown > 0 && s.item_rows[shown - 1].start == s.item_rows[shown - 1].end { shown -= 1 }
+    if shown > 0 { s.last_shown_role = s.transcript[shown - 1].role.clone() }
+    for i in first..end { s.push_rows(i) }
+}
+
+/// Lays out the last of the items that have the rows of another layout. What is below it stays where it is in the view.
+priv fn lay_out_older(mut s: AppState) {
+    let i = s.old_items - 1
+    let was = s.item_rows[i]
+    let below: Vec<StyledLine> = []
+    while s.display_lines.len() > was.end {
+        if s.display_lines.try_pop() is .Some(line) { below.push(move line) }
+    }
+    below.reverse()
+    let later = s.item_rows.view_of()[i + 1..s.item_rows.len()].to_vec()
+    let role = s.last_shown_role.clone()
+    s.lay_out_items(i, i + 1)
+    if !below.is_empty() { s.last_shown_role = role }
+    let now = s.display_lines.len()
+    s.display_lines.append_move(move below)
+    for r in later { s.item_rows.push(ItemRows { start: r.start + now - was.end, end: r.end + now - was.end }) }
+    if s.scroll_top is .Some(top) && top > was.start { s.scroll_top = .Some((top + now).saturating_sub(was.end)) }
+    if s.view.top > was.start { s.view.top = (s.view.top + now).saturating_sub(was.end) }
+    s.view.end_top = (s.view.end_top + now).saturating_sub(was.end)
+    s.old_items = i
+}
+
+/// Lays out what is below the top of the view, or what the scrollback does not have yet. The rest keeps its rows until it is about to show: a long session takes too long to lay out for every width of a window that is dragged.
 priv fn AppState.lay_out_again(mut s: AppState) {
-    let old = std.mem.take(mut s.item_rows)
-    s.display_lines.clear()
-    s.flushed_display_line_count = 0
-    for i in 0..s.transcript.len() {
-        s.push_rows(i)
-        if i + 1 == s.flushed_transcript_count { s.flushed_display_line_count = s.display_lines.len() }
+    let all = s.transcript.len()
+    let first = if s.layout.fullscreen { all } else { s.flushed_transcript_count }
+    let .Some(top) = s.scroll_top else {
+        s.lay_out_items(first, all)
+        s.old_items = first
+        return
     }
-    let .Some(top) = s.scroll_top else { return }
-    // The first item that starts in the view keeps its place, or else the one that fills it.
+    // The reply in progress is one more item, behind the blank row that sets it apart.
+    let gap: u64 = if sets_apart(s, "assistant") { 1 } else { 0 }
+    let starts: Vec<u64> = [r.start for r in s.item_rows]
+    starts.push(s.display_lines.len() + gap)
+    // The first item that starts in the view keeps its place, or else the text at the top of the view does.
     let kept: u64 = 0
-    for i in 0..old.len() {
-        if old[i] >= top + s.view.rows { break }
+    for i in 0..starts.len() {
+        if starts[i] >= top + s.view.rows { break }
         kept = i
-        if old[i] >= top { break }
+        if starts[i] >= top { break }
     }
-    if kept >= s.item_rows.len() { return }
-    let at = s.item_rows[kept]
-    let end = if kept + 1 < s.item_rows.len() { s.item_rows[kept + 1] } else { s.display_lines.len() }
-    s.scroll_top = .Some(if old[kept] >= top { at.saturating_sub(old[kept] - top) } else { std.num.min<u64>(at + top - old[kept], std.num.max<u64>(end, at + 1) - 1) })
+    let at = starts[kept]
+    let was: Vec<StyledLine> = if kept == all { std.mem.take(mut s.live.rows) } else { [s.display_lines[i].clone() for i in at..s.item_rows[kept].end] }
+    first = std.num.min<u64>(first, kept)
+    s.lay_out_items(first, all)
+    s.old_items = first
+    s.live.laid_out = .None
+    s.live.lay_out(s.layout)
+    let start = if kept == all { s.display_lines.len() + gap } else { s.item_rows[kept].start }
+    if at >= top {
+        s.scroll_top = .Some(start.saturating_sub(at - top))
+        return
+    }
+    let passed = std.num.min<u64>(top - at, was.len())
+    let above = text_in(was.view_of()[0..passed])
+    // The next change of width starts from the same text, although the row that has it begins earlier.
+    if s.scroll_text < above || s.scroll_text >= text_in(was.view_of()[0..std.num.min<u64>(passed + 1, was.len())]) { s.scroll_text = above }
+    s.scroll_top = .Some(start + row_after(if kept == all { s.live.rows.view_of() } else { s.display_lines.view_of()[start..s.item_rows[kept].end] }, s.scroll_text))
 }
 
 /// Scrolls by half a view. At the end, the view follows what comes.
 pub fn AppState.page(mut s: AppState, up: bool) {
     let step = s.view.rows / 2 + 1
+    // What comes into view needs the rows of this layout first.
+    while up && s.old_items > 0 && s.item_rows[s.old_items - 1].end + step > s.view.top { lay_out_older(mut s) }
     s.view.top = std.num.min<u64>(if up { s.view.top.saturating_sub(step) } else { s.view.top + step }, s.view.end_top)
     s.scroll_top = if s.view.top == s.view.end_top { .None } else { .Some(s.view.top) }
 }
@@ -328,8 +423,9 @@ pub fn AppState.drop_unread_prompt(mut s: AppState) {
     while i > s.flushed_transcript_count {
         i -= 1
         if s.transcript[i].role == "user" {
-            let _ = (try s.transcript.remove(i)).ok()
-            s.lay_out_again()
+            let _ = s.transcript.try_remove(i)
+            s.lay_out_items(i, s.transcript.len())
+            s.old_items = std.num.min<u64>(s.old_items, i)
             return
         }
     }

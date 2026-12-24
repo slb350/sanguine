@@ -1,0 +1,71 @@
+namespace sanguine.tui
+
+test "only a command's output is cleaned as a terminal would" {
+    for (name, all) in [("read", true), ("grep", true), ("mcp__files__cat", true), ("bash", false)] {
+        let st = layout_state(true)
+        st.layout.unfolded = true
+        st.push_item(tool_item(name, "x", "first\rsecond \u{1b}]0;third\u{7}."))
+        let text = std.text.join(plain_rows(st.display_lines), "\n")
+        assert text.contains("second") && text.contains("first") == all && text.contains("third") == all
+    }
+}
+
+test "what a command prints after a diff is output like any other" {
+    let st = layout_state(true)
+    st.push_item(tool_item("bash", "git diff; npm test", "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n\u{1b}[32m✓ 12 passed\u{1b}[0m\n10%\r100%\n- buy milk\n"))
+    let rows = plain_rows(st.display_lines)
+    let n = rows.len()
+    assert rows[n - 3] == "  ✓ 12 passed" && rows[n - 2] == "  100%" && rows[n - 1] == "  - buy milk"
+    assert st.display_lines[n - 1].spans[1].tint == .Muted && st.display_lines[n - 5].spans[1].tint == .Error
+}
+
+test "a command's output shows what its last writes left on each line" {
+    for (raw, shown) in [
+        ("50% done${std.text.repeat("\u{8}", 8)}100% done${std.text.repeat("\u{8}", 9)}", "100% done"),
+        ("Loading \u{1f30d}\u{8}\u{8}\u{1f30e}\u{8}\u{8}\u{1f30f}\u{8}\u{8}ok", "Loading ok"), ("Progress 100%\u{8}\u{8}\u{8}\u{8}", "Progress 100%"),
+        ("Installing... done\r\u{1b}[?25h", "Installing... done"), ("[ ] compile step one\r[x", "[x] compile step one"), ("cafe\u{301}\u{8}é", "café"),
+        ("5%\r\u{1b}[32m50%\u{1b}[0m\r100%", "100%"), ("a日b\r\u{1b}[1Cx", "ax b"), ("a\tb\r\u{1b}[31mc\u{1b}[0m", "c    b"),
+        ("x\u{85}y\rz", "z\u{fffd}y"), ("a\u{1b}]0;b", "a\u{fffd}]0;b"),
+    ] { assert output_text(raw) == shown }
+}
+
+test "codes that move the cursor or erase a line are applied to a command's output" {
+    for (raw, shown) in [
+        ("- Loading\u{1b}[1G\u{1b}[2K\\ Loading\u{1b}[1G\u{1b}[2Kdone", "done"), ("⠙\u{1b}[1G\u{1b}[0K⠹\u{1b}[1G\u{1b}[0K\r\nadded 1 package\r\n⠸\u{1b}[1G\u{1b}[0Knotice", "\nadded 1 package\nnotice"),
+        ("abcdef\u{1b}[3D\u{1b}[K", "abc"), ("abc\u{1b}[1K", ""), ("ab\u{1b}[10Gc", "ab       c"),
+        // Nothing makes a line longer than its window but text.
+        ("a\u{1b}[4000000000Gb", "a${std.text.repeat(" ", 118)}b"),
+    ] { assert output_text(raw) == shown }
+}
+
+test "a line break at the end of a command is not part of its title" {
+    let detail = tool_detail("bash", "{\"command\":\"make\\n\"}")
+    assert rows_of(tool_item("bash", detail, "ok")) == ["✓ $ make", "  ok"]
+    assert rows_of(tool_item("bash", detail, "ok"), TranscriptLayout { unfolded: true }) == ["✓ $ make", "  ok"]
+}
+
+test "a joiner that belongs to the text stays as it is, and any other is written out" {
+    for text in ["می\u{200c}خواهم", "\u{1f469}\u{200d}\u{1f4bb}", "\u{1f468}\u{1f3fd}\u{200d}\u{2695}\u{fe0f}", "क्\u{200d}ष"] { assert spell_out(text) == text }
+    assert spell_out("ad\u{200d}min") == "ad\\u{200d}min" && spell_out("\u{200c}خ") == "\\u{200c}خ" && spell_out("م\u{200c}") == "م\\u{200c}" && spell_out("日\u{200b}本") == "日\\u{200b}本"
+}
+
+test "inline, a row that was cut to fit the window stays one row" {
+    let st = layout_state(false)
+    st.busy = true
+    let long = std.text.repeat("abcdefghij", 12)
+    st.apply_agent_event(.ToolCallStart { id: "a", name: "bash", args_json: "{\"command\":\"echo ${long}\"}" })
+    st.apply_agent_event(.ToolOutputDelta { id: "a", chunk: long })
+    st.apply_agent_event(.ToolCallEnd { id: "a", name: "bash", is_error: false, diff_preview: .None })
+    let text = frame_text(mut st, 80, 16)
+    assert st.display_lines.len() == 2
+    for row in plain_rows(st.display_lines) { assert text.contains(row) }
+}
+
+test "the preview of a rewind has one row for each line, whatever ends it" {
+    let st = layout_state(true)
+    st.checkpoint_rows = [CheckpointRow { entry_id: "e", before_id: "b", oid: "nogit:1", note: "hi" }]
+    st.rewind_diff_text = "--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n one\r\n-TWO\r\n+two\r\n"
+    let rows = plain_rows(rewind_lines(st, 77, 23))
+    assert rows.contains("-TWO") && rows.contains("+two")
+    for row in rows { assert !row.contains("\n") }
+}
