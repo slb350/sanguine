@@ -30,4 +30,5 @@ python3 scripts/bundle_docs.py   # after editing docs/architecture.md, docs/exte
 - `ToolResult.diff` and `ToolResult.ran_args` are for display. Never send them to a model.
 - `blood check` doesn't lower code; run `blood test` before calling a change done.
 - Never set artificial per-request `max_tokens` caps; never log or `Show` raw API keys.
+- Milestone 3.5 replaces `packages/curl`, the checkpoint engine in `packages/tools` and the OAuth code with the libraries in `docs/libraries.md`. Until then, fix bugs in that code of Sanguine's, but build nothing new in it.
 - Run both a `gemini-4-neon-xhigh` review (through the `agy` CLI) and an `anthropic/claude-opus-5-6:xhigh` review before committing and pushing any milestone.
