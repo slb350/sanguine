@@ -9,18 +9,31 @@ priv enum AtTerminal {
     See { text: str }
     /// So that what comes next is not read together with what came before.
     Pause { ms: u64 }
+    /// Until the program has written nothing for this long.
+    Quiet { ms: u64 }
     /// The window gets this many columns and rows, and the program is told so or has to look.
     Size { cols: u16, rows: u16, told: bool = true }
-    /// From here on, this is what the terminal answers when it is asked for the size of its window. `before` arrives together with it.
-    Answer { cols: u16, rows: u16, before: str = "" }
+    /// From here on, this is what the terminal answers when it is asked for the size of its window, after so many milliseconds. `before` arrives together with it.
+    Answer { cols: u16, rows: u16, before: str = "", after_ms: u64 = 0 }
+    /// Types a letter again and again until the program has written this since the step before, or for so long.
+    TypeUntil { text: str, ms: u64 }
 }
 
 /// How blanking the sixteen rows of the region ends.
 priv const ROWS_BLANKED: str = "\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}8"
 /// The terminal says that its background is dark. If it says nothing for a while, there is a frame that a test may not expect.
 priv const DARK: str = "\u{1b}[?997;1n"
-/// How long the program gets to do what a step waits for.
+/// What the line above the prompt always has some of.
+priv const WAVE: str = "▁"
+/// How long a step waits for the program.
 priv const PATIENCE_NS: u64 = 5_000_000_000
+/// What a `.Quiet` step adds to what the program wrote when it was never quiet that long.
+priv const NEVER_QUIET: str = "[the program was never quiet]"
+
+/// How long this process has kept a processor busy.
+priv fn cpu_ns() -> u64 needs { std.os.Libc } {
+    provide { std.sys.HostTelemetry.Live } { std.sys.HostTelemetry.sample().proc_cpu_ns }
+}
 
 /// A terminal of 80 by 24: the user's end, then the program's.
 priv fn open_pty() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
@@ -53,13 +66,16 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
     let chunk: [u8; 4096] = [0u8; 4096]
     let at: u64 = 0
     let from: u64 = 0
-    let give_up = std.sys.Clock.now() + PATIENCE_NS
     let since = std.sys.Clock.now()
+    let wrote_at = since
     let answer = ""
+    let answer_after: u64 = 0
+    let typed_at = since
     let asked: u64 = 0
     while !done.is_cancelled() {
         // Set before the next question is read, or the program would wait for an answer in vain and not ask again.
-        while at < steps.len() && steps[at] is .Answer { cols, rows, before } {
+        while at < steps.len() && steps[at] is .Answer { cols, rows, before, after_ms } {
+            answer_after = after_ms
             answer = "${before}\u{1b}[8;${rows};${cols}t"
             at += 1
         }
@@ -67,25 +83,35 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
             let n: i64 = (try std.os.Libc.read(user, mut chunk)).ok() ?? 0i64
             if n <= 0 { break }
             seen.push_bytes(chunk[0..n.to_u64()])
+            wrote_at = std.sys.Clock.now()
             let questions = count_of(std.text.from_utf8_lossy(seen.view_of()), "\u{1b}[18t")
+            if asked < questions && answer_after > 0 { std.time.sleep(std.time.millis(answer_after.to_i64())) }
             if !answer.is_empty() { for _ in asked..questions { let _ = try std.os.Libc.write(user, std.bytes.of_str(answer).view_of()) } }
             asked = questions
         }
         if at == steps.len() { continue }
+        let now = std.sys.Clock.now()
         let waits = match steps[at] {
             .See { text } => !std.text.from_utf8_lossy(seen.view_of()[from..seen.len()]).contains(text)
-            .Pause { ms } => std.sys.Clock.now() < since + ms * 1_000_000
+            .Pause { ms } => now < since + ms * 1_000_000
+            .Quiet { ms } => now < std.num.max<u64>(wrote_at, since) + ms * 1_000_000
+            .TypeUntil { text, ms } => now < since + ms * 1_000_000 && !std.text.from_utf8_lossy(seen.view_of()[from..seen.len()]).contains(text)
             _ => false
         }
+        if waits && steps[at] is .TypeUntil { .. } && now >= typed_at + 20_000_000 {
+            let _ = try std.os.Libc.write(user, b"a")
+            typed_at = now
+        }
         // Whatever a step waited for in vain, the test finds missing at the end.
-        if waits && std.sys.Clock.now() < give_up { continue }
+        if waits && now < since + PATIENCE_NS { continue }
         match steps[at] {
             .Type { text } => { let _ = try std.os.Libc.write(user, std.bytes.of_str(text).view_of()) }
             .Tell { msgs } => {
                 for msg in msgs { let _ = ui.send(msg.clone()) }
                 waker.wake()
             }
-            .See { .. } | .Pause { .. } | .Answer { .. } => {}
+            .Quiet { .. } => if waits { seen.push_str(NEVER_QUIET) }
+            .See { .. } | .Pause { .. } | .Answer { .. } | .TypeUntil { .. } => {}
             .Size { cols, rows, told } => {
                 let _ = try set_size(user, cols, rows)
                 if told { let _ = try std.os.Libc.write(user, std.bytes.of_str("\u{1b}[48;${rows};${cols};0;0t").view_of()) }
@@ -94,6 +120,12 @@ priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, w
         from = seen.len()
         since = std.sys.Clock.now()
         at += 1
+    }
+    // What the program wrote last can still be waiting here.
+    while std.os.term_poll(user, std.os.POLLIN, 0) == 1 {
+        let n: i64 = (try std.os.Libc.read(user, mut chunk)).ok() ?? 0i64
+        if n <= 0 { break }
+        seen.push_bytes(chunk[0..n.to_u64()])
     }
     std.text.from_utf8_lossy(seen.view_of())
 }
@@ -164,6 +196,72 @@ test "a finished turn goes above the region once, and the region starts over bel
         }
         assert st.flushed_transcript_count == 2
     }
+}
+
+test "a busy screen moves on without any input" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for fullscreen in [false, true] {
+            let st = layout_state(fullscreen)
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: DARK }, .Pause { ms: 100 }, .Tell { msgs: [.WorkerBusy {}] }, .See { text: WAVE }, .Type { text: "\u{3}\u{3}" }])?
+            assert seen.contains(WAVE)
+        }
+        // An idle screen writes nothing in that time.
+        for fullscreen in [false, true] {
+            let st = layout_state(fullscreen)
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: DARK }, .Pause { ms: 100 }, .Quiet { ms: 600 }, .Type { text: "\u{3}" }])?
+            assert (fullscreen, seen.contains(NEVER_QUIET)) == (fullscreen, false)
+        }
+    }
+}
+
+test "the program grows quiet after a turn, and while a question waits" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let asks: UiMsg = .RequestApproval { id: 1, tool_name: "bash", args_json: "{}" }
+        for (msg, shows) in [(UiMsg.WorkerIdle {}, "Ask"), (asks, "Approval Required")] {
+            let st = layout_state(false)
+            let (_, seen) = shown_on_pty(mut st, [
+                .See { text: "Ask" }, .Type { text: DARK }, .Pause { ms: 100 }, .Tell { msgs: [.WorkerBusy {}] }, .See { text: WAVE },
+                .Tell { msgs: [msg.clone()] }, .See { text: shows.clone() }, .Quiet { ms: 600 }, .Type { text: "\u{3}" },
+            ])?
+            let since_wave = seen.split(WAVE)[1..]
+            assert since_wave.any({ part => part.contains(shows) }) && !seen.contains(NEVER_QUIET)
+        }
+    }
+}
+
+test "a busy inline screen is quiet on xterm, an unknown terminal and a tmux that doesn't answer" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // Fullscreen, there is no scrollback to read, and tmux is not asked.
+        for (program, fullscreen) in [("xterm", false), ("other", false), ("tmux", false), ("xterm", true), ("tmux", true)] {
+            let st = layout_state(fullscreen)
+            st.busy = true
+            let steps: Vec<AtTerminal> = [.See { text: "Steer" }, .Type { text: DARK }, .Pause { ms: 100 }]
+            steps.push(if fullscreen { .See { text: WAVE } } else { .Quiet { ms: 600 } })
+            steps.push(.Type { text: "\u{3}\u{3}" })
+            let (_, seen) = shown_on_pty(mut st, steps, program)?
+            assert (program.clone(), seen.contains(WAVE), seen.contains(NEVER_QUIET)) == (program.clone(), fullscreen, false)
+        }
+    }
+}
+
+test "a switch to fullscreen that waits for the end of a paste draws nothing and doesn't spin" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.busy = true
+        let before = cpu_ns()
+        let (end, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Type { text: DARK }, .Type { text: "\u{6}\u{1b}[200~one\r" }, .Quiet { ms: 1_000 }, .Type { text: "two\rthree\u{1b}[201~" }])?
+        // It takes about 4 ms, and more than 100 if the loop spins for that second.
+        assert cpu_ns() - before < 50_000_000
+        assert end == .Switched && st.fullscreen
+        // Nothing of the fullscreen that is about to come is drawn while the paste goes on.
+        assert !seen.contains("ctrl+f inline") && !seen.contains(NEVER_QUIET)
+        assert with_pastes(st, st.input.text()) == "one\ntwo\nthree"
+    }
+}
+
+test "0 is no deadline, so the other one counts" {
+    assert (sooner(0, 0), sooner(5, 0), sooner(0, 5)) == (0, 5, 5)
+    assert (sooner(3, 5), sooner(5, 3)) == (3, 3)
 }
 
 test "keys that come together with Ctrl+F are kept" {

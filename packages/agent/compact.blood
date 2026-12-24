@@ -133,7 +133,7 @@ priv fn maybe_auto_compact(
         return
     }
     let entry_pct = if in_tool_loop { sess.compaction.tier1_pct } else { sess.compaction.tier0_pct }
-    if (cur_tokens * 100u64) / n_ctx < entry_pct {
+    if sanguine.compaction.pct_used(cur_tokens, n_ctx) < entry_pct {
         return
     }
 

@@ -13,6 +13,8 @@ Look:
 - Sanguine is crimson: `crimson` on a dark terminal, `crimson-light` on a light one, and `neutral` for the colors it had before. `[theme]` in `config.toml` sets the preset and any of 12 colors, and `/theme` switches for the run.
 - Prompts are tinted blocks. Replies keep their Markdown styling, and tables fit the window. Each tool call is a title line with the first five lines of its output under it, or the last five for `bash`. An edit shows a colored diff, and a file that was read only its number of lines. `Ctrl+O` shows the rest; inline, turns that have ended stay as they are.
 - Mode, model and thinking level are in the prompt panel, whose bar has the color of the mode. The folder, status widgets and the use of the context window are in a footer. The top bar is gone.
+- While Sanguine works, a slow wave flows along the top of the prompt. It lies flat while an approval question waits. `animations = false` under `[theme]` stops all motion. Nothing moves with 16 colors or fewer, nor inline in xterm, rxvt, unknown terminals or a slow tmux.
+- In windows of 70 columns or more, the footer has a gauge for the use of the context window.
 - Text wraps to the window, and a long prompt scrolls to where you type.
 - Inline scrollback has the colors of the screen, except that plain text keeps the terminal's own color unless `text` is set.
 - A notice has the color of its level, so failures stand out, those of extensions included.
@@ -46,6 +48,10 @@ Fixed:
 - An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
 - Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
 - Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay, and so may a piece of the frame when the width changes several times in a moment.
+- The status line said `working` while an approval question waited for the user.
+- An answer from tmux that was late and came in two pieces was typed into the prompt, and Sanguine never asked for the size of the window again.
+- A provider that reported an absurd number of tokens could end Sanguine.
+- In Rex, a syllable of Hindi, Tamil or Thai counted as one column where the terminal takes two, so rows with such text ran over the edge.
 - Quitting during a reply keeps what there is of it in the terminal, and names the prompts that no turn has taken.
 - A line that Markdown takes for a link definition, such as `[Answer]: 42`, was missing from replies.
 - Without a terminal, `sanguine` exited with 1 and no message. It now says that it needs one.

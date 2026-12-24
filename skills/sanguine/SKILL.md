@@ -79,6 +79,7 @@ Set these in `~/.sanguine/config.toml`; they apply the next time Sanguine starts
 [theme]
 preset = "auto"        # auto (follows the terminal), crimson, crimson-light, neutral
 accent = "#ff3355"     # any of the keys below, as #rrggbb or #rgb
+animations = true      # false stops the wave above the prompt and the gauge's swing
 ```
 Keys: `background`, `surface`, `selected`, `text`, `muted`, `faint`, `accent`, `highlight`, `success`, `warning`, `error`, `border`. An unknown key or a wrong value, here or anywhere else in the file, stops Sanguine from starting, with a message that says where it is. A `decision_model` that doesn't exist only gives a warning. `sanguine doctor` reports either with exit code 1.
 

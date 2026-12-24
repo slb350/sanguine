@@ -9,6 +9,14 @@ priv const NS_PER_MS: u64 = 1_000_000
 priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
 /// How long tmux gets to say how large the window is, which takes it about 0.1 ms. A terminal that only seems to be tmux may never say it.
 priv const ANSWER_WAIT_NS: u64 = 100_000_000
+/// How long the rest of an answer that comes in two pieces may take.
+priv const ANSWER_REST_NS: u64 = 500_000_000
+/// An answer that takes longer is slow. On the same machine, tmux takes that long only now and then, and at the other end of a slow connection every time.
+priv const QUICK_ANSWER_NS: u64 = 25_000_000
+/// A key that is pressed while a frame waits for the answer waits as well. So after this many slow answers in a row nothing moves by itself.
+priv const SLOW_ANSWERS: u64 = 3
+/// And then this many in a row have to be quick before anything does again.
+priv const QUICK_ANSWERS: u64 = 10
 /// How long a new size has to hold before the rows of the frame are counted as wrapped for it, and how long to wait for that at most.
 priv const SETTLE_NS: u64 = 40_000_000
 priv const SETTLE_LIMIT_NS: u64 = 160_000_000
@@ -18,9 +26,12 @@ priv const DOUBT_NS: u64 = 100_000_000
 priv const PASTE_WAIT_NS: u64 = 30_000_000_000
 
 /// How many columns at the right stay free while the window may still be getting narrower. What ends that far from the edge doesn't wrap at the next step.
-priv const SPARE_COLUMNS: u16 = 10
+priv const SPARE_COLUMNS: u64 = 10
 /// How long after a change of the width that is. tmux passes on a new size every 250 ms at most.
 priv const SPARE_NS: u64 = 500_000_000
+
+/// How many of `cols` columns are left without the spare ones. In a narrow window only a quarter stays free.
+priv fn without_spare(cols: u64) -> u64 { cols - std.num.min<u64>(SPARE_COLUMNS, cols / 4) }
 
 /// Why a screen ended.
 @derive(Copy, Eq, Show)
@@ -78,6 +89,12 @@ priv fn when_narrower(caps: terminal.Caps) -> WhenNarrower {
     }
 }
 
+/// Whether the terminal goes to the bottom of its scrollback at any output, so that nobody could read there while something moves. xterm and rxvt do, and the same is assumed of a terminal that is not known.
+priv fn jumps_at_output(caps: terminal.Caps) -> bool {
+    // GNU screen and tmux have a scrollback of their own.
+    !caps.in_screen && !(caps.mux is .Tmux) && caps.kind is .Unknown | .XTerm | .Rxvt
+}
+
 /// The inline frame that is in the terminal: the window it was drawn for, and how many columns of each row count when the terminal wraps it.
 priv struct LastFrame {
     priv window: terminal.Winsize
@@ -90,6 +107,10 @@ priv struct LastFrame {
     priv in_doubt: bool = false
     /// Whether tmux has not answered when it was asked for the size of the window.
     priv unanswered: bool = false
+    /// How many of its answers have been slow in a row.
+    priv late: u64 = 0
+    /// How many quick answers it takes until tmux counts as quick again, or 0 while it does.
+    priv slow: u64 = 0
 }
 
 /// Whether the window has another size by now.
@@ -103,6 +124,31 @@ priv fn LastFrame.note_height(mut f: LastFrame, size: terminal.Winsize) {
 
 /// Whether the window got another width in the last `ns`.
 priv fn LastFrame.changed_within(f: LastFrame, ns: u64, now: u64) -> bool { f.changed_at > 0 && now < f.changed_at + ns }
+
+/// Whether `input` can be the beginning of tmux's answer. Esc and Alt+[ can be as well, but they are keys, and the next letter would become a part of them.
+priv fn begins_answer(input: [u8]) -> bool {
+    let start = b"\x1b[8;"
+    let n = std.num.min<u64>(input.len(), start.len())
+    n > 2 && std.bytes.starts_with(start, input[0..n]) && input[n..].to_vec().all({ b => b == ';' || (b >= '0' && b <= '9') })
+}
+
+/// Notes that tmux has answered after all. Unless it is slow, it is asked again at once, so that what moves goes on.
+priv fn note_late_answer(mut rt: tui.Runtime<UiMsg>, mut last: LastFrame) {
+    last.unanswered = false
+    if last.slow == 0 { rt.mark_dirty() }
+}
+
+/// Notes that tmux has answered `after` so many nanoseconds, or not in time.
+priv fn note_answer(mut f: LastFrame, after: Option<u64>) {
+    f.unanswered = after is .None
+    if after is .Some(ns) && ns <= QUICK_ANSWER_NS {
+        f.late = 0
+        f.slow = f.slow.saturating_sub(1)
+    } else {
+        f.late += 1
+        if f.slow > 0 || f.late >= SLOW_ANSWERS { f.slow = QUICK_ANSWERS }
+    }
+}
 
 /// Notes that the window has `size` at the time `now`. If it has `moved` since the frame was drawn and the size is still the same, it had another one in between, and the terminal has wrapped the frame for that.
 priv fn note_size(mut f: LastFrame, size: terminal.Winsize, moved: bool, how: WhenNarrower, now: u64) {
@@ -294,11 +340,15 @@ priv fn window_size(
     let how = when_narrower(rt.caps)
     if how is .Wrap | .WrapWithCursor | .PushCursor { return settled_size(mut rt, mut last, mut h, wch, mut scratch) }
     if last.unanswered || how != .WrapWritten || !h.write("\u{1b}[18t") { return h.size() }
-    let give_up = h.now() + ANSWER_WAIT_NS
+    let asked_at = h.now()
+    let give_up = asked_at + ANSWER_WAIT_NS
     while h.now() < give_up && rt.poll_host(mut h, wch, give_up, mut scratch) >= 0 {
-        if take_answer(mut rt) is .Some(size) { return size }
+        if take_answer(mut rt) is .Some(size) {
+            note_answer(mut last, .Some(h.now() - asked_at))
+            return size
+        }
     }
-    last.unanswered = true
+    note_answer(mut last, .None)
     h.size()
 }
 
@@ -312,7 +362,9 @@ priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastF
     let moved = rt.enc.area > 0 && !last.used.is_empty()
     note_size(mut last, size, moved, how, h.now())
     let sparing = last.changed_within(SPARE_NS, h.now())
-    let cols = if sparing { size.ws_col - std.num.min<u16>(SPARE_COLUMNS, size.ws_col / 4) } else { size.ws_col }
+    // While the window may still be getting narrower, the line above the prompt would wrap again at every step.
+    st.liquid.still = !st.fullscreen && (sparing || last.unanswered || last.slow > 0 || jumps_at_output(rt.caps))
+    let cols = if sparing { without_spare(size.ws_col.to_u64()).to_u16() } else { size.ws_col }
     if ended || moved || last.is_stale(size) || (last.changed_at > 0 && cols != rt.cols) {
         above = "${leave_frame(rt, last, size)}${if ended { finished_turns(rt, mut st, size) } else { "" }}"
         // The region starts over where the cursor is then.
@@ -325,11 +377,15 @@ priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastF
     rt.paint_with_canvas(h.now(), { mut v => draw_frame(mut st, mut v) }, { _, _, _ => })
     if !st.fullscreen { above = "${above}${last.follow(mut rt, size)}" }
     let _ = rt.commit()
-    // The columns are needed again as soon as the window stays as it is.
     if sparing { rt.mark_dirty() }
     let written = (above.is_empty() || h.write(above)) && rt.flush(mut h)
     if written { st.frame_written(h.now() / NS_PER_MS) }
     written
+}
+
+/// The sooner of two deadlines, where 0 is none.
+priv fn sooner(a: u64, b: u64) -> u64 {
+    if a == 0 { b } else if b == 0 { a } else { std.num.min<u64>(a, b) }
 }
 
 /// Whether `act` ends the screen.
@@ -363,14 +419,42 @@ priv fn run_screen(
     if terminal.Host.close(move h) == 0 { end } else { .Lost }
 }
 
-/// Decodes what `poll_host` has read. The library gives a paste five seconds from its start. A long one over a slow connection takes more, and the rest of it would be typed, with an Enter after every line, so the time starts over whenever some of it arrives.
-priv fn take_input(mut rt: tui.Runtime<UiMsg>, now: u64, mut events: Vec<terminal.Event>) {
+/// Decodes what `poll_host` has read. The library gives a paste five seconds from its start. A long one over a slow connection takes more, and the rest of it would be typed, with an Enter after every line, so the time starts over whenever some of it arrives. `overdue` is whether an answer from tmux is still to come. The library waits 25 ms for the rest of a sequence, and the rest of the answer would be typed after that.
+priv fn take_input(mut rt: tui.Runtime<UiMsg>, now: u64, mut events: Vec<terminal.Event>, overdue: bool = false) {
     let arrived = rt.rx.len() > rt.keys.observed
+    let before = events.len()
     rt.step_host_bytes(b"", false, now, mut events)
     if arrived && rt.keys.cursor.mode is .Paste { body, seen, .. } {
         rt.keys.deadline = now + PASTE_WAIT_NS
         rt.keys.cursor.mode = .Paste { body, deadline: rt.keys.deadline, seen }
     }
+    if arrived && overdue && rt.keys.cursor.mode is .Key && begins_answer(rt.rx.view_of()[std.num.min<u64>(rt.keys.cursor.at, rt.rx.len())..]) { rt.keys.deadline = now + ANSWER_REST_NS }
+    for i in before..events.len() {
+        // The library doesn't know Rex, which is built on Ghostty's engine.
+        if events[i] is .Unknown { span } && std.bytes.starts_with(rt.rx.view_of()[span.off.to_u64()..], b"\x1bP>|rex ") {
+            events[i] = .TermVersion { kind: .Libghostty, major: 0, minor: 0, patch: 0 }
+        }
+    }
+}
+
+/// Takes the input, and with it an answer from tmux that comes later than it was waited for.
+priv fn take_input_and_answer(mut rt: tui.Runtime<UiMsg>, mut last: LastFrame, now: u64, mut events: Vec<terminal.Event>) {
+    if last.unanswered && take_answer(mut rt) is .Some(_) { note_late_answer(mut rt, mut last) }
+    take_input(mut rt, now, mut events, last.unanswered)
+    for ev in events {
+        // One that came in two pieces, which the decoder has put together.
+        if ev is .Unknown { span } && std.bytes.starts_with(rt.rx.view_of()[span.off.to_u64()..], b"\x1b[8;") { note_late_answer(mut rt, mut last) }
+    }
+}
+
+/// When the loop has to go on without any input, or 0 for never. `give_up` is when the wait for the background color ends.
+priv fn next_look(rt: tui.Runtime<UiMsg>, st: AppState, last: LastFrame, give_up: u64, leaving: bool, now: u64) -> u64 {
+    let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }
+    // While a switch waits for the end of a paste no frame is drawn, and the loop would spin on a time that has passed.
+    if leaving { return next }
+    // The last columns are needed again once the width has held for a while.
+    if rt.is_dirty() { next = sooner(next, if last.changed_within(SPARE_NS, now) { last.changed_at + SPARE_NS } else { now + REDRAW_NS }) }
+    sooner(next, st.liquid.next_at())
 }
 
 priv fn handle_screen(
@@ -409,24 +493,22 @@ priv fn handle_screen(
             st.look_overdue = true
             rt.mark_dirty()
         }
-        // 0 is no deadline.
-        let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }
+        let moves_at = st.liquid.next_at()
+        if moves_at > 0 && moves_at <= h.now() { rt.mark_dirty() }
         // A frame would be laid out for the next screen, and a finished turn would be lost with this one.
         if !leaving && (rt.is_dirty() || st.turn_ended) {
             let now_size = if fullscreen { h.size() } else { window_size(mut rt, mut last, mut h, wch, mut scratch) }
             fit_region(mut rt, inline_rows, now_size)
             if !show_frame(mut rt, mut st, mut last, mut h, now_size) { return .Lost }
-            if rt.is_dirty() { next = h.now() + REDRAW_NS }
         }
+        let next = next_look(rt, st, last, give_up, leaving, h.now())
         // With something to do already, the deadline is one that has passed, which only looks whether there is input.
         let deadline = if rt.rx.len() > rt.keys.observed || (!st.turn_ended && rx_ch.len() > 0) { 1 } else { rt.keys.wait_deadline(next) }
         if rt.poll_host(mut h, wch, deadline, mut scratch) < 0 { return .Lost }
         let now = h.now()
         st.now_ms = now / NS_PER_MS
         events.clear()
-        // An answer that comes later than it was waited for.
-        if last.unanswered && take_answer(mut rt) is .Some(_) { last.unanswered = false }
-        take_input(mut rt, now, mut events)
+        take_input_and_answer(mut rt, mut last, now, mut events)
         h.sync_input_deadline(rt.keys.deadline)
         for ev in events {
             if rt.layout_dirty {

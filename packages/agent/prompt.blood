@@ -11,11 +11,7 @@ pub struct ContextBudget {
 }
 
 pub fn ContextBudget.percent_used(b: ContextBudget) -> u64 {
-    if b.n_ctx == 0 {
-        return 0
-    }
-    let pct = (b.total_tokens * 100) / b.n_ctx
-    if pct > 100 { 100 } else { pct }
+    std.num.min<u64>(100, sanguine.compaction.pct_used(b.total_tokens, b.n_ctx))
 }
 
 /// The budget as the UI gets it.

@@ -93,7 +93,7 @@ test "the prompt says what Esc does, and that a question waits in a window too l
     assert frame_text(mut st, 80, 24).contains("working, esc to stop")
     ask_bash(mut st, "{}")
     let asked = frame_text(mut st, 80, 24)
-    assert asked.contains("working") && !asked.contains("esc to stop")
+    assert !asked.contains("working") && !asked.contains("esc to stop")
     assert frame_text(mut st, 80, 4).contains("A question is waiting. Enlarge the window, or press Esc for no")
     st.approval = .None
     st.overlay = .Help

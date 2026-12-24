@@ -19,6 +19,8 @@ test "a narrower window wraps the rows of the last frame, and all of them are er
         for (program, up) in [("kitty", 7u64), ("screen", 7u64), ("xterm", 4u64)] {
             let st = layout_state(false)
             st.busy = true
+            // The line above the prompt would wrap as well, if it is there by then.
+            st.theme_config.animations = false
             st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
             let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Size { cols: 40, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], program)?
             assert seen.contains(going_up(up)) && !seen.contains(going_up(up + 1))
@@ -53,7 +55,7 @@ test "in VS Code, rows that are added below the cursor push it down as well" {
         let st = layout_state(false)
         st.busy = true
         st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
-        let (_, short) = shown_on_pty(mut st, [.See { text: "Steer" }, .Type { text: DARK }, .Size { cols: 70, rows: 10 }, .Pause { ms: 15 }, .Size { cols: 79, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], "vscode")?
+        let (_, short) = shown_on_pty(mut st, [.See { text: "Steer" }, .Type { text: DARK }, .Size { cols: 70, rows: 10 }, .Pause { ms: 100 }, .Size { cols: 79, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], "vscode")?
         assert short.contains(going_up(7)) && !short.contains(going_up(8))
         // The cursor is one row below the top, and the footer ends with a blank in the last column.
         for (program, up) in [("vscode", 2u64), ("tmux", 1u64), ("kitty", 1u64)] {
@@ -69,6 +71,8 @@ test "tmux is asked for the size, because it may tell one that the window no lon
         for (real, wraps) in [(80u16, false), (40u16, true)] {
             let st = layout_state(false)
             st.busy = true
+            // The line above the prompt would wrap as well, if it is there by then.
+            st.theme_config.animations = false
             st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
             let steps: Vec<AtTerminal> = [
                 .Answer { cols: 80, rows: 24 }, .Type { text: DARK }, .See { text: "Steer" }, .Answer { cols: real, rows: 24 }, .Size { cols: 40, rows: 24 }, .See { text: "Steer" },
@@ -113,6 +117,20 @@ test "a terminal that never answers is asked for its size only once" {
         let st = layout_state(false)
         let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "a" }, .See { text: "a" }, .Size { cols: 60, rows: 24 }, .Type { text: "b" }, .See { text: "ab" }, .Type { text: "\u{3}" }], "tmux")?
         assert count_of(seen, "\u{1b}[18t") == 1 && st.input.text() == "ab"
+    }
+}
+
+test "tmux is asked again once a late answer has come, and one in two pieces is not typed" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let answer = "\u{1b}[8;24;80t"
+        // The decoder alone would wait 25 ms for the rest.
+        for cut in 3..answer.len() + 1 {
+            let st = layout_state(false)
+            let (_, seen) = shown_on_pty(mut st, [
+                .See { text: "Ask" }, .Type { text: answer[0..cut].clone() }, .Pause { ms: 60 }, .Type { text: answer[cut..answer.len()].clone() }, .See { text: "\u{1b}[18t" }, .Type { text: "a" }, .See { text: "a" }, .Type { text: "\u{3}" },
+            ], "tmux")?
+            assert (cut, count_of(seen, "\u{1b}[18t") >= 2, st.input.text()) == (cut, true, "a")
+        }
     }
 }
 
@@ -161,14 +179,111 @@ test "a window that is back at its old size gets its frame again, blanked from i
     }
 }
 
-test "in Ghostty, the saved cursor leads back to the top of the frame, and painted rows keep away from the edge" {
+test "tmux counts as slow from three late or missing answers in a row until ten in a row have been quick" {
+    let quick: Option<u64> = .Some(QUICK_ANSWER_NS)
+    for late in [Option<u64>.None, .Some(QUICK_ANSWER_NS + 1)] {
+        let f: LastFrame = LastFrame { window: terminal.winsize_cells(80, 24) }
+        // Now and then one is late, and that alone changes nothing.
+        for after in [late, late, quick, late, late] { note_answer(mut f, after) }
+        assert (f.slow, f.unanswered) == (0, late is .None)
+        note_answer(mut f, late)
+        assert f.slow > 0
+        for _ in 0..9u64 { note_answer(mut f, quick) }
+        assert f.slow > 0 && !f.unanswered
+        // While tmux is slow, a single late one starts the count again.
+        note_answer(mut f, late)
+        for _ in 0..9u64 { note_answer(mut f, quick) }
+        assert f.slow > 0
+        note_answer(mut f, quick)
+        assert f.slow == 0
+    }
+}
+
+test "right after a new width, nothing moves above the prompt, and then the line comes back" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        for (version, follows) in [("0.9.0", false), ("1.1.0", false), ("1.2.0", true), ("2.0.0", true)] {
-            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: "\u{1b}P>|ghostty ${version}\u{1b}\\x" }, .See { text: "x" }, .Size { cols: 60, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }])?
+        let st = layout_state(false)
+        st.busy = true
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Type { text: DARK }, .See { text: WAVE }, .Size { cols: 60, rows: 24 }, .See { text: "Steer" }, .See { text: "Steer" }, .See { text: WAVE }, .Type { text: "\u{3}\u{3}" }])?
+        // There is one whole frame without the last columns, and one with them as soon as the width has held.
+        let frames = seen.split("Steer")
+        assert !frames[frames.len() - 2].contains(WAVE) && frames[frames.len() - 1].contains(WAVE)
+    }
+}
+
+test "while an answer from tmux is overdue, Alt+[ doesn't swallow the next letter" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let _ = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{1b}[" }, .Pause { ms: 100 }, .Type { text: "hello" }, .See { text: "hello" }, .Type { text: "\u{3}" }], "tmux")?
+        assert st.input.text() == "hello"
+    }
+}
+
+test "a tmux whose answers are all late is soon asked no more" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.Answer { cols: 80, rows: 24, after_ms: 130 }, .See { text: "Ask" }, .Type { text: DARK }, .Quiet { ms: 600 }, .Type { text: "\u{3}" }], "tmux")?
+        assert !seen.contains(NEVER_QUIET) && count_of(seen, "\u{1b}[18t") <= 6
+    }
+}
+
+test "one answer from tmux that is missing stops the line only until it has come" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.busy = true
+        let (_, seen) = shown_on_pty(mut st, [
+            .Answer { cols: 80, rows: 24 }, .See { text: "Steer" }, .Type { text: DARK }, .See { text: WAVE },
+            .Answer { cols: 80, rows: 24, after_ms: 160 }, .See { text: "\u{1b}[18t" }, .Answer { cols: 80, rows: 24 }, .See { text: WAVE }, .Type { text: "\u{3}\u{3}" },
+        ], "tmux")?
+        // The line needs three frames to come back, and each one asks.
+        assert count_of(seen.split_once(WAVE)?.after, "\u{1b}[18t") >= 4
+    }
+}
+
+test "a new width doesn't put off the end of the wait for the background" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let _ = shown_on_pty(mut st, [.See { text: "Ask" }, .Pause { ms: 400 }, .Size { cols: 60, rows: 24 }, .Pause { ms: 300 }, .Type { text: "\u{3}" }])?
+        assert st.look_overdue
+    }
+}
+
+test "in tmux nothing moves while the answers are slow, and the line comes once ten in a row have been quick" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.busy = true
+        let (_, seen) = shown_on_pty(mut st, [
+            .Answer { cols: 80, rows: 24, after_ms: 40 }, .See { text: "Steer" }, .Type { text: DARK }, .TypeUntil { text: WAVE, ms: 1_000 },
+            // A few that are quick are not enough.
+            .Answer { cols: 80, rows: 24 }, .Type { text: "b" }, .Pause { ms: 50 }, .Type { text: "c" }, .Quiet { ms: 500 },
+            .Type { text: "d" }, .See { text: "d" }, .TypeUntil { text: WAVE, ms: 5_000 }, .Type { text: "\u{3}\u{3}" },
+        ], "tmux")?
+        let parts = seen.split(WAVE)
+        assert (parts.len() > 1, seen.contains(NEVER_QUIET), parts[0].contains("d")) == (true, false, true)
+    }
+}
+
+test "in Ghostty and Rex, the saved cursor leads back to the top of the frame, and painted rows keep away from the edge" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (program, version, follows) in [("ghostty", "0.9.0", false), ("ghostty", "1.1.0", false), ("ghostty", "1.2.0", true), ("ghostty", "2.0.0", true), ("rex", "0.1.0", true)] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: "\u{1b}P>|${program} ${version}\u{1b}\\x" }, .See { text: "x" }, .Size { cols: 60, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
             assert seen.contains("\u{1b}8\u{1b}[0m\u{1b}[J") == follows
             // The background of the prompt then ends before the columns that are kept free.
             assert seen.contains("x \u{1b}[46b") == follows
         }
+    }
+}
+
+test "Rex counts as the engine of Ghostty that it is built on" {
+    for (first, rest, known) in [("a\u{1b}P>|rex 0.1.0-preview.21\u{1b}\\", "", true), ("\u{1b}P>|re", "x 0.1.0-preview.21\u{1b}\\", true), ("\u{1b}P>|rexx 1.0\u{1b}\\", "", false), ("\u{1b}P>|st 0.9 rex 1\u{1b}\\", "", false)] {
+        let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("rex"), false), tui.RunConfig { alt_screen: false, inline_rows: 16u16 })
+        let events: Vec<terminal.Event> = []
+        for piece in [first.clone(), rest.clone()] {
+            rt.rx.push_str(piece)
+            take_input(mut rt, 1, mut events)
+        }
+        for ev in events { let _ = rt.route_event(ev) }
+        assert (when_narrower(rt.caps) == .KeepSaved) == known
+        // Rex gives a syllable such as नि two columns.
+        assert (rt.caps.width_method == .UnicodeWide) == known
     }
 }
 
@@ -182,6 +297,11 @@ test "inside another terminal, a program goes by the inner one" {
         assert when_narrower(terminal.caps_from_term_env(env)) == how
     }
     assert when_narrower(terminal.caps_from_term_env(terminal.Env { term_name: "screen", has_sty: true })) == .WrapWithCursor
+    // GNU screen and tmux have a scrollback of their own. In them, VS Code counts as a terminal that is not known.
+    for (term_name, program, has_tmux, has_sty, jumps) in [("xterm-256color", "xterm", false, false, true), ("xterm-256color", "vscode", false, false, false), ("tmux-256color", "vscode", true, false, false), ("screen.xterm-256color", "vscode", false, true, false)] {
+        let env = terminal.Env { term_name: term_name.clone(), program: .Some(program.clone()), has_tmux, has_sty }
+        assert (term_name.clone(), jumps_at_output(terminal.caps_from_term_env(env))) == (term_name.clone(), jumps)
+    }
     assert when_narrower(terminal.caps_from_term_env(terminal.Env { term_name: "xterm-256color" })) == .Cut
 }
 
@@ -233,10 +353,10 @@ test "what counts as written on a row is what the library writes" {
 
 test "while the window gets narrower, a frame keeps away from the edge" {
     provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
-        // The right part of the footer takes 29 columns, and the second frame comes without a key.
-        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "\u{1b}[51C" }, .Size { cols: 70, rows: 24 }, .See { text: "\u{1b}[31C" }, .See { text: "\u{1b}[41C" }, .Type { text: "\u{3}" }], "vscode")?
+        // The right part of the footer takes 41 columns, and 29 in a frame of 60 columns, which has no gauge. The last frame comes without a key.
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "\u{1b}[39C" }, .Size { cols: 70, rows: 24 }, .See { text: "\u{1b}[31C" }, .See { text: "\u{1b}[29C" }, .Type { text: "\u{3}" }], "vscode")?
         let frames = seen.split("\u{1b}[31C")
-        assert frames.len() > 1 && frames[0].contains("\u{1b}[51C") && frames[frames.len() - 1].contains("\u{1b}[41C")
+        assert frames.len() > 1 && frames[0].contains("\u{1b}[39C") && frames[frames.len() - 1].contains("\u{1b}[29C")
     }
 }
 

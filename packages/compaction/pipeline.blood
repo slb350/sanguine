@@ -63,8 +63,9 @@ pub fn format_compaction_briefing(state: CompactionState) -> sanguine.core.Messa
     sanguine.core.Message { role: .User, blocks: move blocks }
 }
 
-priv fn pct_used(tokens: u64, n_ctx: u64) -> u64 {
-    if n_ctx == 0u64 { 0u64 } else { (tokens * 100u64) / n_ctx }
+/// How many percent of the context window `tokens` take. A provider can report any number of them.
+pub fn pct_used(tokens: u64, n_ctx: u64) -> u64 {
+    if n_ctx == 0u64 { 0u64 } else { tokens.saturating_mul(100u64) / n_ctx }
 }
 
 priv fn compact_summary_line(ex: CompactionExtraction) -> str {

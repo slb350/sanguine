@@ -1,6 +1,6 @@
 namespace sanguine.tui
 
-/// Rows that are always there: a blank one, the prompt, its status line and the footer.
+/// Rows that are always there: the one with the line, the prompt, its status line and the footer.
 priv const CHROME_ROWS: u64 = 4
 priv const NOTICE_ROWS: u64 = 3
 priv const WAITING_ROWS: u64 = 3
@@ -10,6 +10,8 @@ priv const LEAST_TRANSCRIPT_ROWS: u64 = 4
 priv const NOTICE_NEEDS_ROWS: u64 = 9
 /// The footer of a narrower window has no hint in it.
 priv const HINT_COLS: u64 = 60
+/// The footer of a narrower window has no gauge in it.
+priv const GAUGE_COLS: u64 = 70
 
 priv fn mode_tint(mode: sanguine.core.ExecutionMode) -> Tint {
     match mode {
@@ -86,6 +88,12 @@ priv fn draw_slot(s: AppState, slot: sanguine.ext.WidgetSlot, mut v: tui.View<Ui
     }
 }
 
+/// As much of `text` as fits on one row of `cols` columns. What is far beyond the row is dropped first, because this runs in every frame and a prompt can be long.
+priv fn start_of(text: str, cols: u64, method: ui.tokens.WidthMethod) -> str {
+    let near = text[0..std.text.floor_char_boundary(text, std.num.min<u64>(text.len(), 32 * (cols + 1)))]
+    ui.tokens.fit_with("${one_line(near)}${if near.len() < text.len() { "…" } else { "" }}", cols, .Right, method)
+}
+
 /// The prompts that wait for the model, one row each.
 priv fn waiting_lines(s: AppState) -> Vec<StyledLine> {
     let out: Vec<StyledLine> = []
@@ -96,13 +104,13 @@ priv fn waiting_lines(s: AppState) -> Vec<StyledLine> {
         let room = prose_cols(s.layout).saturating_sub(label.len())
         out.push(StyledLine { spans: [
             TextSpan { text: label, tint: .Highlight },
-            TextSpan { text: ui.tokens.fit_with(one_line(q.shown), room, .Right, s.layout.width_method), tint: .Muted },
+            TextSpan { text: start_of(q.shown, room, s.layout.width_method), tint: .Muted },
         ] })
     }
     if most < s.queued.len() { out.push(one_span("… ${s.queued.len() - most} more waiting", .Faint)) }
     if s.held_submit is .Some((text, _)) {
         let label = "waits for its image  "
-        let shown = ui.tokens.fit_with(one_line(text), prose_cols(s.layout).saturating_sub(label.len()), .Right, s.layout.width_method)
+        let shown = start_of(text, prose_cols(s.layout).saturating_sub(label.len()), s.layout.width_method)
         out.push(StyledLine { spans: [TextSpan { text: label, tint: .Highlight }, TextSpan { text: shown, tint: .Muted }] })
     }
     out
@@ -118,8 +126,9 @@ priv fn notice_lines(s: AppState, panel_open: bool) -> Vec<StyledLine> {
             .Error => .Error
         }
         let cols = prose_cols(s.layout)
-        let rows = wrapped(s.status_notice, cols, s.layout.width_method)
         let most = if panel_open { 1 } else { NOTICE_ROWS }
+        // One more row tells whether anything is cut off.
+        let rows = wrapped(s.status_notice, cols, s.layout.width_method, most + 1)
         for i in 0..std.num.min<u64>(rows.len(), most) {
             let cut_off = i + 1 == most && rows.len() > most
             out.push(one_span(if cut_off { ui.tokens.fit_with("${rows[i]}…", cols, .Right, s.layout.width_method) } else { rows[i].clone() }, tint))
@@ -185,6 +194,19 @@ priv fn draw_transcript(mut s: AppState, rows: u64, mut v: tui.View<UiMsg>) {
 /// Whether a question or another panel is in front.
 priv fn panel_open(s: AppState) -> bool { s.shown_overlay() != .None || s.approval is .Some(_) }
 
+/// What the program is doing, for the wave, the status line and the prompt to agree on.
+@derive(Copy, Eq, Show)
+priv enum Activity {
+    Idle
+    Working
+    /// The worker waits for the answer to an approval question. It doesn't wait for the one about the folder.
+    Asking
+}
+
+priv fn activity(s: AppState) -> Activity {
+    if !s.busy { .Idle } else if s.approval is .Some(_) { .Asking } else { .Working }
+}
+
 /// Whether a question is in front.
 priv fn question_open(s: AppState) -> bool { s.overlay == .RepoTrust || s.approval is .Some(_) }
 
@@ -208,7 +230,7 @@ priv fn prompt_status(s: AppState) -> Vec<TextSpan> {
         out.push(TextSpan { text: model[cut + 1..model.len()].clone(), tint: .Highlight })
     }
     // `Esc` closes a panel or declines a question first.
-    if s.busy { out.push(TextSpan { text: if panel_open(s) { "  working" } else { "  working, esc to stop" }, tint: .Accent }) }
+    if activity(s) == .Working { out.push(TextSpan { text: if panel_open(s) { "  working" } else { "  working, esc to stop" }, tint: .Accent }) }
     out
 }
 
@@ -223,7 +245,7 @@ priv fn draw_prompt(mut s: AppState, with_status: bool, mut v: tui.View<UiMsg>) 
         } else {
             "Answer with y, a or n"
         }
-    } else if s.busy {
+    } else if activity(s) == .Working {
         "Steer with Enter, follow up with Alt+Enter"
     } else {
         "Ask Sanguine… (/help for commands)"
@@ -239,6 +261,31 @@ priv fn draw_prompt(mut s: AppState, with_status: bool, mut v: tui.View<UiMsg>) 
     }
 }
 
+/// The tide that belongs to the state: a flat and still line while the worker waits for an answer, and waves while it works.
+priv fn tide_of(s: AppState) -> f32 {
+    match activity(s) {
+        .Idle => 0.0
+        .Asking => FLAT
+        .Working => 1.0
+    }
+}
+
+/// The row above the prompt, with the line on it. It is one row high whether or not the line is there, so nothing else on the screen ever shifts.
+priv fn draw_liquid_line(s: AppState, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let cols = v.width().to_u64()
+    v.row(tui.Box { width: .Fill, height: .fixed(1), clip: true }) { mut v =>
+        v.rich { mut v =>
+            for col in 0..cols {
+                let height = s.liquid.height_at(col, cols)
+                // Nothing comes after the end of the line.
+                if height == 0 { break }
+                v.span(std.text.from_scalar(terminal.eighth_v_char(.Block, height.to_u8())), tui.Style { foreground: liquid_color(th, height) })
+            }
+        }
+    }
+}
+
 priv fn draw_footer(s: AppState, mut v: tui.View<UiMsg>) {
     let th = v.theme()
     let pct = s.budget.percent_used()
@@ -249,25 +296,30 @@ priv fn draw_footer(s: AppState, mut v: tui.View<UiMsg>) {
     } else {
         .Muted
     }
+    // By the real use of the context, or the gauge would flash a warning when it goes too far.
+    let gauge_pen = tint_pen(th, if ctx_tint is .Muted { .Accent } else { ctx_tint })
     let cols = v.width().to_u64()
     let usage = "${pct}% of ${short_count(s.budget.n_ctx)}"
     let hint = if cols < HINT_COLS { "" } else if s.fullscreen { "  ctrl+f inline" } else { "  ctrl+f fullscreen" }
-    let right: Vec<TextSpan> = []
-    // Extensions get what the padding, the gap, the use of the context and the hint leave, but no more than half.
-    let room = std.num.min<u64>(cols / 2, cols.saturating_sub(4 + usage.len() + hint.len()))
+    let has_gauge = s.liquid.level is .Some(_)
+    let items: Vec<TextSpan> = []
+    // Extensions get what the padding, the gap, the gauge, the use of the context and the hint leave, but no more than half.
+    let room = std.num.min<u64>(cols / 2, cols.saturating_sub(4 + usage.len() + hint.len() + if has_gauge { BAR_COLS + 2 } else { 0 }))
     for w in s.ext_widgets {
         if room > 4 && w.slot == .StatusItem && w.node is .Some(n) && status_widget_span(n) is .Some(item) {
             item.text = ui.tokens.fit_with(item.text, room - 2, .Right, v.width_method)
             room -= ui.tokens.str_width_with(item.text, v.width_method) + 2
-            right.push(item)
-            right.push(TextSpan { text: "  " })
+            items.push(item)
         }
     }
-    right.push(TextSpan { text: usage, tint: ctx_tint })
-    if !hint.is_empty() { right.push(TextSpan { text: hint, tint: .Faint }) }
     v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2, padding: .x(1) }) { mut v =>
         v.text_untrusted(s.cwd_label, foreground: th.quiet.foreground, attributes: th.quiet.attributes, width: .Fill, cut: .Left)
-        draw_spans(right, mut v)
+        for item in items { draw_spans([item.clone()], mut v) }
+        if has_gauge {
+            // With 16 colors or fewer `selected` is no color, and the library then marks the rest of the bar with a faint pattern.
+            v.progress(tui.ProgressOptions { permille: s.liquid.gauge(), foreground: gauge_pen.foreground, attributes: gauge_pen.attributes, background: th.selected, track_color: th.selected, width: .fixed(BAR_COLS.to_u16()) })
+        }
+        draw_spans([TextSpan { text: usage, tint: ctx_tint }, TextSpan { text: hint, tint: .Faint }], mut v)
     }
 }
 
@@ -302,6 +354,10 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
     // An open panel has the keyboard, so Tab doesn't take it to an extension's button.
     if v.is_focused(prompt_id()) { s.refocus_prompt = false } else if panel_open { s.refocus_prompt = true }
     let height = v.height().to_u64()
+    let has_line = height >= CHROME_ROWS
+    let has_gauge = height > 2 && v.width().to_u64() >= GAUGE_COLS
+    // What is not on the screen doesn't move, or the loop would wake for it.
+    s.liquid.move_on(v.now(), if has_line { tide_of(s) } else { 0.0 }, if has_gauge { .Some(gauge_level(s.budget)) } else { .None }, animated(s))
     let room = height.saturating_sub(CHROME_ROWS)
     let notices = notice_lines(s, panel_open)
     let most = if panel_open && room < NOTICE_NEEDS_ROWS { 0 } else { room }
@@ -326,7 +382,7 @@ pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
                 draw_line(one_span("… ${count_lines(wanted - widgets + 1, " more")}", .Faint), mut v)
             }
             for line in notices { draw_line(line, mut v) }
-            if height >= CHROME_ROWS { v.spacer(.Fill, .fixed(1)) }
+            if has_line { draw_liquid_line(s, mut v) }
             draw_prompt(mut s, height > 1, mut v)
             if height > 2 { draw_footer(s, mut v) }
         }

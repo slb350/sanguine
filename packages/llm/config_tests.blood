@@ -13,7 +13,7 @@ test "a setting that is misspelled or in the wrong place is named, with the ones
         ("[providers.lan]\nbase_ulr = \"http://x\"\n", "`providers.lan.base_ulr`", "base_url"),
         ("[models.\"lan/m\"]\nctx = 5\n", "`models.lan/m.ctx`", "n_ctx"),
         ("[oauth.x]\nclient = \"c\"\n", "`oauth.x.client`", "client_id"),
-        ("[theme]\nacent = \"#fff\"\n", "`theme.acent`", "preset, background"),
+        ("[theme]\nacent = \"#fff\"\n", "`theme.acent`", "preset, animations, background"),
     ] {
         let why = config_error(src)
         assert why.contains(culprit) && why.contains(choice)

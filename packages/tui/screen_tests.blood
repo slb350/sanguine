@@ -494,3 +494,11 @@ test "what /interop says is whole in a narrow window" {
     assert std.text.join(plain_rows(interop_lines(st, 30, 18)), "|").contains("config file")
     assert interop_lines(st, 30, 2).len() == 2
 }
+
+test "the start of a long text is the same as if all of it had been cleaned" {
+    for text in ["", "short", "two\nlines", std.text.repeat("word ", 20_000), std.text.repeat("深红", 9_000), std.text.repeat("\u{1b}[31mred\u{1b}[0m ", 4_000)] {
+        for cols in [0u64, 1, 2, 30, 200] {
+            assert start_of(text, cols, .Unicode) == ui.tokens.fit_with(one_line(text), cols, .Right, .Unicode)
+        }
+    }
+}
