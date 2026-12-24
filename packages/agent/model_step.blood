@@ -169,31 +169,13 @@ priv fn apply_stream_event(
     }
 }
 
-/// The first key that one object in `v` has twice.
-priv fn repeated_key(v: std.json.Value) -> Option<str> {
-    match v {
-        .Object { keys, values } => {
-            let seen: Set<str> = Set.new()
-            for i in 0..keys.len() {
-                if !seen.insert(keys[i].clone()) { return .Some(keys[i].clone()) }
-                if repeated_key(values[i]) is .Some(k) { return .Some(k.clone()) }
-            }
-        }
-        .List { items } => for i in 0..items.len() {
-            if repeated_key(items[i]) is .Some(k) { return .Some(k.clone()) }
-        }
-        _ => {}
-    }
-    .None
-}
-
 /// Turns streamed arguments into a runnable request, or one that explains why it can't run.
 priv fn tool_request(id: str, name: str, raw_args: str, cut_off: bool) -> ToolRequest {
     let raw = raw_args.trim()
     let problem: Option<str> = match (try std.json.Value.parse(raw)) {
         // JSON readers differ in which of two values they take, so a guard extension could pass one while the tool runs the other.
-        .Ok(v) if v.is_object() => match repeated_key(v) {
-            .Some(key) => .Some("`$name` was not run: its arguments give `$key` twice. Send the call again with every key once.")
+        .Ok(v) if v.is_object() => match sanguine.core.repeated_key(v) {
+            .Some(key) => .Some("`$name` was not run: its arguments give `$key` twice (capitals make no difference). Send the call again with every key once.")
             .None => .None
         }
         _ if cut_off => .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")

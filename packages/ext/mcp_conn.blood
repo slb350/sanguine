@@ -270,7 +270,7 @@ priv fn server_connect(
         ctx,
         "initialize",
         "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{},\"clientInfo\":$client}",
-        timeout_ms,
+        if is_stdio { std.num.max<u64>(timeout_ms, START_MS) } else { timeout_ms },
         cancel,
     )?
     if is_stdio {

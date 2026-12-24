@@ -27,18 +27,17 @@ test "a setting of the wrong kind is refused, not ignored" {
         ("mode = 1\n", "mode", "a string", "an integer"),
         ("mode = \"yolo\"\n", "mode", "auto, sdd or manual", "\"yolo\""),
         ("max_steps_per_turn = 0\n", "max_steps_per_turn", "above 0", "0"),
-        ("max_steps_per_turn = \"ten\"\n", "max_steps_per_turn", "a whole number", "\"ten\""),
+        ("max_steps_per_turn = \"ten\"\n", "max_steps_per_turn", "a whole number", "a string"),
         ("compaction = 5\n", "compaction", "a table", "an integer"),
         ("[compaction]\ntier0_pct = 120\n", "compaction.tier0_pct", "from 1 to 100", "120"),
-        ("[interop]\npi = \"yes\"\n", "interop.pi", "true or false", "\"yes\""),
+        ("[interop]\npi = \"yes\"\n", "interop.pi", "true or false", "a string"),
         ("providers = []\n", "providers", "a table", "a list"),
         ("[providers]\nlan = \"http://x\"\n", "providers.lan", "a table", "a string"),
-        ("[providers.lan]\nkind = \"llama\"\n", "providers.lan.kind", "local_openai", "\"llama\""),
         ("[providers.lan]\nreplay_reasoning = 1\n", "providers.lan.replay_reasoning", "true or false", "an integer"),
         ("[providers.lan]\napi_key_cmd = \"op read x\"\n", "providers.lan.api_key_cmd", "a list of strings", "a string"),
         ("[providers.lan]\napi_key_cmd = [\"op\", 5]\n", "providers.lan.api_key_cmd", "a list of strings", "an integer"),
         ("[models.\"lan/m\"]\nn_ctx = -1\n", "models.lan/m.n_ctx", "above 0", "-1"),
-        ("[models.\"lan/m\"]\nsupports_images = \"no\"\n", "models.lan/m.supports_images", "true or false", "\"no\""),
+        ("[models.\"lan/m\"]\nsupports_images = \"no\"\n", "models.lan/m.supports_images", "true or false", "a string"),
         ("[oauth.x]\nauth_url = \"a\"\ntoken_url = \"t\"\nclient_id = \"c\"\ncallback_port = 70000\n", "oauth.x.callback_port", "65535", "70000"),
     ] {
         let why = config_error(src)
@@ -46,6 +45,8 @@ test "a setting of the wrong kind is refused, not ignored" {
     }
     let half = config_error("[oauth.x]\nauth_url = \"a\"\n")
     assert half.contains("oauth.x") && half.contains("token_url") && half.contains("client_id")
+    let kind = config_error("[providers.lan]\nkind = \"llama\"\n")
+    assert kind.contains("providers.lan.kind") && kind.contains("local_openai")
 }
 
 test "extra_body_json has to be a JSON object" {
@@ -68,9 +69,26 @@ test "port 0 lets the system choose, as it does when there is none" {
 }
 
 test "an error does not repeat what may be a key" {
-    for src in ["[providers]\nlan = \"sk-1\"\n", "providers = \"sk-1\"\n", "[providers.lan]\napi_key_cmd = \"echo sk-1\"\n", "[providers.lan]\napi_key = \"sk-1\"\n"] {
+    for (src, place) in [
+        ("[providers]\nlan = \"sk-1\"\n", "providers"), ("providers = \"sk-1\"\n", "providers"),
+        ("[providers.lan]\napi_key_cmd = \"echo sk-1\"\n", "providers.lan.api_key_cmd"), ("[providers.lan]\napi_key = \"sk-1\"\n", "providers.lan.api_key"),
+        ("[providers.lan]\nkind = \"sk-1\"\n", "providers.lan.kind"), ("[providers.lan]\nreplay_reasoning = \"sk-1\"\n", "providers.lan.replay_reasoning"),
+        ("[providers.lan]\nbase_url = \"sk-1\"\n", "providers.lan.base_url"), ("[providers.lan]\nsk-1 = \"\"\n", "providers.lan"), ("sk-1 = \"\"\n", "default_model"),
+        ("[models.\"lan/m\"]\nn_ctx = \"sk-1\"\n", "models.lan/m.n_ctx"),
+        ("[oauth.x]\nauth_url = \"a\"\ntoken_url = \"t\"\nclient_id = \"c\"\ncallback_port = \"sk-1\"\n", "oauth.x.callback_port"),
+    ] {
         let why = config_error(src)
-        assert why.contains("providers") && !why.contains("sk-1")
+        assert why.contains(place) && !why.contains("sk-1")
+    }
+}
+
+test "base_url has to be a web address, and one that is not is named without what it says" {
+    for bad in ["htp:/x", "localhost:8080/v1", "api.example.com", "http://", "https:///v1", "http:/x/v1", " http://x/v1", "  ", "htps://me:SECRET@x/v1"] {
+        let why = config_error("[providers.lan]\nbase_url = \"${bad}\"\n")
+        assert why.contains("providers.lan.base_url") && why.contains("https://") && !why.contains("SECRET")
+    }
+    for good in ["", "http://127.0.0.1:8080/v1", "https://[::1]:8080/v1/", "HTTP://mini_2.local/v1"] {
+        assert SanguineConfig.parse_toml("[providers.lan]\nbase_url = \"${good}\"\n")?.providers[0].base_url == good
     }
 }
 
@@ -92,7 +110,18 @@ test "every setting there is loads" {
 }
 
 test "a model setting names the model without a thinking level" {
-    assert (try SanguineConfig.parse_toml("[models.\"zai/glm-5.4:high\"]\nn_ctx = 9\n")) is .Err(e) && e.message.contains("zai/glm-5.4:high") && e.message.contains("thinking level")
+    for known in ["zai/glm-5.4:high", "openrouter/google/gemini-4-carbon:low"] {
+        let why = config_error("[models.\"${known}\"]\nn_ctx = 9\n")
+        assert why.contains(known) && why.contains("thinking level")
+    }
     let cfg = SanguineConfig.parse_toml("[models.\"openrouter/x/y:free\"]\nn_ctx = 9\n[models.\"box/qwen:32b\"]\nn_ctx = 8\n")?
     assert cfg.models.len() == 2
+}
+
+test "a model whose own tag is the name of a thinking level can have settings" {
+    let cfg = SanguineConfig.parse_toml("default_model = \"lan/phi3:medium\"\n[models.\"lan/phi3:medium\"]\nn_ctx = 9000\n")?
+    let reg = ModelRegistry.with_builtins()
+    reg.merge_config(cfg)
+    let (spec, _) = reg.resolve(cfg.default_model)?
+    assert spec.id == "phi3:medium" && spec.n_ctx == 9_000
 }

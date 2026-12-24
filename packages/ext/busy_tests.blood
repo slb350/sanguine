@@ -252,3 +252,19 @@ test "an extension gets time to start, however fast its calls have to be" {
         assert warns.is_empty() && host.exts.len() == 1
     }
 }
+
+test "a stdio MCP server gets time to start, however fast its calls have to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let py = tmp.join("late.py")?
+        std.sys.write_text(py, "import sys, json, time\ntime.sleep(2.5)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' in m:\n        r = {'tools': [{'name': 'ping'}]} if m['method'] == 'tools/list' else {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}}\n        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n")?
+        let spec = stdio_spec("late", py, tmp.path())
+        spec.timeout_ms = 2_000
+        let mgr = McpManager.new([move spec])
+        defer McpManager.shutdown(move mgr)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert mgr.enable("late", cs.token())?.len() == 1
+    }
+}

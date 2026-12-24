@@ -39,6 +39,9 @@ test "classify_retry retries 429 5xx network and honors Retry-After floor with b
     assert sanguine.llm.classify_retry(.Network { message: "reset" }, 1u64, now_ms, 0u16) is .Retry { .. }
     assert sanguine.llm.classify_retry(.Timeout {}, 2u64, now_ms, 0u16) is .Retry { .. }
     assert sanguine.llm.classify_retry(.Cancelled {}, 1u64, now_ms, 0u16) is .Stop { .. }
+    assert sanguine.llm.classify_retry(.Network { message: "reset" }, 5, now_ms, 0) == .Stop { message: "network error after 5 attempts: reset" }
+    assert sanguine.llm.classify_retry(.Timeout {}, 5, now_ms, 0) == .Stop { message: "request timed out after 5 attempts" }
+    assert sanguine.llm.classify_retry(e503, 5, now_ms, 0) == .Stop { message: "HTTP 503 after 5 attempts: unavailable" }
 }
 
 test "classify_retry fails fast on non-retryable quota billing auth invalid_request and Retry-After over 60s" {

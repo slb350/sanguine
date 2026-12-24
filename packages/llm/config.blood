@@ -120,12 +120,17 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
         let kind: Option<ProviderKind> = .None
         if str_at(t, "kind")? is .Some(name) {
             kind = ProviderKind.parse(name)
-            if kind is .None { fail wrong_value("${t.path}.kind", "anthropic, openai_chat, openai_responses, openrouter or local_openai", .Str(name)) }
+            if kind is .None { fail ConfigError { message: "${t.path}.kind must be anthropic, openai_chat, openai_responses, openrouter or local_openai" } }
+        }
+        let base_url = str_at(t, "base_url")? ?? ""
+        // An address can have a password in it, so the message leaves it out.
+        if !base_url.is_empty() && sanguine.core.url_host(base_url).is_empty() {
+            fail ConfigError { message: "${t.path}.base_url must start with http:// or https:// and name a host" }
         }
         cfg.providers.push(ProviderConfig {
             name: t.name.clone(),
             kind,
-            base_url: str_at(t, "base_url")? ?? "",
+            base_url,
             api_key_env: str_at(t, "api_key_env")? ?? "",
             api_key_cmd: strings_at(t, "api_key_cmd")?,
             replay_reasoning: bool_at(t, "replay_reasoning")?,
@@ -134,7 +139,8 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
     for t in named_tables(doc, "models", MODEL_KEYS)? {
         let slash = (try t.name.find("/")).ok() ?? 0
         if slash == 0 || slash + 1 == t.name.len() { fail ConfigError { message: "${t.path} must name the model as provider/model" } }
-        if (try std.text.rfind(t.name, ":")) is .Ok(at) && ThinkingLevel.parse(t.name[at + 1..t.name.len()]) is .Some(_) {
+        // A model's own tag can be the name of a level too, as in `phi3:medium`.
+        if (try std.text.rfind(t.name, ":")) is .Ok(at) && ThinkingLevel.parse(t.name[at + 1..t.name.len()]) is .Some(_) && ModelRegistry.with_builtins().models.contains(t.name[0..at]) {
             fail ConfigError { message: "${t.path} must name the model without a thinking level" }
         }
         let extra_body_json = str_at(t, "extra_body_json")? ?? ""

@@ -121,7 +121,7 @@ pub fn run_read(
     // Pre-check file size before loading into RAM
     if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) is .Ok(st) {
         if st.len > MAX_READ_FILE_BYTES {
-            return sanguine.core.ToolOutput.error("read: file `$full` exceeds 16 MiB read limit (${st.len} bytes); use bash or grep to inspect")
+            return sanguine.core.ToolOutput.error("read: file `$full` exceeds 16 MiB read limit (${st.len} bytes); use bash to inspect")
         }
     }
 

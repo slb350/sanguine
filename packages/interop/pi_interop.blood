@@ -3,7 +3,7 @@ namespace sanguine.interop
 priv fn extract_pi_api_key_env(raw: str) -> str {
     let t = raw.trim()
     if t.starts_with("$") {
-        let name = t[1..t.len()].trim()
+        let name = if t.starts_with("$${") && t.ends_with("}") { t[2..t.len() - 1].trim() } else { t[1..t.len()].trim() }
         return if sanguine.core.is_env_name(name, true) { name.clone() } else { "" }
     }
     if sanguine.core.is_env_name(t) { t.clone() } else { "" }

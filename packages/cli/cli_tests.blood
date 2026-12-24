@@ -157,7 +157,7 @@ test "doctor redacts API keys, lists GEMINI_API_KEY, and local refresh redacts s
         std.sys.Env.TestControl.set("ANTHROPIC_API_KEY", "sk-ant-do-not-print-secret")
         std.sys.Env.TestControl.set("GEMINI_API_KEY", "AIza-secret-gemini-key")
         std.sys.Env.TestControl.set("HOME", "/home/tester")
-        let report = sanguine.cli.build_doctor_report()
+        let report = sanguine.cli.build_doctor_report("/w")
         assert !report.contains("sk-ant-do-not-print-secret")
         assert !report.contains("AIza-secret-gemini-key")
         assert report.contains("ANTHROPIC_API_KEY") && report.contains("configured")
@@ -266,7 +266,7 @@ test "malformed config.toml fails closed and doctor reports invalid config" {
         std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
         std.sys.write_text("/home/tester/.sanguine/config.toml", "mode = \"manual\"\nbroken = [unclosed\n")?
         assert (try sanguine.cli.read_config()) is .Err
-        let rep = sanguine.cli.build_doctor_report()
+        let rep = sanguine.cli.build_doctor_report("/w")
         assert rep.contains("INVALID")
     }
 }

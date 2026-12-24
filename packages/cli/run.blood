@@ -74,9 +74,9 @@ priv fn prepare_run(
     let .Ok((spec, lvl)) = move resolved else {
         fail ArgError { message: "invalid or unknown model selector `$sel` (fail-closed)" }
     }
-    let key_res = try sanguine.ext.resolve_model_key(spec, cfg, auth_store_path())
-    let .Ok(api_key) = move key_res else {
-        fail ArgError { message: "missing credentials for `${spec.provider}` (check `sanguine doctor` or `sanguine auth status`)" }
+    let api_key = match (try sanguine.ext.resolve_model_key(spec, cfg, auth_store_path())) {
+        .Ok(key) => key
+        .Err(e) => fail ArgError { message: "missing credentials for `${spec.provider}`: ${why_no_key(e)} (check `sanguine doctor` or `sanguine auth status`)" }
     }
     let req_sid: Option<str> = if opts.session_id is .Some(id) {
         .Some(id.clone())

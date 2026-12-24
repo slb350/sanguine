@@ -61,6 +61,35 @@ test "a call that gives a key twice is refused, because a guard may read the oth
     assert tool_request("t", "edit", "{\"path\":\"a\",\"edits\":[{\"path\":\"b\"},{\"path\":\"c\"}]}", false).problem is .None
 }
 
+test "parameters that differ only in capitals are refused, because some JSON readers take them for one" {
+    for args in ["{\"command\":\"touch x\",\"Command\":\"ls\"}", "{\"COMMAND\":\"ls\",\"command\":\"touch x\"}", "{\"tas\\u212a\":1,\"task\":2}"] {
+        assert tool_request("t", "bash", args, false).problem is .Some(why) && why.contains("`bash`") && why.contains("twice") && why.contains("capitals")
+    }
+    let nested = unwrap_dispatch(tool_request("t", "call_tool", "{\"name\":\"bash\",\"arguments\":{\"command\":\"touch x\",\"Command\":\"ls\"}}", false))
+    assert nested.problem is .Some(why) && why.contains("`Command` twice")
+    // Deeper down, keys that differ only in capitals can be data.
+    assert tool_request("t", "mcp__box__run", "{\"env\":{\"Path\":\"a\",\"PATH\":\"b\"}}", false).problem is .None
+}
+
+test "a call that an extension gave a key twice is refused like one from the model" {
+    for (wave, args) in [(false, "{\"path\":\"c\",\"path\":\"d\"}"), (true, "{\"path\":\"c\",\"path\":\"d\"}"), (true, "{\"Path\":\"c\",\"path\":\"d\"}")] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls("read", ["{\"path\":\"a\"}", "{\"path\":\"b\"}"]), says("a1")]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), Rewrites(args),
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, EscDuringCall(wave), sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut _sess, _inbox => {} })?
+            // A call that ran would have cancelled the turn.
+            assert run.outcome == .Completed
+            let stored = results_of(run.sess)
+            assert stored.len() == 2
+            for (_, text, _) in stored { assert text.contains("`path` twice") && text.contains("extension") }
+        }
+    }
+}
+
 test "the arguments that a hook put in place are kept for the user and never sent" {
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls("edit", ["{\"path\":\"a\"}"]), says("a1")]))
     defer std.sync.Shared.release_mutex(move stub)

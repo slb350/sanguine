@@ -82,14 +82,20 @@ priv fn add_text(mut p: Printout, raw: str) {
     }
 }
 
+/// What comes next belongs to another reply. If this one said nothing, its blank start is dropped.
+priv fn next_reply(mut p: Printout) {
+    p.lead.clear()
+    p.new_reply = true
+}
+
 priv fn add_note(mut p: Printout, text: str) {
     if !p.noted { end_paragraph(mut p) }
     p.out.push_str("${printable(text)}\n")
     p.noted = true
-    p.new_reply = true
+    next_reply(mut p)
 }
 
-/// Runs one prompt to completion and ends the session. Returns the exit code and the text to print. A reply that was cut off or refused counts as a failure. Warnings go to stderr as they come.
+/// Runs one prompt to completion and ends the session. Returns the exit code and the text to print. A reply that was cut off or refused counts as a failure, and so does an empty one if no tool call worked either. Warnings go to stderr as they come.
 pub fn run_print_session_existing(
     move sess: sanguine.agent.AgentSession,
     prompt: str,
@@ -121,7 +127,8 @@ pub fn run_print_session_existing(
 
     let page = Printout { out: std.bytes.Bytes.new(), lead: std.bytes.Bytes.new() }
     let cut_short = false
-    let used_tools = false
+    let did_work = false
+    let warned: Set<str> = Set.new()
     let outcome = sanguine.agent.TurnOutcome.Completed
     scope {
         let worker = fork {
@@ -130,14 +137,12 @@ pub fn run_print_session_existing(
         }
         while (try ev_ch.recv()) is .Ok(ev) {
             match move ev {
-                .PromptTaken { .. } => page.new_reply = true
-                .ToolCallStart { .. } => {
-                    page.new_reply = true
-                    used_tools = true
-                }
+                .PromptTaken { .. } | .ToolCallStart { .. } => next_reply(mut page)
+                .ToolCallEnd { is_error, .. } => if !is_error { did_work = true }
                 .TextDelta { text } => add_text(mut page, text)
                 .Error { message } => add_note(mut page, "[error] ${message}")
-                .StatusNotice { text, level } => if level != .Info { write_stderr("sanguine: ${text}") }
+                // A session that can't be saved says so at every save.
+                .StatusNotice { text, level } => if level != .Info && warned.insert(text.clone()) { write_stderr("sanguine: ${text}") }
                 .TurnDone { reason: .MaxTokens } => {
                     cut_short = true
                     add_note(mut page, "[stopped] the reply hit the model's output limit and is incomplete")
@@ -161,9 +166,13 @@ pub fn run_print_session_existing(
     std.sync.Shared.with_mutex(shared_sess) { mut s =>
         sanguine.agent.finish_session(mut s, "{\"mode\":\"print\"}")
     }
-    if outcome is .Completed && page.out.is_empty() && !used_tools {
-        cut_short = true
-        add_note(mut page, "[stopped] the model sent an empty reply")
+    if outcome is .Completed && !cut_short && page.new_reply {
+        if did_work {
+            write_stderr("sanguine: the model ended without a reply")
+        } else {
+            cut_short = true
+            add_note(mut page, "[stopped] the model sent an empty reply")
+        }
     }
     let code = match outcome {
         .Completed => if cut_short { 1u8 } else { 0u8 }

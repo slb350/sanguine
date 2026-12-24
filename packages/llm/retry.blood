@@ -106,6 +106,17 @@ priv fn short_reason_code(code: str) -> str {
     "${t[0..end]}..."
 }
 
+/// What went wrong, once a request has failed for good.
+priv fn failure_text(err: TransportError, attempt: u64) -> str {
+    let tries = if attempt > 1 { " after ${attempt} attempts" } else { "" }
+    match err {
+        .Cancelled => "cancelled"
+        .Network { message } => "network error${tries}: ${message}"
+        .Timeout => "request timed out${tries}"
+        .HttpStatus { status, body, .. } => "HTTP ${status}${tries}: ${compact_err_body(body)}"
+    }
+}
+
 pub fn classify_retry(
     err: TransportError,
     attempt: u64,
@@ -113,17 +124,17 @@ pub fn classify_retry(
     jitter_unit_u16: u16,
 ) -> RetryDecision {
     match err {
-        .Cancelled => .Stop { message: "cancelled" }
-        .Network { message } => {
+        .Cancelled => .Stop { message: failure_text(err, attempt) }
+        .Network { .. } => {
             if attempt >= MAX_RETRY_ATTEMPTS {
-                .Stop { message: "network error after ${attempt} attempts: ${message}" }
+                .Stop { message: failure_text(err, attempt) }
             } else {
                 .Retry { delay_ms: compute_backoff_ms(attempt, jitter_unit_u16), reason: "network error" }
             }
         }
         .Timeout => {
             if attempt >= MAX_RETRY_ATTEMPTS {
-                .Stop { message: "request timed out after ${attempt} attempts" }
+                .Stop { message: failure_text(err, attempt) }
             } else {
                 .Retry { delay_ms: compute_backoff_ms(attempt, jitter_unit_u16), reason: "timeout" }
             }
@@ -166,7 +177,7 @@ pub fn classify_retry(
                 }
             }
             if attempt >= MAX_RETRY_ATTEMPTS {
-                return .Stop { message: "HTTP ${status} after ${attempt} attempts: ${compact_err_body(body)}" }
+                return .Stop { message: failure_text(err, attempt) }
             }
             let delay_ms = std.num.max<u64>(compute_backoff_ms(attempt, jitter_unit_u16), server_wait ?? 0u64)
             let reason = match code_opt {
@@ -375,7 +386,7 @@ pub fn stream_with_retry(
         }
         if transport_err is .Some(te) {
             if emitted_any_output {
-                return .Failed { message: std.text.show(te), transport_err: .Some(te) }
+                return .Failed { message: failure_text(te, attempt), transport_err: .Some(te) }
             }
             let jitter = sample_jitter_u16()
             match classify_retry(te, attempt, sanguine.core.wall_ms(), jitter) {

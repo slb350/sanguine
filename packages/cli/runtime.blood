@@ -153,6 +153,20 @@ pub fn run_auth_logout(provider: str) -> u8 needs { std.sys.Env, std.sys.Fs, std
     }
 }
 
+/// Copies a file of rules that another tool uses into `dest`.
+priv fn run_interop_import(src_path: str, dest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let why = try {
+        let _ = sanguine.interop.import_rule_snippet(src_path, dest)?
+        write_stdout("Imported snippet from `${src_path}` into `${dest}` (source untouched).\n")
+        return 0u8
+    } catch {
+        sanguine.interop.ImportRefused { why } => why
+        std.sys.IoError { kind, path } => "`${path}`: ${std.text.show(kind)}"
+    }
+    write_stderr("sanguine interop import: $why")
+    1u8
+}
+
 @derive(Copy, Eq, Show)
 pub struct CompositeToolFlags {
     pub enable_skills: bool = true

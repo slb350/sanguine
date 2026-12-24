@@ -474,7 +474,7 @@ test "model step never retries after any output delta has streamed" {
         defer std.tasks.CancelSource.close(move cs)
 
         let outcome = sanguine.agent.run_turn(mut sess, "stream once", inbox, ev_sink, cs.token())
-        assert outcome is .Failed { .. }
+        assert outcome == .Failed { message: "network error: connection reset mid-stream" }
         let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert reqs == 1
     }

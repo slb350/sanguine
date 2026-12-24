@@ -115,7 +115,12 @@ priv fn prepare_call_hooks(
             .RewriteArgs { args_json } => {
                 req.args_json = sanguine.llm.sanitize_json_object(args_json)
                 req.rewritten = true
-                .None
+                // As in `tool_request`: a guard that was asked after that extension may have read the other value.
+                if (try std.json.Value.parse(req.args_json)) is .Ok(v) && sanguine.core.repeated_key(v) is .Some(key) {
+                    .Some("`${req.name}` was not run: an extension changed its arguments, and they give `$key` twice (capitals make no difference).")
+                } else {
+                    .None
+                }
             }
             .Deny { reason } => .Some("tool denied by hook: $reason")
             .ReplaceOutput { .. } | .CompactHints { .. } => .None

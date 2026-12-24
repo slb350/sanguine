@@ -35,13 +35,21 @@ priv fn setting_name(path: str, key: str) -> str {
     if path.is_empty() { key.clone() } else { "${path}.${key}" }
 }
 
+/// Whether `key` is written like a setting. Anything else may be an API key in the wrong place, which must not be shown.
+priv fn is_setting_name(key: str) -> bool {
+    key.len() <= 24 && std.text.find_byte_from(key, 0, { b => b != '_' && !(b >= 'a' && b <= 'z') && !(b >= '0' && b <= '9') }) is .None
+}
+
 /// `v` as the table `path`, which can have the settings `known` and no others.
 priv fn config_table(v: toml.Value, path: str, known: [str]) -> ConfigTable fails { ConfigError } {
     let .Table(entries) = v else { fail wrong_kind(path, "a table", v) }
     for e in entries {
-        if !known.any({ k => k == e.key }) {
-            fail ConfigError { message: "there is no setting `${setting_name(path, e.key)}`; it can be ${std.text.join(known.to_vec(), ", ")}" }
+        if known.any({ k => k == e.key }) { continue }
+        let choice = std.text.join(known.to_vec(), ", ")
+        if !is_setting_name(e.key) {
+            fail ConfigError { message: "${if path.is_empty() { "the file" } else { path }} has an unknown setting, whose name is not shown because it may be a key; it can be ${choice}" }
         }
+        fail ConfigError { message: "there is no setting `${setting_name(path, e.key)}`; it can be ${choice}" }
     }
     ConfigTable { name: path.clone(), path: path.clone(), value: v.clone() }
 }
@@ -71,7 +79,7 @@ priv fn bool_at(t: ConfigTable, key: str) -> Option<bool> fails { ConfigError } 
     match t.value.get(key) {
         .None => .None
         .Some(.Bool(v)) => .Some(v)
-        .Some(other) => fail wrong_value(setting_name(t.path, key), "true or false", other)
+        .Some(other) => fail wrong_kind(setting_name(t.path, key), "true or false", other)
     }
 }
 
@@ -81,7 +89,7 @@ priv fn number_at(t: ConfigTable, key: str, least: i64, most: i64, wanted: str) 
         if n >= least && n <= most { return .Some(n.to_u64()) }
         fail ConfigError { message: "${setting_name(t.path, key)} must be ${wanted} (got ${n})" }
     }
-    fail wrong_value(setting_name(t.path, key), wanted, v)
+    fail wrong_kind(setting_name(t.path, key), wanted, v)
 }
 
 priv fn count_at(t: ConfigTable, key: str) -> Option<u64> fails { ConfigError } {

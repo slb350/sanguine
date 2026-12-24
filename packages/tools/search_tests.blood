@@ -1,0 +1,67 @@
+namespace sanguine.tools
+
+/// What `grep` and `find` give the model for `path` in the folder `dir`. `pattern` goes to both.
+priv fn search(dir: str, pattern: str, path: str) -> (sanguine.core.ToolOutput, sanguine.core.ToolOutput) needs { std.sys.Fs, std.tasks.Tasks } {
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let args = "{\"pattern\":${std.json.encode(pattern)},\"path\":${std.json.encode(path)}}"
+    (run_grep(dir, args, cs.token()), run_find(dir, args, cs.token()))
+}
+
+test "find on a single file names it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-find-one-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("sub")?)?
+        std.sys.write_text(tmp.join("sub/main.py")?, "x\n")?
+        assert search(tmp.path(), "*.py", "sub/main.py").1.first_text() == "sub/main.py\n"
+        assert search(tmp.path(), "*.md", "sub/main.py").1.first_text() == "(no matching files)"
+        assert search(tmp.path(), "*.py", "sub").1.first_text() == "main.py\n"
+    }
+}
+
+test "grep never says that there is no match in a file that it didn't search" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-grep-skip-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("logs")?)?
+        std.sys.Fs.make_dir_all(tmp.join(".codex")?)?
+        std.sys.write_text(tmp.join(".codex/auth.json")?, "needle\n")?
+        std.sys.Fs.write(tmp.join("latin.txt")?, b"caf\xe9 needle\n".to_vec())?
+        std.sys.Fs.write(tmp.join("logs/bin.dat")?, b"needle\0".to_vec())?
+        std.sys.write_text(tmp.join("logs/big.log")?, "needle\n${std.text.repeat("x", MAX_GREP_FILE_BYTES)}")?
+        std.sys.write_text(tmp.join("locked.txt")?, "needle\n")?
+        let _ = std.sys.Process.run(std.sys.Command {
+            program: "sh", args: ["-c", "ln -s logs/big.log biglink; ln -s nowhere dangling; mkfifo pipe; chmod 0 locked.txt"], cwd: tmp.path(),
+            stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000u64,
+        })?
+        for (path, why) in [
+            ("logs/big.log", "exceeds 2 MiB"), ("biglink", "exceeds 2 MiB"), ("logs/bin.dat", "binary file"), ("dangling", "does not exist"),
+            ("pipe", "not a regular file"), (".codex/auth.json", "credential store"),
+        ] {
+            let (out, _) = search(tmp.path(), "needle", path)
+            assert out.is_error && out.first_text().contains(why) && out.first_text().contains(path)
+        }
+        assert search(tmp.path(), "needle", "latin.txt").0.first_text() == "latin.txt:1:caf\u{fffd} needle\n"
+        // In a folder, binary files are left out without a word.
+        assert search(tmp.path(), "needle", "logs").0.first_text() == "(no matches)\n(not searched because over 2 MiB or unreadable: big.log)"
+        // Root can read any file.
+        let locked = (try std.sys.Fs.read(tmp.join("locked.txt")?)) is .Err(_)
+        if locked { assert search(tmp.path(), "needle", "locked.txt").0.is_error }
+        let whole = search(tmp.path(), "needle", ".").0.first_text()
+        assert whole.starts_with("latin.txt:1:caf\u{fffd} needle\n") && whole.ends_with("(not searched because over 2 MiB or unreadable: ${if locked { "locked.txt, " } else { "" }}logs/big.log)")
+        for i in 1..8 { std.sys.write_text(tmp.join("logs/big$i.log")?, std.text.repeat("x", MAX_GREP_FILE_BYTES + 1))? }
+        assert search(tmp.path(), "needle", "logs").0.first_text().ends_with(": big.log, big1.log, big2.log, big3.log, big4.log and 3 more)")
+    }
+}
+
+test "grep that stops at its limit still names the files it left out" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-grep-limit-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.write_text(tmp.join("a.log")?, std.text.repeat("x", MAX_GREP_FILE_BYTES + 1))?
+        std.sys.write_text(tmp.join("b.txt")?, std.text.repeat("needle\n", 300))?
+        let lines = search(tmp.path(), "needle", ".").0.first_text().split("\n")
+        assert lines.len() == 202 && lines[199] == "b.txt:200:needle" && lines[200].contains("truncated at 200") && lines[201].contains("a.log")
+    }
+}

@@ -39,11 +39,16 @@ pub fn trust_store_path() -> str needs { std.sys.Env } {
     std.path.join(sanguine_root(), "trusted-repos.json")
 }
 
+/// `s` without escape codes. Each line is cleaned by itself, because an escape string that a name leaves open hides everything up to its end.
+priv fn clean_lines(s: str) -> str {
+    std.text.join([terminal.sanitize(l) for l in s.split("\n")], "\n")
+}
+
 /// Both writers take out escape codes: names, paths and URLs in the text can come from anywhere.
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
-    if (try std.sys.Stdio.write_out(terminal.sanitize(s))) is .Err(_) {}
+    if (try std.sys.Stdio.write_out(clean_lines(s))) is .Err(_) {}
 }
 
 priv fn write_stderr(s: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln(terminal.sanitize(s))
+    std.sys.Stdio.eprintln(clean_lines(s))
 }

@@ -275,6 +275,37 @@ pub fn resolve_call(name: str, args_json: str) -> (str, str) {
     (inner, nested)
 }
 
+/// The first key that the arguments of a call give twice. Capitals make no difference in the parameters themselves, because some JSON readers take `Command` for `command`. Deeper down a key can be data, such as `Path` and `PATH` in an environment.
+pub fn repeated_key(args: std.json.Value) -> Option<str> {
+    if args is .Object { keys, .. } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            let folded = ""
+            for c in keys[i].chars() { std.text.push_char(mut folded, std.text.fold_char(c)) }
+            if !seen.insert(folded) { return .Some(keys[i].clone()) }
+        }
+    }
+    same_key_twice(args)
+}
+
+/// The first key that one object in `v` has twice.
+priv fn same_key_twice(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { return .Some(keys[i].clone()) }
+                if same_key_twice(values[i]) is .Some(k) { return .Some(k.clone()) }
+            }
+        }
+        .List { items } => for i in 0..items.len() {
+            if same_key_twice(items[i]) is .Some(k) { return .Some(k.clone()) }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// String field `key` of a JSON object.
 pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
     match v.get_view(key) {

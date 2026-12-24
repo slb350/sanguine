@@ -61,7 +61,7 @@ pub struct ExtensionHost {
 }
 
 priv const INIT_PARAMS: str = "{\"protocol_version\":1,\"host\":\"sanguine\",\"capabilities\":[\"ui\",\"tools\",\"hooks\",\"state\"]}"
-/// The least time that an extension gets to start. Its interpreter may need longer for that than any call takes.
+/// The least time that an extension or a stdio MCP server gets to start. Its interpreter may need longer for that than any call takes.
 priv const START_MS: u64 = 5_000
 /// The longest that `session_end` hooks may hold up the exit, all of them together.
 priv const SESSION_END_MS: u64 = 5_000

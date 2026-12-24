@@ -15,13 +15,24 @@ priv fn check_env_status(name: str) -> str needs { std.sys.Env } {
     }
 }
 
-pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
+/// Why there is no key, without what the config has in its place, which can be the key itself.
+priv fn why_no_key(e: sanguine.auth.AuthError) -> str {
+    match e {
+        .MissingEnv { name } => if sanguine.core.is_env_name(name) { "$name is not set" } else { "the variable that api_key_env names is not set" }
+        .EmptySecret { .. } => "the key is empty"
+        .CommandFailed { code, .. } => if code < 0 { "api_key_cmd was stopped before it was done" } else { "api_key_cmd ended with code $code" }
+        .Io { message } | .OAuth { message } => message.clone()
+    }
+}
+
+/// The report of `doctor` on the config, as a run in the folder `cwd` would find it, and on the credentials.
+pub fn build_doctor_report(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let root = sanguine_root()
     let cfg_path = std.path.join(root, "config.toml")
     let cache_path = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
     let has_cache = (try std.sys.Fs.exists(cache_path)).ok() ?? false
 
-    let cfg_status = match (try read_config()) {
+    let cfg_status = match (try checked_config(cwd)) {
         .Ok(c) => if (try std.sys.Fs.exists(cfg_path)).ok() ?? false { "valid (mode=${c.mode.label()}, default=${c.default_model})" } else { "using defaults" }
         .Err(e) => "INVALID: ${e.message}"
     }
@@ -43,13 +54,29 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
     out.push_str("    MINIMAX_API_KEY:    ${check_env_status("MINIMAX_API_KEY")}\n")
     // The config's own words are in it.
-    terminal.sanitize(out.to_str() ?? "")
+    clean_lines(out.to_str() ?? "")
 }
 
 /// Prints what `doctor` found. Returns 1 if the config is wrong, so that a script can use it as a check.
-pub fn run_doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    write_stdout(build_doctor_report())
-    if (try read_config()) is .Err(_) { 1 } else { 0 }
+pub fn run_doctor(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    write_stdout(build_doctor_report(cwd))
+    if (try checked_config(cwd)) is .Err(_) { 1 } else { 0 }
+}
+
+/// The config, if the models that it names exist for a run in the folder `cwd`.
+priv fn checked_config(cwd: str) -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+    let cfg = read_config()?
+    let trusted = sanguine.ext.check_repo_trust(trust_store_path(), cwd) is .Trusted
+    let inv = sanguine.interop.discover_all_with_trust(home_dir(), cwd, sanguine.interop.InteropMountConfig.from_config(cfg.interop), trusted)
+    let reg = build_registry(cfg, inv.models.view_of())
+    let named: Vec<(str, str)> = [("default_model", cfg.default_model.clone())]
+    if !cfg.decision_model.trim().is_empty() { named.push(("decision_model", cfg.decision_model.clone())) }
+    for (setting, model) in named {
+        if (try reg.resolve(model)) is .Err(_) {
+            fail sanguine.llm.ConfigError { message: "$setting is `$model`, but there is no such model or thinking level" }
+        }
+    }
+    cfg
 }
 
 /// `~/.sanguine/config.toml`, or the defaults if there is none. One that can't be read or parsed is
@@ -141,13 +168,7 @@ pub fn refresh_local_providers(
         }
         match (try sanguine.auth.AuthResolver.resolve(source)) {
             .Ok(sec) => resolved_key = sec.expose().to_owned()
-            .Err(e) => {
-                let why = match e {
-                    .MissingEnv { name } => if sanguine.core.is_env_name(name) { "$name is not set" } else { "the variable that api_key_env names is not set" }
-                    _ => format_local_refresh_error(std.text.show(e), "")
-                }
-                write_stderr("sanguine: warning: no credentials for local provider `${p.name}` ($why); probing without")
-            }
+            .Err(e) => write_stderr("sanguine: warning: no credentials for local provider `${p.name}` (${why_no_key(e)}); probing without")
         }
         if !resolved_key.is_empty() {
             headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $resolved_key" })
