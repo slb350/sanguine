@@ -22,7 +22,8 @@ pub struct Ask {
 }
 
 pub enum WorkerCmd {
-    RunTurn { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
+    /// `queued` says that `Esc` took the prompt out of the inbox.
+    RunTurn { text: str, images: Vec<sanguine.core.ContentBlock> = [], queued: bool = false }
     SwitchMode { mode: sanguine.core.ExecutionMode }
     SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel }
     SwitchBranch { leaf_id: str }
@@ -198,12 +199,14 @@ priv fn WorkerCtx.switch_model(
     sanguine.curl.CurlSys,
     sanguine.auth.AuthResolver,
 } {
-    let key = try sanguine.ext.resolve_model_key(spec, w.cfg, w.extras.auth_store_path)
-    let .Ok(api_key) = move key else {
-        let hint = if spec.auth_mode == .OAuth { "run `sanguine auth login ${spec.provider}`" } else { "check `sanguine doctor`" }
-        let kept = std.sync.Shared.with_mutex(w.sess) { s => s.pinned_selector() }
-        w.notice("no credentials for `${spec.provider}` ($hint); kept $kept", .Warning)
-        return
+    let api_key = match (try sanguine.ext.resolve_model_key(spec, w.cfg, w.extras.auth_store_path)) {
+        .Ok(key) => key
+        .Err(e) => {
+            let hint = if spec.auth_mode == .OAuth { "; run `sanguine auth login ${spec.provider}`" } else { "" }
+            let kept = std.sync.Shared.with_mutex(w.sess) { s => s.pinned_selector() }
+            w.notice("no credentials for `${spec.provider}` (${sanguine.ext.why_no_key(e)}$hint); kept $kept", .Warning)
+            return
+        }
     }
     let ts = sanguine.core.wall_ms()
     let (selector, rows) = std.sync.Shared.with_mutex(w.sess) { mut s =>
@@ -389,7 +392,7 @@ priv fn WorkerCtx.poll_children(w: WorkerCtx) -> bool needs { std.sys.Clock, std
 }
 
 /// Does what is asked until shutdown. The UI hears `WorkerBusy` when there is something to do, and
-/// `WorkerIdle` once all of it is done.
+/// `WorkerIdle` once all of it is done, with how much of what it sent that covers.
 priv fn worker_loop(
     w: WorkerCtx,
     cmds: std.sync.Channel<Ask>,
@@ -417,16 +420,17 @@ priv fn worker_loop(
     let quiet = true
     let busy = false
     while !std.tasks.scope_cancelled() {
+        let upto = sent_so_far(w.jobs)
         if cmds.len() == 0 {
             while late.pop_front() is .Some(p) { held.push_back(move p) }
-            if busy && held.is_empty() {
+            if busy && held.is_empty() && inbox.len() == 0 {
                 busy = false
-                w.tell(.WorkerIdle)
+                w.tell(.WorkerIdle { upto })
             }
         }
         // What extensions queue in response to something is as old as that is.
         let asked_at = esc_presses(w.jobs)
-        let wait_ns = if quiet && held.is_empty() { IDLE_POLL_NS } else { 0u64 }
+        let wait_ns = if quiet && held.is_empty() && inbox.len() == 0 { IDLE_POLL_NS } else { 0u64 }
         quiet = true
         let next = cmds.recv_timeout(wait_ns)
         match move next {
@@ -441,13 +445,13 @@ priv fn worker_loop(
                     w.tell(.WorkerBusy)
                 }
                 match ask.cmd {
-                    .RunTurn { text, images } => held.push_back(HeldPrompt {
-                        prompt: sanguine.agent.QueuedPrompt { text: text.clone(), typed: true, images: images.clone() },
-                        asked_at: ask.asked_at,
-                    })
+                    .RunTurn { text, images, queued } => {
+                        let p = HeldPrompt { prompt: sanguine.agent.QueuedPrompt { text: text.clone(), typed: true, images: images.clone() }, asked_at: ask.asked_at }
+                        if queued { put_back(mut late, move p) } else { held.push_back(move p) }
+                    }
                     .Compact { instructions } => {
                         w.run_compact(instructions, ask.asked_at, inbox)
-                        asked_at = esc_presses(w.jobs)
+                        asked_at = ask.asked_at
                     }
                     _ => asked_at = w.handle(ask)
                 }
@@ -465,6 +469,16 @@ priv fn worker_loop(
         while waiting.pop_front() is .Some(p) { held.push_back(HeldPrompt { prompt: move p, asked_at }) }
         w.collect_prompts(asked_at, inbox, mut late)
     }
+}
+
+/// Puts `p`, which `Esc` took out of the inbox, behind what the worker had from there by then and ahead of what came in since.
+priv fn put_back(mut late: std.VecDeque<HeldPrompt>, move p: HeldPrompt) {
+    let since: Vec<HeldPrompt> = []
+    while late.back() is .Some(last) && last.asked_at > p.asked_at {
+        if late.pop_back() is .Some(h) { since.push(move h) }
+    }
+    late.push_back(move p)
+    while since.try_pop() is .Some(h) { late.push_back(move h) }
 }
 
 /// Gives a prompt that won't be sent back to the user, unless an extension wrote it.
@@ -489,13 +503,15 @@ priv fn WorkerCtx.collect_prompts(
     asked_at: u64,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     mut held: std.VecDeque<HeldPrompt>,
-) needs { std.sys.Fs, std.sys.Clock } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now = esc_presses(w.jobs)
+    // What an extension wrote before the press may not have been read yet, and would pass for something new later.
+    if now != asked_at { let _ = w.poll_children() }
     for text in w.take_ext_prompts() {
         held.push_back(HeldPrompt { prompt: sanguine.agent.QueuedPrompt { text: text.clone(), typed: false }, asked_at })
     }
     // `Esc` empties the inbox itself, so what the user wrote there came later. What extensions put
     // there belongs to the turn it came out of.
-    let now = esc_presses(w.jobs)
     for p in sanguine.agent.take_inbox(inbox) {
         held.push_back(HeldPrompt { asked_at: if p.typed { now } else { asked_at }, prompt: p.clone() })
     }

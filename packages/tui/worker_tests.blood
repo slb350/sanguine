@@ -69,10 +69,14 @@ priv enum Step {
     /// The same, for after the turn.
     TypeAhead { text: str }
     Esc
+    /// Stores a login for Codex that can't be renewed, and is spent if `expires_at_ms` is 1. With 0 it never is.
+    LogIn { expires_at_ms: u64 }
     /// Until the worker has done everything it was asked to.
     UntilIdle
     UntilTurnDone
     UntilToast { text: str }
+    /// Until a notice or an error has this in it.
+    UntilSaid { text: str }
     /// Until the model has been sent this many requests.
     UntilAsked { times: u64 }
     /// Long enough for the worker to have gone back to waiting.
@@ -81,9 +85,10 @@ priv enum Step {
 
 priv fn step_done(step: Step, m: UiMsg) -> bool {
     match step {
-        .UntilIdle => m is .WorkerIdle
+        .UntilIdle => m is .WorkerIdle { .. }
         .UntilTurnDone => m is .AgentEv { ev } && ev is .TurnDone { .. }
         .UntilToast { text: wanted } => m is .ExtToast { text, .. } && text == wanted
+        .UntilSaid { text: wanted } => (m is .StatusNotice { text, .. } && text.contains(wanted)) || (m is .AgentEv { ev } && ev is .Error { message } && message.contains(wanted))
         _ => true
     }
 }
@@ -156,16 +161,13 @@ priv fn drive(
             let worker = fork { run_worker(ctx, cmds, inbox, quit.token()) }
             for step in move steps {
                 match step {
-                    .Do { cmd } => {
-                        let _ = cmds.send(Ask { cmd: cmd.clone(), asked_at: esc_presses(jobs) })
-                    }
-                    .Type { text } => {
-                        let _ = inbox.send(.UserSteer { text: text.clone(), typed: true })
-                    }
-                    .TypeAhead { text } => {
-                        let _ = inbox.send(.UserFollowUp { text: text.clone(), typed: true })
-                    }
+                    .Do { cmd } => ask(cmds, jobs, cmd.clone())
+                    .Type { text } => pass_on(inbox, jobs, .UserSteer { text: text.clone(), typed: true })
+                    .TypeAhead { text } => pass_on(inbox, jobs, .UserFollowUp { text: text.clone(), typed: true })
                     .Esc => stop_everything(cmds, inbox, jobs)
+                    .LogIn { expires_at_ms } => {
+                        let _ = try sanguine.auth.AuthStore.save_token_locked(extras.auth_store_path, "openai-codex", sanguine.auth.OAuthToken { access_token: "at", expires_at_ms })
+                    }
                     .UntilAsked { times } => {
                         while (std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }) < times {
                             if quit.token().wait_timeout(5_000_000) { break }
@@ -313,8 +315,33 @@ test "switching models resolves the key in the worker and keeps the old model wh
         for m in log.msgs {
             if m.1 is .StatusNotice { text } { notices.push(text.clone()) }
         }
-        assert notices.len() == 2 && notices[0].contains("switched model") && notices[1].contains("no credentials")
+        assert notices.len() == 2 && notices[0].contains("switched model") && notices[1].contains("no credentials for `zai` (NOT_GIVEN is not set)")
         assert log.session.contains("glm-5.4:low") && !log.session.contains("glm-5.4:high")
+    }
+}
+
+test "a login that is missing or spent says so, and how to get a new one" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-login-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let extras = plain_extras(tmp.path())
+        extras.auth_store_path = tmp.join("auth.json")?
+        let (codex, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("openai-codex/gpt-6.2-sol:high")?
+        let to_codex: WorkerCmd = .SwitchModel { spec: move codex, thinking: lvl }
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: to_codex.clone() }, .UntilSaid { text: "no stored" }, .LogIn { expires_at_ms: 1 }, .Do { cmd: to_codex.clone() }, .UntilSaid { text: "needs refreshing" },
+            .LogIn { expires_at_ms: 0 }, .Do { cmd: move to_codex }, .UntilSaid { text: "switched model" }, .LogIn { expires_at_ms: 1 }, .Do { cmd: .RunTurn { text: "hi" } }, .UntilSaid { text: "could not refresh" },
+        ], extras)?
+        let said: Vec<str> = []
+        for (_, m) in log.msgs {
+            if m is .StatusNotice { text, .. } { said.push(text.clone()) }
+            if m is .AgentEv { ev } && ev is .Error { message } { said.push(message.clone()) }
+        }
+        let login = "run `sanguine auth login openai-codex`"
+        let spent = "OAuth token for `openai-codex` needs refreshing but has no refresh_token"
+        assert said.len() == 4 && said[2].contains("switched model")
+        assert said[0].contains("(no stored OAuth token for `openai-codex`; ${login})") && said[1].contains("(${spent}; ${login})")
+        assert said[3] == "could not refresh the login for `openai-codex` (${login} if this keeps happening): ${spent}"
     }
 }
 

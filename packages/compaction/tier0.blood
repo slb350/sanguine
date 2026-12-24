@@ -166,17 +166,19 @@ priv fn compute_protected_start(effective: [sanguine.core.SessionEntry], active_
 /// Scans all active `.Tool` entries older than the protected 20% window in a single pass for
 /// bulky non-diff text (`> TIER0_MASK_TEXT_BYTES`) and stale tool `.Image` blocks. Returns `.NoOp`
 /// (without writing any artifacts) when total savings are below `TIER0_MIN_GAIN_PCT` of `n_ctx`.
+/// With `newest_too`, nothing is protected, and any savings will do.
 pub fn run_tier0_mask(
     session_id: str,
     branch: [sanguine.core.SessionEntry],
     n_ctx: u64,
+    newest_too: bool = false,
 ) -> Tier0Outcome needs { sanguine.core.ArtifactStore } {
     if branch.is_empty() || n_ctx == 0u64 {
         return .NoOp
     }
     let effective = apply_masks(branch.to_vec())
     let active_start = active_start_after_compaction(effective.view_of())
-    let protect_from = compute_protected_start(effective.view_of(), active_start, n_ctx)
+    let protect_from = if newest_too { effective.len() } else { compute_protected_start(effective.view_of(), active_start, n_ctx) }
     if protect_from <= active_start {
         return .NoOp
     }
@@ -254,7 +256,7 @@ pub fn run_tier0_mask(
         }
     }
 
-    let min_gain = (n_ctx * TIER0_MIN_GAIN_PCT) / 100u64
+    let min_gain = if newest_too { 0 } else { (n_ctx * TIER0_MIN_GAIN_PCT) / 100u64 }
     if candidates.is_empty() || est_saved < min_gain || est_saved == 0u64 {
         return .NoOp
     }

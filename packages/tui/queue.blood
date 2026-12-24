@@ -338,14 +338,17 @@ priv fn stop_everything(
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
             .UserSteer { text, typed: true, images } | .UserFollowUp { text, typed: true, images } => {
-                called_off.push(Ask { cmd: .RunTurn { text, images: move images }, asked_at })
+                called_off.push(Ask { cmd: .RunTurn { text, images: move images, queued: true }, asked_at })
             }
             _ => {}
         }
     }
     // After the inbox, so that nothing in it passes for something newer.
     press_esc(jobs)
-    for a in move called_off { let _ = cmds.send(move a) }
+    for a in move called_off {
+        let _ = cmds.send(move a)
+        count_sent(jobs)
+    }
 }
 
 /// The notice while the worker winds down what `Esc` cancelled.

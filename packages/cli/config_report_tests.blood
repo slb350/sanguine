@@ -163,6 +163,14 @@ test "a missing key has a reason, and it doesn't show what the config has in the
             }
             assert !said.contains("SECRET789")
         }
+        let _ = doctor_for("default_model = \"lan/m\"\ndecision_model = \"zai/glm-5.4:high\"\n[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[providers.zai]\napi_key_cmd = [\"sh\", \"-c\", \"exit 3\", \"sk-SECRET789\"]\n[models.\"lan/m\"]\nn_ctx = 9000\n")?
+        let opts = RunOptions { model: .None, mode: .None, session_id: .None, continue_last: false, flags: RuntimeFlags {} }
+        let _ = run_print("hi", opts, RunPlace { cwd: "/w", home: "/home/tester", sessions_dir: "/sessions", clean_env: [] })
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("decision_model `zai/glm-5.4:high`: api_key_cmd ended with code 3") && !said.contains("SECRET789")
+        let _ = doctor_for("default_model = \"openai-codex/gpt-6.2-sol:high\"\n")?
+        let _ = run_print("hi", opts, RunPlace { cwd: "/w", home: "/home/tester", sessions_dir: "/sessions", clean_env: [] })
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("missing credentials for `openai-codex`: no stored OAuth token for `openai-codex` (run `sanguine auth login openai-codex`)")
     }
 }
 
@@ -180,5 +188,14 @@ test "interop import says what was in the way" {
         }
         assert run_interop_import("/w/rules.md", "/w/AGENTS.md") == 0
         assert std.sys.Fs.read_text("/w/AGENTS.md")?.contains("be brief")
+    }
+}
+
+test "a server that can't be probed is named without its path, which can hold a key" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Live } {
+        let lan = "[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/SECRET789/v1\"\n"
+        let _ = refresh_local_providers("/cache", sanguine.llm.SanguineConfig.parse_toml(lan)?)
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("`lan` (http://127.0.0.1:1)") && !said.contains("SECRET789")
     }
 }

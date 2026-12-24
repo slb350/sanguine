@@ -37,6 +37,35 @@ priv layer EscAt(point: sanguine.core.HookPoint): sanguine.core.HookBus needs { 
     fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
 }
 
+/// `Esc` while `point` runs. Notes every hook in `fired`.
+priv layer EscAtNoted(point: sanguine.core.HookPoint, fired: std.sync.Shared<std.sync.Mutex<Vec<sanguine.core.HookPoint>>>): sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(at: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        std.sync.Shared.with_mutex(fired) { mut f => f.push(at) }
+        if at == point && cancel is .Some(tok) { tok.cancel() }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+/// `Esc` and then a new prompt, right after the `pre_request` hooks.
+priv layer EscAndType(stop: std.sync.Shared<std.sync.Mutex<std.tasks.CancelSource>>, inbox: std.sync.Sink<sanguine.core.InboxEvent>, armed: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(at: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if at == .PreRequest { let _ = std.sync.Shared.with(armed) { a => a.fetch_add(1, .SeqCst) } }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        let n = std.sync.Shared.with(armed) { a => a.load(.SeqCst) }
+        if n == 1 {
+            let _ = std.sync.Shared.with(armed) { a => a.fetch_add(1, .SeqCst) }
+            std.sync.Shared.with_mutex(stop) { s => s.cancel() }
+            let _ = inbox.send(.UserSteer { text: "typed since", typed: true })
+        }
+        []
+    }
+}
+
 priv fn calls_edit() -> sanguine.llm.StubResponse {
     chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 }
@@ -315,5 +344,63 @@ test "the session file tells what the user wrote from what an extension wrote" {
             if e.kind is .Message { msg } { read.push((msg.text(), msg.automatic)) }
         }
         assert read == [("typed", false), ("a rule", true), ("typed too", false), ("a1", false)]
+    }
+}
+
+test "once Esc was pressed, no hook hears of a request that is not made" {
+    let too_long = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 400u16, body: "too long", error_code: .Some("context_length_exceeded") }) }
+    // Before the first request, and in the compaction before the second try, when old tool output has already made room.
+    let cases: Vec<(sanguine.core.HookPoint, Vec<sanguine.llm.StubResponse>)> = [(.ContextBuild, [says("a1")]), (.PreCompact, [move too_long, says("a1")])]
+    for (point, replies) in move cases {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))
+        defer std.sync.Shared.release_mutex(move stub)
+        let fired = std.sync.Shared.new_mutex<Vec<sanguine.core.HookPoint>>([])
+        defer std.sync.Shared.release_mutex(move fired)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), EscAtNoted(point, fired),
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox =>
+                add_history(mut sess)
+                append_entry(mut sess, 3, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c0", name: "read", args_json: "{}" }] } })
+                append_entry(mut sess, 4, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "c0", content: [.Text { text: std.text.repeat("old ", 30_000) }], is_error: false }] } })
+                append_entry(mut sess, 5, .Message { msg: sanguine.core.Message.assistant_text(std.text.repeat("later words ", 20_000)) })
+                sess.model_spec.n_ctx = 200_000
+            })?
+            let requests = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+            let hooks = std.sync.Shared.with_mutex(fired) { f => f.clone() }
+            assert run.outcome == .Cancelled && hooks.contains(point) && requests == (if point == .PreCompact { 1u64 } else { 0u64 })
+            for told in [sanguine.core.HookPoint.PreRequest, .PostRequest] { assert [h for h in hooks if h == told].len() == requests }
+        }
+    }
+}
+
+test "a prompt typed right after Esc is not taken into the turn that Esc stopped" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let typing = inbox.sink()
+    defer std.sync.Sink.release(move typing)
+    let events = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let stop = std.sync.Shared.new_mutex(cs.share())
+    defer std.sync.Shared.release_mutex_with(move stop, { move s => std.tasks.CancelSource.close(move s) })
+    let armed = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move armed)
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), EscAndType(stop, typing, armed),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+        assert run_turn(mut sess, "go", inbox, sink, cs.token()) == .Cancelled
+        assert trace_of(events) == ["> go", "cancelled"] && [p.text.clone() for p in take_inbox(inbox)] == ["typed since"]
     }
 }

@@ -250,6 +250,8 @@ priv fn run_model_step(
     std.sys.Clock,
     std.tasks.Tasks,
 } {
+    // Neither hook is to hear of a request that is not made.
+    if cancel.is_cancelled() { return .Cancelled {} }
     let selector = sess.pinned_selector()
     let pre = sanguine.core.HookBus.fire(.PreRequest, "{\"model\":${std.json.encode(selector)}}", .Some(cancel))
     // PostRequest ALWAYS fires once PreRequest was invoked, including on deny, error, or cancel.
@@ -264,6 +266,8 @@ priv fn run_model_step(
     }
 
     drain_hook_signals(mut sess, inbox, out_events, cancel)
+    // What is in the inbox after a cancel was typed since, and is not for this turn.
+    if cancel.is_cancelled() { return .Cancelled {} }
     take_steers(mut sess, inbox, mut pending, out_events)
     let (req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
     sess.last_budget = budget

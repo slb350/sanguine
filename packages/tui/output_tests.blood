@@ -35,6 +35,23 @@ test "codes that move the cursor or erase a line are applied to a command's outp
         ("abcdef\u{1b}[3D\u{1b}[K", "abc"), ("abc\u{1b}[1K", ""), ("ab\u{1b}[10Gc", "ab       c"),
         // Nothing makes a line longer than its window but text.
         ("a\u{1b}[4000000000Gb", "a${std.text.repeat(" ", 118)}b"),
+        // Each column of a tab can be written to, and one half of a wide character takes the other with it.
+        ("\t\u{1b}[3GX", "  X"), ("a\tb\u{1b}[4GX", "a  X b"), ("日\u{1b}[1DX", " X"), ("日本\r\u{1b}[1Cx", " x本"), ("日\u{8}日本\u{8}本 _\u{8}語", "日本 語"),
+        // To the line of the cursor, erasing the screen is erasing the line.
+        ("hello!!\r\u{1b}[2Jworld", "world"), ("hello!!\u{1b}[3D\u{1b}[1J", "     !!"), ("hello!!\r\u{1b}[Jab", "ab"),
+        // These look like codes that erase, and are others.
+        ("hello!!\r\u{1b}[?2Jworld", "world!!"), ("hello\u{1b}[?1K", "hello"), ("hello\r\u{1b}[?K", "hello"), ("hello\r\u{1b}[2 K", "hello"), ("hello\r\u{1b}[3J", "hello"),
+    ] { assert output_text(raw) == shown }
+}
+
+test "a command's line that is too long for its terminal keeps the rows that nothing can go back to" {
+    let long = std.text.repeat("abcdefghij", 15)
+    let first = long[0..120].clone()
+    for (raw, shown) in [
+        ("error: ${long[7..150]}\r\u{1b}[K", "error: ${long[7..120]}"), ("${long}\rdone", "${first}\ndone${long[124..150]}"), ("${long}\r", long.clone()), ("${long}\r\u{1b}[0m", long.clone()),
+        ("\u{1b}[31m${long}\u{1b}[0m", long.clone()), ("${long}\u{1b}[2K\r50%\r99%", "${first}\n99%"), ("${long[0..119]}日\u{1b}[0m本", "${long[0..119]}日本"), ("${long}${long}\u{1b}[1Gx", "${long}${long[0..90]}\nx${long[91..150]}"),
+        // A tab moves over what is there.
+        ("Starting the server\r\t\t\t\t[ OK ]", "Starting the server         [ OK ]"), ("abcdefgh\r\tX", "abcdefghX"), ("\u{1b}[1ma\tb\u{1b}[0m", "a    b"),
     ] { assert output_text(raw) == shown }
 }
 

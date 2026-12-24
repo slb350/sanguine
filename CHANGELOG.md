@@ -41,16 +41,17 @@ Fixed:
 - A tool call whose arguments give a key twice is refused, also when an extension rewrote them. Two parameters that differ only in capitals count as the same key. An extension that guards commands could check one value while the tool used the other.
 - An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
 - Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
-- Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay.
+- Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay, and so may a piece of the frame when the width changes several times in a moment.
 - Quitting during a reply keeps what there is of it in the terminal, and names the prompts that no turn has taken.
 - A line that Markdown takes for a link definition, such as `[Answer]: 42`, was missing from replies.
 - Without a terminal, `sanguine` exited with 1 and no message. It now says that it needs one.
 - A second `Enter` while an image was still loading from the clipboard replaced the prompt that waited for it.
 - `Ctrl` shortcuts work on keyboard layouts without Latin letters, in terminals with the Kitty keyboard protocol.
 - Tool output no longer replaces the notice line.
+- The checkpoint before the first change of a turn went through ignored folders such as `node_modules` too. With 280,000 files in one, the tool call waited for half a minute.
 - The `/rewind` preview and the diff of an edit were empty for files that are not UTF-8.
-- `grep` and `find` on a single file left out its name. `grep` also said `(no matches)` for files that it had skipped. It now searches files that are not UTF-8, refuses a single file that is binary or over 2 MiB, and names the files that it left out of a folder because they are too large or unreadable.
-- A first prompt that took up more than 75% of the context window was shortened before the model had read it. An automatic compaction now leaves alone what the model has not answered, and a briefing keeps both ends of a long prompt.
+- `grep` and `find` on a single file left out its name. `grep` also said `(no matches)` for files that it had skipped. It now searches files that are not UTF-8, refuses a single file that is binary or over 2 MiB, and names the files that it left out of a folder because they are too large or unreadable, and the folders that it could not open.
+- A first prompt that took up more than 75% of the context window was shortened before the model had read it. An automatic compaction now leaves alone what the model has not answered, and a briefing keeps both ends of a long prompt. If new tool results alone are too long for the window, the model gets the start of each and can read on in an artifact.
 - A steer that an extension sends from `pre_compact`, `post_compact` or `pre_request` goes into the request being prepared. It used to start a turn of its own, and one sent from every `pre_request` never let the session stop.
 - `/rewind` gives back all the prompts that the turn began with. It gave back only the first.
 - A prompt stopped with `Esc` or by quitting while a `turn_start` hook runs no longer goes into the session. `Esc` puts it back into the input line.
@@ -59,8 +60,8 @@ Fixed:
 - A prompt that an extension queued during `/compact` was lost, and `/compact` reported a failure when there was nothing to compact.
 - An unknown setting in `config.toml`, a value of the wrong kind, a `base_url` that is no http or https address, or a model name that no model can have is an error that says where it is, without repeating what may be an API key. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
 - `sanguine doctor` and `sanguine interop inspect` printed escape codes from the files they read to the terminal, which let a repository hide its own entries.
-- `sanguine models refresh` printed the program that `api_key_cmd` names, which is the key itself if somebody put it there. A missing key now comes with the reason, such as the exit code of `api_key_cmd`.
-- `sanguine interop inspect` shows only the host of an MCP address, since some services put the key in the path. A key variable written as `${NAME}` in `pi`'s `models.json` is found.
+- `sanguine models refresh` printed the program that `api_key_cmd` names, which is the key itself if somebody put it there, and the path of a server that it could not reach. A missing key or login now comes with the reason, such as the exit code of `api_key_cmd`.
+- `sanguine interop inspect` shows only the host of an MCP address and the program of a stdio server, since the rest can have a key in it. A key variable written as `${NAME}` in `pi`'s `models.json` is found.
 - `sanguine interop import` gave the same message for a missing source and a refused target. It now says what was in the way.
 - A stdio MCP server gets at least 5 seconds to start, even if `timeoutMs` is shorter.
 

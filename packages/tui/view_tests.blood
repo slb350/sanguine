@@ -53,6 +53,75 @@ test "Ctrl+F there and back keeps the place" {
     assert row_span(frame_text(mut st, 80, 30)) == before
 }
 
+/// Goes inline as the app does it, with a frame in each of the widths, and back.
+priv fn inline_and_back(mut st: AppState, widths: [u16]) {
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    let _ = format_inline_transition_output(mut st, .FullscreenToInline)
+    for cols in widths { let _ = frame_text(mut st, cols, 16) }
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+}
+
+/// How much comes before `row` in a text where every ten letters say where they are.
+priv fn numbered_before(row: str) -> u64 {
+    let at = (row.find("abc") ?? 0) + 4
+    ((row[at..at + 6].parse_u64() ?? 0) - 100_000) * 10 - at
+}
+
+test "Ctrl+F there and back keeps the place inside a long text, whatever rows it has inline" {
+    let numbered = std.text.join(["${100_000 + i}abcd" for i in 0..900u64], "")
+    for text in [std.text.replace(numbered, "d", " "), numbered.clone(), "```\n${numbered}\n```"] {
+        for live in [false, true] {
+            for pages in 1..4u64 {
+                let st = layout_state(true)
+                st.push_transcript_line("user", "before")
+                if live { st.apply_agent_event(.TextDelta { text: text.clone() }) } else { st.push_transcript_line("assistant", text) }
+                page_up(mut st, pages, 80, 30)
+                let before = frame_rows(mut st, 80, 30)
+                let top = numbered_before(before[0].trim())
+                inline_and_back(mut st, [80u16])
+                assert frame_rows(mut st, 80, 30) == before
+                for cols in [61u16, 118u16, 33u16] {
+                    inline_and_back(mut st, [70u16, cols])
+                    let row = frame_rows(mut st, cols, 30)[0].trim().clone()
+                    assert numbered_before(row) <= top && top < numbered_before(row) + row.len()
+                }
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+                st.end_live_reply()
+                let _ = frame_text(mut st, 70, 16)
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+                assert frame_rows(mut st, 80, 30) == before
+            }
+        }
+    }
+}
+
+test "Ctrl+F there and back shows the same rows, blank ones at the top and what is above the first of them too" {
+    let paragraphs = std.text.join(["paragraph ${i}" for i in 0..60u64], "\n\n")
+    let code = "```\n${std.text.repeat("0123456789", 200)}\n```"
+    for rows in [30u16, 31u16] {
+        for pages in 1..12u64 {
+            let st = layout_state(true)
+            for text in [code.clone(), paragraphs.clone(), code.clone(), "short", paragraphs.clone()] { st.push_transcript_line("assistant", text) }
+            page_up(mut st, pages, 80, rows)
+            let before = frame_rows(mut st, 80, rows)
+            inline_and_back(mut st, [80u16])
+            assert (rows, pages, frame_rows(mut st, 80, rows)) == (rows, pages, before)
+        }
+    }
+}
+
+test "inline lays out nothing that the scrollback has, also when fullscreen was scrolled" {
+    let st = many_calls()
+    page_up(mut st, 40, 80, 30)
+    inline_and_back(mut st, [])
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    let rows = plain_rows(st.display_lines)
+    for cols in [70u16, 50u16] {
+        let _ = frame_text(mut st, cols, 16)
+        assert st.old_items == st.transcript.len() && plain_rows(st.display_lines) == rows
+    }
+}
+
 test "a prompt that is sent comes into view" {
     for busy in [false, true] {
         let st = layout_state(true)

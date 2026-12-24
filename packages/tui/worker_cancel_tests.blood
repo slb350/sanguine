@@ -204,7 +204,7 @@ test "Esc ends the wait for a turn_end hook, before which the UI stays busy" {
             .Do { cmd: .RunTurn { text: "go" } }, .UntilTurnDone, .Pause { ms: 200 }, .Esc, .UntilIdle, .Pause { ms: 1500 },
         ], plain_extras(tmp.path()))?
         let done = first_ms(log, { m => m is .AgentEv { ev } && ev is .TurnDone { .. } })
-        let idle = first_ms(log, { m => m is .WorkerIdle })
+        let idle = first_ms(log, { m => m is .WorkerIdle { .. } })
         assert idle >= done + 150 && idle < done + 700
         assert log.bodies.len() == 1
     }
@@ -219,7 +219,7 @@ test "Esc gives up on extensions that are slow to start in /reload" {
             .Do { cmd: .Reload }, .Pause { ms: 300 }, .Esc, .UntilIdle, .Do { cmd: .RunTurn { text: "next" } }, .UntilIdle,
         ], plain_extras(tmp.path()))?
         let busy = first_ms(log, { m => m is .WorkerBusy })
-        let idle = first_ms(log, { m => m is .WorkerIdle })
+        let idle = first_ms(log, { m => m is .WorkerIdle { .. } })
         assert idle - busy < 2_000
         assert log.msgs.any({ m => m.1 is .StatusNotice { text } && text.contains("cancelled") })
         assert log.bodies.len() == 1 && std.sys.Fs.read_text(ran)?.starts_with("initialize")

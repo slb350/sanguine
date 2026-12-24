@@ -20,7 +20,8 @@ pub enum UiMsg {
     WithdrawApproval { id: u64 }
     /// The worker has started something that `Esc` can stop, other than a turn.
     WorkerBusy
-    WorkerIdle
+    /// The worker has dealt with the first `upto` things that were sent to it.
+    WorkerIdle { upto: u64 = 0 }
     ImageAttached { block: sanguine.core.ContentBlock }
     PasteDone { block: Option<sanguine.core.ContentBlock>, notice: str, level: sanguine.core.NoticeLevel = .Info }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
@@ -107,8 +108,8 @@ pub struct AppState {
     pub last_shown_role: str = ""
     /// The row at the top of the view in fullscreen, or none while the view follows the end.
     pub scroll_top: Option<u64> = .None
-    /// When a long item fills the view, how much of its text is above the view. It outlasts the rows, which start elsewhere at every width.
-    pub scroll_text: u64 = 0
+    /// What `scroll_top` was set to. The next layout finds its row again from this.
+    pub place: Place = Place {}
     /// What the last fullscreen frame showed of the transcript.
     pub view: TranscriptView = TranscriptView {}
     pub layout: TranscriptLayout = TranscriptLayout {}
@@ -129,6 +130,8 @@ pub struct AppState {
     pub queued: Vec<QueuedLine> = []
     /// The prompt that is in the transcript already, from when it was sent, though the model has yet to get it.
     pub sent: Option<str> = .None
+    /// How much was sent to the worker so far, as `JobState` counts it.
+    priv asked: u64 = 0
     /// Notes that go below the reply in progress.
     pub after_reply: Vec<str> = []
     /// Set with `notify`.
@@ -379,8 +382,7 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
         }
         .PromptUnsent { text, images } => {
             if s.sent == .Some(text.clone()) {
-                s.sent = .None
-                s.drop_unread_prompt()
+                let _ = s.drop_unread_prompt()
             } else {
                 s.forget_queued(text)
             }

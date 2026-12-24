@@ -256,7 +256,7 @@ priv fn refresh_locked(
         return cur
     }
     let .Some(rt) = cur.refresh_token else {
-        fail AuthError.OAuth { message: "OAuth token for `$provider` needs refreshing but has no refresh_token; run `sanguine auth login $provider`" }
+        fail AuthError.OAuth { message: "OAuth token for `$provider` needs refreshing but has no refresh_token" }
     }
     let next_tok = refresh_fn(rt)?
     if next_tok.refresh_token is .None {

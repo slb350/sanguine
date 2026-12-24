@@ -123,11 +123,10 @@ priv fn field(text: str) -> str {
     out
 }
 
-/// `url` up to the end of its host and port, because some MCP services put the key in the path.
-priv fn server_of(url: str) -> str {
-    let shown = sanguine.core.redact_url_secrets(url)
-    let host = if (try shown.find("://")) is .Ok(at) { at + 3 } else { 0 }
-    shown[0..std.text.find_byte_from(shown, host, { b => b == '/' }) ?? shown.len()].clone()
+/// The program in `command`. A whole command line put there by mistake can have a key in it, in a variable before the program too.
+priv fn program_of(command: str) -> str {
+    let end = std.text.find_byte_from(command, 0, { b => b <= ' ' || b == '=' }) ?? command.len()
+    if end == command.len() { command.clone() } else { "${command[0..end]} ..." }
 }
 
 /// Formats a human-readable, redacted inspection report of all discovered interop assets.
@@ -137,8 +136,8 @@ pub fn format_inspect_report(inv: InteropInventory) -> str {
     out.push_str("  MCP servers (${inv.mcp_servers.len()}):\n")
     for s in inv.mcp_servers {
         let kind_lbl = match s.transport {
-            .Stdio { command, .. } => "stdio (${field(command)})"
-            .StreamableHttp { url, .. } => "http (${field(server_of(url))})"
+            .Stdio { command, .. } => "stdio (${field(program_of(command))})"
+            .StreamableHttp { url, .. } => "http (${field(sanguine.core.url_server(url))})"
         }
         out.push_str("    - ${field(s.name)} [${field(s.source)}]: $kind_lbl\n")
     }
@@ -146,7 +145,7 @@ pub fn format_inspect_report(inv: InteropInventory) -> str {
     for m in inv.models {
         let key_note = if m.api_key_env.is_empty() {
             "no env var"
-        } else if sanguine.core.is_env_name(m.api_key_env, true) {
+        } else if sanguine.core.is_env_name(m.api_key_env, m.api_key_env.len() < 20) {
             "env:${m.api_key_env}"
         } else {
             "env var with an unusual name"

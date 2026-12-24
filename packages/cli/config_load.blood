@@ -15,16 +15,6 @@ priv fn check_env_status(name: str) -> str needs { std.sys.Env } {
     }
 }
 
-/// Why there is no key, without what the config has in its place, which can be the key itself.
-priv fn why_no_key(e: sanguine.auth.AuthError) -> str {
-    match e {
-        .MissingEnv { name } => if sanguine.core.is_env_name(name) { "$name is not set" } else { "the variable that api_key_env names is not set" }
-        .EmptySecret { .. } => "the key is empty"
-        .CommandFailed { code, .. } => if code < 0 { "api_key_cmd was stopped before it was done" } else { "api_key_cmd ended with code $code" }
-        .Io { message } | .OAuth { message } => message.clone()
-    }
-}
-
 /// The report of `doctor` on the config, as a run in the folder `cwd` would find it, and on the credentials.
 pub fn build_doctor_report(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let root = sanguine_root()
@@ -168,13 +158,13 @@ pub fn refresh_local_providers(
         }
         match (try sanguine.auth.AuthResolver.resolve(source)) {
             .Ok(sec) => resolved_key = sec.expose().to_owned()
-            .Err(e) => write_stderr("sanguine: warning: no credentials for local provider `${p.name}` (${why_no_key(e)}); probing without")
+            .Err(e) => write_stderr("sanguine: warning: no credentials for local provider `${p.name}` (${sanguine.ext.why_no_key(e)}); probing without")
         }
         if !resolved_key.is_empty() {
             headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $resolved_key" })
         }
         let url = "${base_trimmed}/models"
-        let safe_url = sanguine.core.redact_url_secrets(url)
+        let safe_url = sanguine.core.url_server(url)
         let res = try sanguine.curl.fetch_json(url, headers, 5_000)
         match move res {
             .Ok(json) => {

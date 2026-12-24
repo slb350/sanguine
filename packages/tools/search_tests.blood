@@ -55,6 +55,30 @@ test "grep never says that there is no match in a file that it didn't search" {
     }
 }
 
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let _ = std.sys.Process.run(std.sys.Command { program: "chmod", args: [mode.clone(), path.clone()], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 60_000_000_000 })?
+}
+
+test "grep says which folders it could not open" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-grep-folder-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Fs.make_dir_all(tmp.join("sub/locked")?)?
+        std.sys.write_text(tmp.join("sub/a.txt")?, "needle\n")?
+        std.sys.write_text(tmp.join("sub/locked/b.txt")?, "needle\n")?
+        chmod("0", tmp.join("sub/locked")?)?
+        let locked = (try std.sys.Fs.list(tmp.join("sub/locked")?)) is .Err(_)
+        let (within, _) = search(tmp.path(), "needle", ".")
+        let (itself, _) = search(tmp.path(), "needle", "sub/locked")
+        chmod("700", tmp.join("sub/locked")?)?
+        // Root can open any folder.
+        if locked {
+            assert within.first_text() == "sub/a.txt:1:needle\n(not searched because over 2 MiB or unreadable: sub/locked/)"
+            assert itself.is_error && itself.first_text().contains("failed to read") && itself.first_text().contains("sub/locked")
+        }
+    }
+}
+
 test "grep that stops at its limit still names the files it left out" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-grep-limit-")?

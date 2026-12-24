@@ -210,9 +210,9 @@ priv fn maybe_auto_compact(
     }
 }
 
-/// Runs one overflow-recovery compaction ignoring `compact_again_at`. Tries zero-LLM Tier 0 first
+/// Makes a request that the provider refused as too long smaller, ignoring `compact_again_at`. Tries zero-LLM Tier 0 first
 /// (which works even when `decision_model` has a config error), then runs Tier 1/2 using the
-/// compact standalone transcript.
+/// compact standalone transcript. If neither leaves anything out, the newest tool results go to artifacts.
 priv fn try_overflow_compaction(
     mut sess: AgentSession,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -227,7 +227,7 @@ priv fn try_overflow_compaction(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting once and retrying...", level: .Warning })
+    emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting and retrying...", level: .Warning })
     let n_ctx = sess.model_spec.n_ctx
     let branch = sess.active_branch()
     let (req, budget) = build_request(branch.view_of(), n_ctx)
@@ -252,7 +252,7 @@ priv fn try_overflow_compaction(
     }
     if sess.decision_model_error is .Some(why) {
         emit(out_events, .StatusNotice { text: "compaction failed: ${why}", level: .Error })
-        return tier0_freed_any
+        return tier0_freed_any || offload_newest_results(mut sess, true, out_events, cancel)
     }
     let api_key = sess.api_key.clone()
     let dm_key = decision_api_key(sess)
@@ -283,17 +283,41 @@ priv fn try_overflow_compaction(
         }
         .Failed { message } => {
             emit(out_events, .StatusNotice { text: "compaction failed: ${redact_compact_error(message, api_key, dm_key)}", level: .Error })
-            tier0_freed_any
+            tier0_freed_any || offload_newest_results(mut sess, true, out_events, cancel)
         }
         .Vetoed { reason } => {
             emit(out_events, .StatusNotice { text: "compaction vetoed by hook: ${reason}", level: .Warning })
-            tier0_freed_any
+            tier0_freed_any || offload_newest_results(mut sess, true, out_events, cancel)
         }
-        .NotNeeded => {
-            emit(out_events, .StatusNotice { text: "compaction failed: nothing in the session can be left out", level: .Error })
-            tier0_freed_any
-        }
+        .NotNeeded => tier0_freed_any || offload_newest_results(mut sess, false, out_events, cancel)
         .Cancelled | .Tier0Applied { .. } => tier0_freed_any
+    }
+}
+
+/// Moves the newest tool results to artifacts too. The model has not answered them yet, but it can read on in there. `told` says that the user has heard already why nothing else could be left out.
+priv fn offload_newest_results(
+    mut sess: AgentSession,
+    told: bool,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs {
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let n_ctx = sess.model_spec.n_ctx
+    let branch = sess.active_branch()
+    match sanguine.compaction.run_tier0_mask(sess.id, branch.view_of(), n_ctx, true) {
+        .Masked { masks, edited_from_id, tokens_freed } => {
+            let (_, before) = build_request(branch.view_of(), n_ctx)
+            let _ = record_tier0_applied(mut sess, move masks, edited_from_id, tokens_freed, before.total_tokens, out_events, cancel)
+            true
+        }
+        .NoOp => {
+            if !told { emit(out_events, .StatusNotice { text: "compaction failed: nothing in the session can be left out", level: .Error }) }
+            false
+        }
     }
 }
 

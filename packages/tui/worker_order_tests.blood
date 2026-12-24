@@ -28,6 +28,8 @@ priv fn unsent(l: RunLog) -> Vec<str> {
     out
 }
 
+/// What a compaction gets from the model.
+priv const SUMMARY: str = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
 /// Long enough for what a test does next, on a busy machine too.
 priv const WHILE_TYPING_MS: u64 = 2_000
 
@@ -64,9 +66,8 @@ test "steers typed during /compact go into one turn, and one typed during that t
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-compact-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let state = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
         let replies = answers(1)
-        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(state)], delay_ms: WHILE_TYPING_MS })
+        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(SUMMARY)], delay_ms: WHILE_TYPING_MS })
         replies.push(slow_reply(WHILE_TYPING_MS))
         replies.append_move(answers(2))
         let log = drive(tmp.path(), move replies, [
@@ -109,9 +110,8 @@ test "a prompt sent just before the screen knew that the worker is busy comes be
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-race-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
-        let state = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
         let replies = answers(1)
-        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(state)], delay_ms: WHILE_TYPING_MS })
+        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(SUMMARY)], delay_ms: WHILE_TYPING_MS })
         replies.append_move(answers(2))
         // FIRST went out as a prompt of its own, and SECOND as one for the turn that runs.
         let log = drive(tmp.path(), move replies, [
@@ -120,5 +120,65 @@ test "a prompt sent just before the screen knew that the worker is busy comes be
             .Do { cmd: .RunTurn { text: "FIRST" } }, .Type { text: "SECOND" }, .UntilIdle,
         ], plain_extras(tmp.path()))?
         assert read_in(log, ["SECOND", "FIRST"]) == ["", "", "FIRST+SECOND"]
+    }
+}
+
+test "Esc gives back what was typed during several commands in the order it was typed" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-between-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let _ = write_slow(tmp.path(), false)?
+        // `/deploy` takes a second. The worker has taken FIRST out of the inbox when `Esc` finds SECOND there.
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: .ExtCommand { cmd: "/deploy", args: "" } }, .Pause { ms: 300 }, .Type { text: "FIRST" },
+            .Do { cmd: .ExtCommand { cmd: "/deploy", args: "" } }, .Pause { ms: 1200 }, .Type { text: "SECOND" }, .Esc, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert log.bodies.is_empty() && unsent(log) == ["FIRST", "SECOND"] && log.input == "FIRST"
+        // Here it has SECOND, typed after one `Esc`, before it hears that this `Esc` found FIRST.
+        std.sys.write_text(tmp.join("home/.sanguine/extensions/slow/slow.txt")?, "")?
+        let again = drive(tmp.path(), [], [
+            .Do { cmd: .ExtCommand { cmd: "/deploy", args: "" } }, .Pause { ms: 300 }, .Do { cmd: .Reload },
+            .Type { text: "FIRST" }, .Esc, .Type { text: "SECOND" }, .Pause { ms: 1000 }, .Esc, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert again.bodies.is_empty() && unsent(again) == ["FIRST", "SECOND"]
+    }
+}
+
+test "after a prompt that came just as the worker said that it was idle, it says so again" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-idle-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let log = drive(tmp.path(), answers(1), [
+            .Do { cmd: .SwitchMode { mode: .Auto } }, .UntilIdle, .TypeAhead { text: "FIRST" }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        let said: Vec<u64> = []
+        for (_, m) in log.msgs { if m is .WorkerIdle { upto } { said.push(upto) } }
+        assert said == [1, 2] && read_in(log, ["FIRST"]) == ["FIRST"]
+    }
+}
+
+/// Asks for a turn half a second after a compaction has begun, while the model writes the summary.
+priv const ASKING_PY: str = "import sys, json, threading\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' not in m: continue\n    if m['params'].get('hook') == 'pre_compact':\n        threading.Timer(0.5, send, [{'jsonrpc': '2.0', 'method': 'host.follow_up', 'params': {'text': 'CARRY ON'}}]).start()\n    send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'action': 'continue'}})\n"
+
+test "Esc during /compact also calls off what extensions asked for meanwhile" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        for esc in [false, true] {
+            let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-asking-")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let dir = tmp.join("home/.sanguine/extensions/asking")?
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"asking\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 8000\n\n[hooks]\npre_compact = \"fail_open\"\n")?
+            std.sys.write_text(std.path.join(dir, "main.py"), ASKING_PY)?
+            let steps: Vec<Step> = [.Do { cmd: .RunTurn { text: "GO" } }, .UntilIdle, .Do { cmd: .Compact { instructions: "" } }, .UntilAsked { times: 2 }, .Pause { ms: 1_200 }]
+            if esc { steps.push(.Esc) }
+            steps.push(.UntilIdle)
+            steps.push(.Pause { ms: 500 })
+            // The turn, and the summary and the turn asked for.
+            let replies: Vec<sanguine.llm.StubResponse> = answers(1)
+            replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(SUMMARY)], delay_ms: WHILE_TYPING_MS })
+            replies.append_move(answers(2))
+            let log = drive(tmp.path(), move replies, move steps, plain_extras(tmp.path()))?
+            assert log.bodies.any({ b => b.contains("CARRY ON") }) != esc
+        }
     }
 }

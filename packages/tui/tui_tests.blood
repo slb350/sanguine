@@ -265,7 +265,7 @@ test "long multi-line answers scroll via VList PgUp/PgDn and BudgetUpdate, cache
     let last_t = st.transcript[st.transcript.len() - 1]
     assert last_t.body.contains("hi from stdout")
     st.apply_agent_event(.TurnDone { reason: .EndTurn })
-    let _ = sanguine.tui.handle_msg(mut st, .WorkerIdle)
+    let _ = sanguine.tui.handle_msg(mut st, .WorkerIdle {})
     assert st.queued.is_empty()
 
     // A label is cut at 60 bytes, which here falls inside a character.
@@ -424,7 +424,7 @@ test "inline transition erases stale viewport, avoids duplicate inline render, f
     assert left.contains("not sent: one more\nthing")
 
     // WorkerIdle clears busy cleanly
-    let idle_act = sanguine.tui.handle_msg(mut st, .WorkerIdle)
+    let idle_act = sanguine.tui.handle_msg(mut st, .WorkerIdle {})
     assert idle_act == .Redraw && !st.busy
 
     // Wall-clock helper uses real epoch ms under Clock.Live (matching engine timestamps)

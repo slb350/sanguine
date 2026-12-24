@@ -32,6 +32,17 @@ pub struct ItemRows {
     pub end: u64
 }
 
+/// A place in the transcript that can be found again when a layout has given it other rows.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    /// An item by its index, or the reply in progress, which comes after the last one.
+    pub item: u64 = 0
+    /// How much of its text is above the place.
+    pub text: u64 = 0
+    /// How many rows the place is below the one that has the text after that, or above it when negative.
+    pub rows: i64 = 0
+}
+
 /// What the title of a tool call says.
 @derive(Eq, Show)
 pub struct ToolTitle {
@@ -369,43 +380,40 @@ priv fn lay_out_older(mut s: AppState) {
     s.old_items = i
 }
 
+/// The row where item `i` starts. The reply in progress is behind the blank row that sets it apart.
+priv fn item_start(s: AppState, i: u64) -> u64 {
+    if i < s.item_rows.len() { s.item_rows[i].start } else { s.display_lines.len() + if sets_apart(s, "assistant") { 1 } else { 0 } }
+}
+
+priv fn item_lines(s: AppState, i: u64) -> [StyledLine] from { s } {
+    if i < s.item_rows.len() { s.display_lines.view_of()[s.item_rows[i].start..s.item_rows[i].end] } else { s.live.rows.view_of() }
+}
+
+/// The row that `p` is in now. It is negative when there are too few rows above.
+priv fn place_row(s: AppState, p: Place) -> i64 { (item_start(s, p.item) + row_after(item_lines(s, p.item), p.text)).to_i64() + p.rows }
+
+/// The place of a view with the row `top` at its top. The first item that starts in the view stays where it is, or else the text at the top does.
+priv fn place_at(s: AppState, top: u64) -> Place {
+    let item = s.transcript.len()
+    while item > 0 && item_start(s, item - 1) >= top { item -= 1 }
+    if item > 0 && item_start(s, item) >= top + s.view.rows { item -= 1 }
+    let lines = item_lines(s, item)
+    let text = text_in(lines[0..std.num.min<u64>(top.saturating_sub(item_start(s, item)), lines.len)])
+    Place { item, text, rows: top.to_i64() - place_row(s, Place { item, text }) }
+}
+
 /// Lays out what is below the top of the view, or what the scrollback does not have yet. The rest keeps its rows until it is about to show: a long session takes too long to lay out for every width of a window that is dragged.
 priv fn AppState.lay_out_again(mut s: AppState) {
     let all = s.transcript.len()
-    let first = if s.layout.fullscreen { all } else { s.flushed_transcript_count }
-    let .Some(top) = s.scroll_top else {
-        s.lay_out_items(first, all)
-        s.old_items = first
-        return
-    }
-    // The reply in progress is one more item, behind the blank row that sets it apart.
-    let gap: u64 = if sets_apart(s, "assistant") { 1 } else { 0 }
-    let starts: Vec<u64> = [r.start for r in s.item_rows]
-    starts.push(s.display_lines.len() + gap)
-    // The first item that starts in the view keeps its place, or else the text at the top of the view does.
-    let kept: u64 = 0
-    for i in 0..starts.len() {
-        if starts[i] >= top + s.view.rows { break }
-        kept = i
-        if starts[i] >= top { break }
-    }
-    let at = starts[kept]
-    let was: Vec<StyledLine> = if kept == all { std.mem.take(mut s.live.rows) } else { [s.display_lines[i].clone() for i in at..s.item_rows[kept].end] }
-    first = std.num.min<u64>(first, kept)
+    let scrolled = s.layout.fullscreen && s.scroll_top is .Some(_)
+    let first = if scrolled { std.num.min<u64>(s.place.item, all) } else if s.layout.fullscreen { all } else { s.flushed_transcript_count }
     s.lay_out_items(first, all)
     s.old_items = first
-    s.live.laid_out = .None
+    if !scrolled { return }
     s.live.lay_out(s.layout)
-    let start = if kept == all { s.display_lines.len() + gap } else { s.item_rows[kept].start }
-    if at >= top {
-        s.scroll_top = .Some(start.saturating_sub(at - top))
-        return
-    }
-    let passed = std.num.min<u64>(top - at, was.len())
-    let above = text_in(was.view_of()[0..passed])
-    // The next change of width starts from the same text, although the row that has it begins earlier.
-    if s.scroll_text < above || s.scroll_text >= text_in(was.view_of()[0..std.num.min<u64>(passed + 1, was.len())]) { s.scroll_text = above }
-    s.scroll_top = .Some(start + row_after(if kept == all { s.live.rows.view_of() } else { s.display_lines.view_of()[start..s.item_rows[kept].end] }, s.scroll_text))
+    // The view also shows rows above it, which need this layout too.
+    while s.old_items > 0 && s.item_rows[s.old_items - 1].end.to_i64() > place_row(s, s.place) { lay_out_older(mut s) }
+    s.scroll_top = .Some(std.num.max<i64>(place_row(s, s.place), 0).to_u64())
 }
 
 /// Scrolls by half a view. At the end, the view follows what comes.
@@ -415,18 +423,27 @@ pub fn AppState.page(mut s: AppState, up: bool) {
     while up && s.old_items > 0 && s.item_rows[s.old_items - 1].end + step > s.view.top { lay_out_older(mut s) }
     s.view.top = std.num.min<u64>(if up { s.view.top.saturating_sub(step) } else { s.view.top + step }, s.view.end_top)
     s.scroll_top = if s.view.top == s.view.end_top { .None } else { .Some(s.view.top) }
+    s.place = place_at(s, s.view.top)
 }
 
-/// Takes the last prompt out of the transcript again, unless the terminal has it already.
-pub fn AppState.drop_unread_prompt(mut s: AppState) {
+/// Which item is the prompt that no turn has taken yet.
+pub fn AppState.unread_prompt(s: AppState) -> Option<u64> {
+    if s.sent is .None { return .None }
     let i = s.transcript.len()
     while i > s.flushed_transcript_count {
         i -= 1
-        if s.transcript[i].role == "user" {
-            let _ = s.transcript.try_remove(i)
-            s.lay_out_items(i, s.transcript.len())
-            s.old_items = std.num.min<u64>(s.old_items, i)
-            return
-        }
+        if s.transcript[i].role == "user" { return .Some(i) }
     }
+    .None
+}
+
+/// Takes that prompt out of the transcript again, and returns what it said there.
+pub fn AppState.drop_unread_prompt(mut s: AppState) -> Option<str> {
+    let at = s.unread_prompt()
+    s.sent = .None
+    let .Some(i) = at else { return .None }
+    let item = s.transcript.try_remove(i)
+    s.lay_out_items(i, s.transcript.len())
+    s.old_items = std.num.min<u64>(s.old_items, i)
+    if item is .Some(prompt) { .Some(prompt.body) } else { .None }
 }

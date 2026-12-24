@@ -98,3 +98,55 @@ test "what the user saw before the context ran over stays in the session when th
         }
     }
 }
+
+/// Reads files of 60,000 bytes.
+priv layer LongFiles: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(_name: str, _args: str, _cwd: str, _sid: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text(std.text.repeat("a line of code\n", 4_000))
+    }
+}
+
+test "results that are too long for the window go to the model as artifacts" {
+    let too_long = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 400u16, body: "too long", error_code: .Some("context_length_exceeded") }) }
+    let reads = calls("read", ["{\"path\":\"a\"}", "{\"path\":\"b\"}"])
+    let cases: Vec<(bool, Vec<sanguine.llm.StubResponse>)> = [
+        // The prompt before them is all that can be cut, and that is done before the request.
+        (false, [reads.clone(), shrunk(), too_long.clone(), says("a1")]),
+        // Without the turn before them, they are too long still.
+        (true, [reads.clone(), too_long.clone(), shrunk(), too_long.clone(), says("a1")]),
+        // The turn before them can't be summed up.
+        (true, [reads.clone(), too_long.clone(), http_error(401), says("a1")]),
+    ]
+    for (history, replies) in move cases {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, LongFiles, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox =>
+                sess.model_spec.n_ctx = if history { 100_000 } else { 25_000 }
+                if history { add_history(mut sess) }
+            })?
+            assert run.outcome == .Completed && run.trace[run.trace.len() - 1] == "a1"
+            let sizes = std.sync.Shared.with_mutex(stub) { s => [r.body.len() for r in s.seen_requests] }
+            let first: u64 = if history { 1 } else { 2 }
+            assert sizes[first] > 120_000 && sizes[sizes.len() - 1] < 25_000
+            // They are all there still.
+            let offloaded: Vec<str> = []
+            for m in build_request(run.sess.active_branch().view_of(), 100_000).0.messages {
+                for b in m.blocks {
+                    if b is .ToolResult { content, .. } && content[0] is .ArtifactRef { artifact_id, byte_len, .. } {
+                        assert byte_len == 60_000 && sanguine.core.ArtifactStore.get_bytes("s1", artifact_id)?.len() == 60_000
+                        offloaded.push(artifact_id.clone())
+                    }
+                }
+            }
+            assert offloaded.len() == 2
+        }
+    }
+}

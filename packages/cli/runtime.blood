@@ -93,7 +93,7 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let code = match move code_res {
         .Ok(c) => c
         .Err(e) => {
-            write_stderr("sanguine auth login: authorization callback failed: ${std.text.show(e)}")
+            write_stderr("sanguine auth login: authorization callback failed: ${sanguine.ext.why_no_key(e)}")
             return 1u8
         }
     }
@@ -102,7 +102,7 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let tok = match move tok_res {
         .Ok(t) => move t
         .Err(e) => {
-            write_stderr("sanguine auth login: token exchange failed: ${std.text.show(e)}")
+            write_stderr("sanguine auth login: token exchange failed: ${sanguine.ext.why_no_key(e)}")
             return 1u8
         }
     }

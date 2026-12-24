@@ -315,7 +315,7 @@ priv fn bytes_to_search(path: str) -> Result<Vec<u8>, str> needs { std.sys.Fs } 
     }
 }
 
-/// Searches one file or everything in a folder. If the call names a file that can't be searched, the result is an error. In a folder, binary files are passed over, and a last line names the others that were left out.
+/// Searches one file or everything in a folder. If the call names a file that can't be searched, the result is an error. In a folder, binary files are passed over, and a last line names the others that were left out, and the folders that can't be opened.
 pub fn run_grep(
     cwd: str,
     args_json: str,
@@ -343,7 +343,7 @@ pub fn run_grep(
         return sanguine.core.ToolOutput.error("grep: invalid regex pattern `$pat`")
     }
     let allow_hidden = include_hidden || path_has_hidden_segment(cwd, rel_root, root)
-    let opts = walk.Options.new([root])
+    let opts = walk.Options.new([root.clone()])
     opts.gitignore = .Always
     opts.hidden = allow_hidden
     let w = walk.Walk.new(opts)
@@ -401,6 +401,12 @@ pub fn run_grep(
                 }
             }
         }
+    }
+    for dir in w.all_errors() {
+        // Ignore files that can't be read are among these too.
+        if sanguine.core.real_kind(dir) != .Some(.Dir) { continue }
+        if dir == root { return sanguine.core.ToolOutput.error("grep: failed to read `$root`") }
+        left_out.push(if dir.starts_with("${root}/") { "${dir[root.len() + 1..dir.len()]}/" } else { dir.clone() })
     }
     if hits == 0 { out.push_str(if left_out.is_empty() { "(no matches)" } else { "(no matches)\n" }) }
     if !left_out.is_empty() {

@@ -265,15 +265,18 @@ pub fn run_prompts(
             maybe_auto_compact(mut sess, step_num > 1u64, budget.total_tokens, out_events, cancel)
 
             let step = run_model_step(mut sess, inbox, mut pending, out_events, cancel)
-            // The text of a reply that the model has to start again.
+            // The text of the replies that the model had to start again.
             let seen: Vec<sanguine.core.ContentBlock> = []
-            if step is .Failed { overflow: true, said, .. } && !cancel.is_cancelled() {
-                let first = said.clone()
-                if try_overflow_compaction(mut sess, out_events, cancel) {
-                    seen = move first
-                    emit(out_events, .NewReply)
-                    step = run_model_step(mut sess, inbox, mut pending, out_events, cancel)
-                }
+            for again in [false, true] {
+                let .Failed { overflow: true, said, .. } = step else { break }
+                if cancel.is_cancelled() { break }
+                let broken_off = said.clone()
+                // What the model has answered goes first. If the rest is too long by itself, that is because of the newest tool results.
+                let smaller = if again { offload_newest_results(mut sess, false, out_events, cancel) } else { try_overflow_compaction(mut sess, out_events, cancel) }
+                if !smaller || cancel.is_cancelled() { break }
+                seen.append_move(move broken_off)
+                emit(out_events, .NewReply)
+                step = run_model_step(mut sess, inbox, mut pending, out_events, cancel)
             }
             drain_hook_signals(mut sess, inbox, out_events, cancel)
             let (blocks, tool_requests, stop_reason) = match move step {

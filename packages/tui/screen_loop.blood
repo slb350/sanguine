@@ -9,6 +9,11 @@ priv const NS_PER_MS: u64 = 1_000_000
 priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
 /// How long tmux gets to say how large the window is, which takes it about 0.1 ms. A terminal that only seems to be tmux may never say it.
 priv const ANSWER_WAIT_NS: u64 = 100_000_000
+/// How long a new size has to hold before the rows of the frame are counted as wrapped for it, and how long to wait for that at most.
+priv const SETTLE_NS: u64 = 40_000_000
+priv const SETTLE_LIMIT_NS: u64 = 160_000_000
+/// How long after a new width nobody can say what the terminal has made of the last frame, if the width changes again.
+priv const DOUBT_NS: u64 = 100_000_000
 /// How long a paste may stall. There is a limit because a paste whose end got lost would swallow every key.
 priv const PASTE_WAIT_NS: u64 = 30_000_000_000
 
@@ -63,7 +68,7 @@ priv fn when_narrower(caps: terminal.Caps) -> WhenNarrower {
     if caps.mux is .Tmux { return .WrapWritten }
     match caps.kind {
         // Before version 1.2, the saved cursor could end up on a row above the region.
-        .Ghostty => if caps.ver_major > 1 || caps.ver_minor >= 2 { .KeepSaved } else { .Wrap }
+        .Ghostty => if caps.ver_major > 1 || (caps.ver_major == 1 && caps.ver_minor >= 2) { .KeepSaved } else { .Wrap }
         .Libghostty | .Zellij => .KeepSaved
         .Screen => .WrapWithCursor
         .Tmux => .WrapWritten
@@ -77,8 +82,12 @@ priv fn when_narrower(caps: terminal.Caps) -> WhenNarrower {
 priv struct LastFrame {
     priv window: terminal.Winsize
     priv used: Vec<u64> = []
-    /// Until when it leaves some columns at the right free.
-    priv spare_until: u64 = 0
+    /// How many rows the window has lost since then, even if it is as high as before by now.
+    priv lost: u64 = 0
+    /// When the window last got another width, or 0.
+    priv changed_at: u64 = 0
+    /// Whether it had yet another width a moment before. The terminal may be further than this program knows then.
+    priv in_doubt: bool = false
     /// Whether tmux has not answered when it was asked for the size of the window.
     priv unanswered: bool = false
 }
@@ -88,23 +97,43 @@ priv fn LastFrame.is_stale(f: LastFrame, size: terminal.Winsize) -> bool {
     !f.used.is_empty() && (size.ws_col != f.window.ws_col || size.ws_row != f.window.ws_row)
 }
 
+priv fn LastFrame.note_height(mut f: LastFrame, size: terminal.Winsize) {
+    f.lost = std.num.max<u64>(f.lost, f.window.ws_row.to_u64().saturating_sub(size.ws_row.to_u64()))
+}
+
+/// Whether the window got another width in the last `ns`.
+priv fn LastFrame.changed_within(f: LastFrame, ns: u64, now: u64) -> bool { f.changed_at > 0 && now < f.changed_at + ns }
+
+/// Notes that the window has `size` at the time `now`. If it has `moved` since the frame was drawn and the size is still the same, it had another one in between, and the terminal has wrapped the frame for that.
+priv fn note_size(mut f: LastFrame, size: terminal.Winsize, moved: bool, how: WhenNarrower, now: u64) {
+    if f.used.is_empty() || (size.ws_col == f.window.ws_col && (!moved || size.ws_row != f.window.ws_row)) { return }
+    // tmux has just said what is true, if it has said anything.
+    f.in_doubt = f.changed_within(DOUBT_NS, now) && (how != .WrapWritten || f.unanswered)
+    f.changed_at = now
+}
+
 /// How far below the top of the frame the cursor is, and how many rows the frame takes at most, once the terminal has wrapped it for a window of `size`. In the frame, the cursor was at `col` of `row`. Where the first is not certain, it is the least that it can be: a piece of the frame may stay behind then, but a row above the frame belongs to someone else.
 priv fn once_wrapped(f: LastFrame, how: WhenNarrower, row: u64, col: u64, size: terminal.Winsize) -> (u64, u64) {
     let count = f.used.len()
-    if how == .Cut || size.ws_col >= f.window.ws_col { return (row, count) }
+    if how == .Cut || f.in_doubt || size.ws_col >= f.window.ws_col { return (row, count) }
     let cols = std.num.max<u64>(size.ws_col.to_u64(), 1)
     // A window that gets shorter as well may first lose rows below the cursor.
-    let kept = count.saturating_sub(f.window.ws_row.to_u64().saturating_sub(size.ws_row.to_u64()))
+    let kept = count.saturating_sub(std.num.max<u64>(f.lost, f.window.ws_row.to_u64().saturating_sub(size.ws_row.to_u64())))
     let above = row
     let added: u64 = 0
+    let widest: u64 = 0
     for back in 1..count + 1 {
         let i = count - back
         let more = f.used[i].saturating_sub(1) / cols
         above += if i < row {
             more
-        } else if how == .PushCursor {
+        } else if how == .PushCursor && i > row && i < kept {
+            widest = std.num.max<u64>(widest, f.used[i])
             // The cursor may have reached this row in an earlier step, but not before as many rows were added as there are in between.
-            if i > row && i < kept { std.num.min<u64>(more, (i - row).saturating_sub(added)) } else { 0 }
+            std.num.min<u64>(more, (i - row).saturating_sub(added))
+        } else if how == .PushCursor && i == row {
+            // The terminal cuts off the row that the cursor is on. It wraps this one only after a row below has pushed the cursor down, and what is left of it then is no shorter than that row.
+            if above > row { std.num.min<u64>(more, widest.saturating_sub(1) / cols) } else { 0 }
         } else if i > row {
             0
         } else if how == .WrapWithCursor {
@@ -139,10 +168,12 @@ priv fn start_region(mut rt: tui.Runtime<UiMsg>) -> str {
     "${std.text.repeat("\n", below)}${up_by(below)}\u{1b}7"
 }
 
-/// How far row `i` of a painted frame gets written when its text takes `text` columns, or how far it would be if nothing were there yet. The library erases the blanks behind the text all at once, but it writes those that have changed when they are three at most.
+/// How far row `i` of a painted frame gets written when its text takes `text` columns, or how far it would be if nothing were there yet. The library erases the blanks behind the text all at once, but it writes those that have changed when they are three at most, and also a few with another background than the rest.
 priv fn written_to(g: terminal.Grid, i: u64, text: u64, afresh: bool) -> u64 {
-    let end = text
-    for col in text..g.cols {
+    let rest = g.cols
+    while rest > text && terminal.unpack_bg(terminal.cell(g, rest - 1, i).b) == terminal.unpack_bg(terminal.cell(g, g.cols - 1, i).b) { rest -= 1 }
+    let end = if rest - text <= 3 { rest } else { text }
+    for col in end..g.cols {
         if !afresh && terminal.cell(g, col, i) == terminal.front_cell(g, col, i) { continue }
         if g.cols - col > 3 { break }
         end = col + 1
@@ -153,10 +184,11 @@ priv fn written_to(g: terminal.Grid, i: u64, text: u64, afresh: bool) -> u64 {
 /// Clears row `i` of the region as a whole, in the terminal and in what the library takes to be there.
 priv fn clear_row(mut rt: tui.Runtime<UiMsg>, i: u64, mut out: std.bytes.Bytes) {
     let from = rt.enc.row
-    out.push_str(if i > from { "\u{1b}[${i - from}B" } else { up_by(from - i) })
-    rt.enc.row = i
     // It would take the background of the pen.
     terminal.write_sgr(mut rt.enc, terminal.BLANK_A, terminal.BLANK_B, mut out)
+    // Only a line feed gets to a row that the window has just lost at its bottom. A cursor move would end too far up, and so would the frame.
+    out.push_str(if i > from { std.text.repeat("\n", i - from) } else { up_by(from - i) })
+    rt.enc.row = i
     out.push_str("\u{1b}[2K")
     for cell in i * rt.grid.cols..(i + 1) * rt.grid.cols {
         rt.grid.front_a.set(cell, terminal.BLANK_A)
@@ -193,6 +225,7 @@ priv fn LastFrame.follow(mut f: LastFrame, mut rt: tui.Runtime<UiMsg>, size: ter
     }
     f.window = size
     f.used = used
+    f.lost = 0
     clears.to_str() ?? ""
 }
 
@@ -229,6 +262,27 @@ priv fn take_answer(mut rt: tui.Runtime<UiMsg>) -> Option<terminal.Winsize> {
     }
 }
 
+/// The size of the window. If the terminal has wrapped rows of the frame for it, `leave_frame` goes up further, and by too much if the window is wide again when the terminal gets to that. So such a size has to hold for a moment first.
+priv fn settled_size(
+    mut rt: tui.Runtime<UiMsg>,
+    mut last: LastFrame,
+    mut h: terminal.Host,
+    wch: terminal.WakeChannel,
+    mut scratch: [u8],
+) -> terminal.Winsize needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let size = h.size()
+    let give_up = h.now() + SETTLE_LIMIT_NS
+    let until = h.now() + SETTLE_NS
+    last.note_height(size)
+    while h.now() < std.num.min<u64>(until, give_up) && once_wrapped(last, when_narrower(rt.caps), rt.enc.row, rt.enc.col, size).0 > rt.enc.row {
+        if rt.poll_host(mut h, wch, std.num.min<u64>(until, give_up), mut scratch) < 0 { break }
+        let was = std.mem.replace(mut size, h.size())
+        last.note_height(size)
+        if was.ws_col != size.ws_col || was.ws_row != size.ws_row { until = h.now() + SETTLE_NS }
+    }
+    size
+}
+
 /// The size that the window has now. tmux tells a program about a new one up to a quarter of a second late, and about one that the window no longer has when it is back at its old size by then. With a wrong width, `leave_frame` would erase rows that belong to someone else, so tmux is asked.
 priv fn window_size(
     mut rt: tui.Runtime<UiMsg>,
@@ -237,7 +291,9 @@ priv fn window_size(
     wch: terminal.WakeChannel,
     mut scratch: [u8],
 ) -> terminal.Winsize needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
-    if last.unanswered || when_narrower(rt.caps) != .WrapWritten || !h.write("\u{1b}[18t") { return h.size() }
+    let how = when_narrower(rt.caps)
+    if how is .Wrap | .WrapWithCursor | .PushCursor { return settled_size(mut rt, mut last, mut h, wch, mut scratch) }
+    if last.unanswered || how != .WrapWritten || !h.write("\u{1b}[18t") { return h.size() }
     let give_up = h.now() + ANSWER_WAIT_NS
     while h.now() < give_up && rt.poll_host(mut h, wch, give_up, mut scratch) >= 0 {
         if take_answer(mut rt) is .Some(size) { return size }
@@ -252,12 +308,12 @@ priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastF
     let how = when_narrower(rt.caps)
     st.look.wraps_paint = how == .KeepSaved
     let ended = !waits_for_look(st) && std.mem.take(mut st.turn_ended) && !st.fullscreen && st.flushed_transcript_count < st.transcript.len()
-    if last.is_stale(size) && size.ws_col != last.window.ws_col { last.spare_until = h.now() + SPARE_NS }
-    let sparing = h.now() < last.spare_until
+    // The library would clear the region in a way that makes tmux keep a copy of it.
+    let moved = rt.enc.area > 0 && !last.used.is_empty()
+    note_size(mut last, size, moved, how, h.now())
+    let sparing = last.changed_within(SPARE_NS, h.now())
     let cols = if sparing { size.ws_col - std.num.min<u16>(SPARE_COLUMNS, size.ws_col / 4) } else { size.ws_col }
-    // The library has been told another size meanwhile, and would clear the region in a way that makes tmux keep a copy of it.
-    let told_other = how == .WrapWritten && rt.enc.area > 0 && !last.used.is_empty()
-    if ended || told_other || last.is_stale(size) || (last.spare_until > 0 && cols != rt.cols) {
+    if ended || moved || last.is_stale(size) || (last.changed_at > 0 && cols != rt.cols) {
         above = "${leave_frame(rt, last, size)}${if ended { finished_turns(rt, mut st, size) } else { "" }}"
         // The region starts over where the cursor is then.
         rt.enc.note_resume()
@@ -295,11 +351,12 @@ priv fn run_screen(
 ) -> ScreenEnd needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
     let last = LastFrame { window: h.size() }
     let end = handle_screen(mut rt, mut st, mut last, mut h, inline_rows, wch, rx_ch, on, on_event)
-    // Closing goes down to the last row of the region. That one may have left the window by now, and then what is erased from there on would begin too far up.
-    if end != .Lost && last.is_stale(h.size()) {
+    // Closing goes down to the last row of the region. That one may have left the window by now, which tmux doesn't say at once, and then what is erased from there on would begin too far up.
+    if end != .Lost && !last.used.is_empty() {
         let scratch: [u8; 4096] = [0; 4096]
         let size = window_size(mut rt, mut last, mut h, wch, mut scratch)
-        if last.is_stale(size) { let _ = h.write(leave_frame(rt, last, size)) && h.set_inline_rows(1) }
+        note_size(mut last, size, rt.enc.area > 0, when_narrower(rt.caps), h.now())
+        let _ = h.write(leave_frame(rt, last, size)) && h.set_inline_rows(1)
     }
     // That is how far closing it goes down, also when the last frame was laid out for another height.
     st.last_inline_rows = h.inline_rows()

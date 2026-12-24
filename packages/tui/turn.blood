@@ -71,7 +71,7 @@ priv fn WorkerCtx.refresh_oauth(w: WorkerCtx) -> Option<str> needs {
             std.sync.Shared.with_mutex(w.sess) { mut s => s.api_key = tok.access_token.clone() }
             .None
         }
-        .Err(e) => .Some("could not refresh the login for `$provider` (run `sanguine auth login $provider` if this keeps happening): ${std.text.show(e)}")
+        .Err(e) => .Some("could not refresh the login for `$provider` (run `sanguine auth login $provider` if this keeps happening): ${sanguine.ext.why_no_key(e)}")
     }
 }
 
@@ -101,7 +101,7 @@ priv fn WorkerCtx.refresh_decision_oauth(w: WorkerCtx) -> Option<str> needs {
             }
             .None
         }
-        .Err(e) => .Some("could not refresh decision_model login for `$provider`: ${std.text.show(e)}")
+        .Err(e) => .Some("could not refresh decision_model login for `$provider`: ${sanguine.ext.why_no_key(e)}")
     }
 }
 

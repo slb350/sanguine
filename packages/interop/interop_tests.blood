@@ -207,7 +207,7 @@ priv fn report_with(env: str, url: str) -> str {
 
 test "the report names the variable that a model needs, with or without an underscore" {
     for name in ["TOKEN", "LAN_KEY", "KEY2"] { assert report_with(name, "https://x/").contains("env:${name})") }
-    for other in ["sk-SECRET789", "AIzaSySECRET789"] { assert !report_with(other, "https://x/").contains("SECRET789") }
+    for other in ["sk-SECRET789", "AIzaSySECRET789", "AKIAIOSFODNN7SECRET789"] { assert !report_with(other, "https://x/").contains("SECRET789") }
 }
 
 test "the report leaves out the path of an MCP address, which can hold a key" {
@@ -217,6 +217,17 @@ test "the report leaves out the path of an MCP address, which can hold a key" {
     ] {
         let report = report_with("A_KEY", url)
         assert report.contains(shown) && !report.contains("SECRET")
+    }
+}
+
+test "the report shows the program of a stdio server and nothing else of its command" {
+    for (command, shown) in [
+        ("python3", "(python3)"), ("/opt/my-server", "(/opt/my-server)"), ("npx -y srv --api-key SECRET789", "(npx ...)"), ("API_KEY=SECRET789 npx srv", "(API_KEY ...)"),
+    ] {
+        let inv = sanguine.interop.InteropInventory.empty()
+        inv.mcp_servers.push(sanguine.core.McpServerSpec { name: "s", transport: .Stdio { command: command.clone(), args: [], env: [], cwd: "" } })
+        let report = sanguine.interop.format_inspect_report(inv)
+        assert report.contains(shown) && !report.contains("SECRET789")
     }
 }
 

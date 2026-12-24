@@ -71,6 +71,7 @@ test "port 0 lets the system choose, as it does when there is none" {
 test "an error does not repeat what may be a key" {
     for (src, place) in [
         ("[providers]\nlan = \"sk-1\"\n", "providers"), ("providers = \"sk-1\"\n", "providers"),
+        ("[providers]\nsk-1 = \"\"\n", "providers"), ("[models]\nsk-1 = 5\n", "models"), ("[oauth]\nsk-1 = true\n", "oauth"),
         ("[providers.lan]\napi_key_cmd = \"echo sk-1\"\n", "providers.lan.api_key_cmd"), ("[providers.lan]\napi_key = \"sk-1\"\n", "providers.lan.api_key"),
         ("[providers.lan]\nkind = \"sk-1\"\n", "providers.lan.kind"), ("[providers.lan]\nreplay_reasoning = \"sk-1\"\n", "providers.lan.replay_reasoning"),
         ("[providers.lan]\nbase_url = \"sk-1\"\n", "providers.lan.base_url"), ("[providers.lan]\nsk-1 = \"\"\n", "providers.lan"), ("sk-1 = \"\"\n", "default_model"),
@@ -112,7 +113,7 @@ test "every setting there is loads" {
 }
 
 test "a model setting names the model without a thinking level" {
-    for known in ["zai/glm-5.4:high", "openrouter/google/gemini-4-carbon:low"] {
+    for known in ["zai/glm-5.4:high", "openrouter/google/gemini-4-carbon:low", "zai/glm-9:high", "openrouter/openai/gpt-9:max"] {
         let why = config_error("[models.\"${known}\"]\nn_ctx = 9\n")
         assert why.contains(known) && why.contains("thinking level")
     }

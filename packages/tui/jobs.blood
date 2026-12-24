@@ -8,12 +8,14 @@ pub struct JobState {
     priv running: u64
     /// Approval questions asked so far.
     priv questions: u64
+    /// Commands and prompts that the UI has sent to the worker so far.
+    priv sent: u64
     /// Stops the work that is running now.
     priv stop: Vec<std.tasks.CancelSource>
 }
 
 pub fn new_job_state() -> std.sync.Shared<std.sync.Mutex<JobState>> {
-    std.sync.Shared.new_mutex(JobState { presses: 0, running: 0, questions: 0, stop: [] })
+    std.sync.Shared.new_mutex(JobState { presses: 0, running: 0, questions: 0, sent: 0, stop: [] })
 }
 
 pub fn release_job_state(move jobs: std.sync.Shared<std.sync.Mutex<JobState>>) {
@@ -38,9 +40,25 @@ priv fn press_esc(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) {
     }
 }
 
+priv fn sent_so_far(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) -> u64 {
+    std.sync.Shared.with_mutex(jobs) { j => j.sent }
+}
+
+/// Counted once it is sent, so that whatever is counted is there for the worker to find.
+priv fn count_sent(jobs: std.sync.Shared<std.sync.Mutex<JobState>>) {
+    std.sync.Shared.with_mutex(jobs) { mut j => j.sent += 1 }
+}
+
 /// Passes `cmd` to the worker with the number of times `Esc` has been pressed so far.
 priv fn ask(cmds: std.sync.Channel<Ask>, jobs: std.sync.Shared<std.sync.Mutex<JobState>>, move cmd: WorkerCmd) {
     let _ = cmds.send(Ask { cmd: move cmd, asked_at: esc_presses(jobs) })
+    count_sent(jobs)
+}
+
+/// Passes on a prompt that the user typed while the worker was busy.
+priv fn pass_on(inbox: std.sync.Channel<sanguine.core.InboxEvent>, jobs: std.sync.Shared<std.sync.Mutex<JobState>>, move ev: sanguine.core.InboxEvent) {
+    let _ = inbox.send(move ev)
+    count_sent(jobs)
 }
 
 /// Whether the user has given up on what is running, or on the whole program.

@@ -76,7 +76,10 @@ priv fn prepare_run(
     }
     let api_key = match (try sanguine.ext.resolve_model_key(spec, cfg, auth_store_path())) {
         .Ok(key) => key
-        .Err(e) => fail ArgError { message: "missing credentials for `${spec.provider}`: ${why_no_key(e)} (check `sanguine doctor` or `sanguine auth status`)" }
+        .Err(e) => {
+            let hint = if spec.auth_mode == .OAuth { "run `sanguine auth login ${spec.provider}`" } else { "check `sanguine doctor`" }
+            fail ArgError { message: "missing credentials for `${spec.provider}`: ${sanguine.ext.why_no_key(e)} ($hint)" }
+        }
     }
     let req_sid: Option<str> = if opts.session_id is .Some(id) {
         .Some(id.clone())
@@ -115,8 +118,8 @@ priv fn prepare_run(
                             api_key: dm_key,
                         })
                     }
-                    .Err(_) => {
-                        let msg = "missing credentials for decision_model `${dm_sel}` (compaction will fail closed until configured)"
+                    .Err(e) => {
+                        let msg = "missing credentials for decision_model `${dm_sel}`: ${sanguine.ext.why_no_key(e)} (compaction will fail closed until configured)"
                         warnings.push(msg.clone())
                         sess.decision_model_error = .Some(msg)
                     }

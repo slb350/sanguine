@@ -355,39 +355,45 @@ priv fn link_addresses(source: str, mut blocks: Vec<md.Span>) -> Set<str> {
     found
 }
 
+/// The address in the link definition that starts at `open`, as it is written there.
+priv fn defined_address(source: str, open: u64) -> Option<str> {
+    let close = open + 1
+    while close < source.len() && source.byte(close) != ']' { close += if source.byte(close) == '\\' { 2 } else { 1 } }
+    if close + 1 >= source.len() || source.byte(close + 1) != ':' { return .None }
+    // It can be on the next line, behind the marks of a quote, and in `<>` it can have spaces.
+    let .Some(from) = source.find_byte_from(close + 2, { c => c != ' ' && c != '\n' && c != '>' }) else { return .None }
+    let angle = source.byte(from) == '<'
+    let end = source.find_byte_from(from, { c => if angle { c == '>' } else { c == ' ' || c == '\n' } }) ?? source.len()
+    .Some("${source[from..end]}${if angle { ">" } else { "" }}")
+}
+
 /// Puts a backslash before every link definition whose address no link shows. The Markdown renderer drops definitions, and so would drop a line such as `[Answer]: 42`.
 priv fn keep_definitions(source: str) -> str {
     if !source.contains("]:") { return source.clone() }
     let blocks: Vec<md.Span> = []
     let shown = link_addresses(source, mut blocks)
     let out = std.bytes.Bytes.with_capacity(source.len())
-    let lines = source.split("\n")
     let at: u64 = 0
     let b: u64 = 0
     let kept = false
-    for i in 0..lines.len() {
-        let line = lines[i]
-        let open = line.find("[") ?? line.len()
-        while b < blocks.len() && blocks[b].end <= at + open { b += 1 }
-        let rest = line[open..line.len()]
-        let close = rest.find("]") ?? 0
-        // Definitions are the only text that the parser puts in no block.
-        let defines = close > 1 && rest[close..rest.len()].starts_with("]:") && (b == blocks.len() || at + open < blocks[b].start)
+    for line in source.split("\n") {
+        let marks = line.find("[") ?? line.len()
+        while b < blocks.len() && blocks[b].end <= at + marks { b += 1 }
         let unused = false
-        if defines {
-            let after = rest[close + 2..rest.len()].trim()
-            if after.is_empty() && i + 1 < lines.len() { after = lines[i + 1].trim() }
-            let address = after.split(" ")[0].clone()
-            if address.starts_with("<") && address.ends_with(">") { address = address[1..address.len() - 1].clone() }
+        // Definitions are the only text that the parser puts in no block.
+        if marks < line.len() && (b == blocks.len() || at + marks < blocks[b].start) && defined_address(source, at + marks) is .Some(address) {
             let place: Vec<md.Span> = []
-            unused = !shown.contains(address) && link_addresses("[x](<${address}>)", mut place).is_disjoint(shown)
-            // In one paragraph with the text of the line before, this would not define anything.
-            if kept && !unused { out.push_byte('\n') }
+            unused = link_addresses("[x]\n\n[x]: ${address}", mut place).is_disjoint(shown)
+            // In one paragraph with a definition that is text now, this one would not define anything. An item of a list starts a paragraph by itself.
+            if kept && !unused && line.find_byte_from(0, { c => c != ' ' && c != '>' }) == .Some(marks) {
+                out.push_str(line[0..marks])
+                out.push_byte('\n')
+            }
+            kept = unused
         }
-        kept = unused
-        out.push_str(line[0..open])
+        out.push_str(line[0..marks])
         if unused { out.push_byte('\\') }
-        out.push_str(rest)
+        out.push_str(line[marks..line.len()])
         out.push_byte('\n')
         at += line.len() + 1
     }

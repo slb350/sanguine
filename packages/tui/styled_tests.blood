@@ -282,6 +282,18 @@ test "a definition that nothing shows stays, in quotes and lists too, and links 
     ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
 }
 
+test "a definition is found however its label and its address are written, and leaves its quote whole" {
+    for (source, shown) in [
+        ("[guide]\n\n[guide]: <https://a.example/my guide>", "guide https://a.example/my guide"), ("[guide]: <https://a.example/my guide> \"title\"", "[guide]: <https://a.example/my guide> \"title\""),
+        ("[a\\]b]: 42", "[a]b]: 42"), ("[a\\]b]\n\n[a\\]b]: https://a.example", "a]b https://a.example"), ("[a\nb]: 42", "[a\nb]: 42"), ("- [x] see [y]: 42", "• [x] see [y]: 42"),
+        ("[used]\n\n> - [unused]: 1\n>   [used]: https://a.example\n>   text", "used https://a.example\n\n│ • [unused]: 1\n│   text"),
+        ("[used]\n\n- > [unused]: 1\n  > [used]: https://a.example\n  > text", "used https://a.example\n\n• │ [unused]: 1\n  │ text"),
+        // A definition can go on in the next line.
+        ("[used]\n\n> [used]:\n> https://a.example\n> text", "used https://a.example\n\n│ text"),
+        ("[used]\n\n[unused]:\n42\n[used]: https://a.example", "used https://a.example\n\n[unused]:\n42"), ("[used]\n\n[unused]: 42\n'title'\n[used]: https://a.example", "used https://a.example\n\n[unused]: 42\n'title'"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}
+
 test "nothing is added to code, and labels match as they do in Markdown" {
     for (source, shown) in [
         ("- a\n\n      [x]: 1", "• a\n    [x]: 1"), ("<pre>\n[x]: 1\n</pre>", "  <pre>\n  [x]: 1\n  </pre>"),

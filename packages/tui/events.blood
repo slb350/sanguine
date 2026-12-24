@@ -77,7 +77,9 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.busy = true
             .Redraw
         }
-        .WorkerIdle => {
+        .WorkerIdle { upto } => {
+            // Something was sent since, and the worker will say so again once it has dealt with that.
+            if upto < s.asked { return .None }
             s.busy = false
             s.queued.clear()
             if s.status_notice == CANCELLING { s.notify("cancelled") }

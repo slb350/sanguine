@@ -173,6 +173,7 @@ pub fn run_interactive(
                             })
                         }
                         let is_paste_done = m is .PasteDone { .. }
+                        st.asked = sent_so_far(jobs)
                         let act = handle_msg(mut st, move m)
                         if is_paste_done {
                             match drain_held_submit(mut st) {
@@ -181,10 +182,10 @@ pub fn run_interactive(
                                     ask(cmd_ch, jobs, .RunTurn { text, images })
                                 }
                                 .QueueSteer { text, images } => {
-                                    let _ = inbox.send(.UserSteer { text, typed: true, images })
+                                    pass_on(inbox, jobs, .UserSteer { text, typed: true, images })
                                 }
                                 .QueueFollowUp { text, images } => {
-                                    let _ = inbox.send(.UserFollowUp { text, typed: true, images })
+                                    pass_on(inbox, jobs, .UserFollowUp { text, typed: true, images })
                                 }
                                 _ => {}
                             }
@@ -276,11 +277,11 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .QueueSteer { text, images } => {
-                                let _ = inbox.send(.UserSteer { text, typed: true, images })
+                                pass_on(inbox, jobs, .UserSteer { text, typed: true, images })
                                 .Redraw
                             }
                             .QueueFollowUp { text, images } => {
-                                let _ = inbox.send(.UserFollowUp { text, typed: true, images })
+                                pass_on(inbox, jobs, .UserFollowUp { text, typed: true, images })
                                 .Redraw
                             }
                         }

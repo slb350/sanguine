@@ -131,6 +131,13 @@ pub fn redact_url_secrets(url: str) -> str {
     if cut < url.len() && url.byte(cut) == '?' { "${clean}?<redacted>" } else { clean }
 }
 
+/// `url` up to the end of its host and port, because some services put the key in the path.
+pub fn url_server(url: str) -> str {
+    let shown = redact_url_secrets(url)
+    let host = if (try shown.find("://")) is .Ok(at) { at + 3 } else { 0 }
+    shown[0..std.text.find_byte_from(shown, host, { b => b == '/' || b == '\\' }) ?? shown.len()].clone()
+}
+
 /// `url` without the slashes at its end, ready to have a path appended.
 pub fn trim_trailing_slash(url: str) -> str {
     let end = url.len()

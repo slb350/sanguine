@@ -60,6 +60,9 @@ priv fn named_tables(doc: toml.Value, section: str, known: [str]) -> Vec<ConfigT
     let .Some(v) = doc.get(section) else { return out }
     let .Table(entries) = v else { fail wrong_kind(section, "a table", v) }
     for e in entries {
+        if !(e.value is .Table(_)) && !is_setting_name(e.key) {
+            fail ConfigError { message: "$section can only have tables in it, and one entry is not; its name is not shown because it may be a key" }
+        }
         let t = config_table(e.value, "${section}.${e.key}", known)?
         t.name = e.key.clone()
         out.push(move t)

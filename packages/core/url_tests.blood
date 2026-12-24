@@ -30,6 +30,12 @@ test "url_host reads the host a client would actually connect to" {
     }
 }
 
+test "the server of an address has no path in it" {
+    for (url, server) in [("https://u:pw@host.example:8443/KEY/v1?k=v", "https://host.example:8443"), ("http://[::1]:80", "http://[::1]:80"), ("host.example/KEY", "host.example"), ("https:\\\\host.example\\KEY", "https:")] {
+        assert sanguine.core.url_server(url) == server
+    }
+}
+
 test "only loopback and private addresses count as local" {
     let wrong: Vec<str> = []
     for url in [

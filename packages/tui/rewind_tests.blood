@@ -114,7 +114,7 @@ priv fn run_rewind_worker_cmd(
             let _ = cmds.send(Ask { cmd: move cmd, asked_at: 0u64 })
             loop {
                 let .Ok(m) = (try rx.recv()) else { break }
-                let done = m is .WorkerIdle
+                let done = m is .WorkerIdle { .. }
                 msgs.push(move m)
                 if done { break }
             }

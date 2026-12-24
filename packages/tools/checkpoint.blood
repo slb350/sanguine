@@ -186,43 +186,6 @@ priv fn escape_gitignore_path(rel: str) -> str {
     out.to_str() ?? rel.clone()
 }
 
-priv fn scan_nested_git_repos(
-    abs_dir: str,
-    rel_dir: str,
-    state_dir: str,
-    depth: u64,
-    mut nested: Vec<str>,
-) needs { std.sys.Fs } {
-    if depth > CKPT_MAX_DEPTH { return }
-    if is_inside_dir(abs_dir, state_dir) { return }
-    let entries = match (try std.sys.Fs.list(abs_dir)) {
-        .Ok(es) => move es
-        .Err(_) => return
-    }
-    if depth > 0u64 {
-        for de in entries {
-            if de.name == ".git" {
-                nested.push(rel_dir.clone())
-                return
-            }
-        }
-    }
-    for de in entries {
-        if de.name == ".git" || de.name == "." || de.name == ".." {
-            continue
-        }
-        if !(de.kind is .Dir) {
-            continue
-        }
-        let child_abs = std.path.join(abs_dir, de.name)
-        if is_inside_dir(child_abs, state_dir) {
-            continue
-        }
-        let child_rel = if rel_dir.is_empty() { de.name.clone() } else { "${rel_dir}/${de.name}" }
-        scan_nested_git_repos(child_abs, child_rel, state_dir, depth + 1u64, mut nested)
-    }
-}
-
 priv fn append_exclude_file_bytes(mut buf: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
     if path.is_empty() { return }
     if (try std.sys.Fs.read_regular_bounded(path, CKPT_MAX_IGNORE_BYTES)) is .Ok(raw) {
@@ -235,8 +198,13 @@ priv fn append_exclude_file_bytes(mut buf: std.bytes.Bytes, path: str) needs { s
 }
 
 priv fn write_shadow_excludes(paths: ShadowPaths) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    // Not by what the shadow repository excludes: that has the nested repositories of the last time in it, which would not be found again.
+    let ig = walk.Ignore.empty()
+    load_ignore_file(std.path.join(std.path.join(paths.common_dir, "info"), "exclude"), "", walk.Tier.Exclude, mut ig)
+    load_ignore_file(paths.global_excludes, "", walk.Tier.Exclude, mut ig)
+    let files: Vec<str> = []
     let nested: Vec<str> = []
-    scan_nested_git_repos(paths.root, "", paths.state_dir, 0u64, mut nested)
+    scan_worktree_non_ignored(paths.root, "", paths.state_dir, mut ig, 0u64, mut files, mut nested)
     let buf = std.bytes.Bytes.new()
     buf.push_str("/.git\n/.git/\n")
     // Exclude Sanguine's own state directory if the repository contains it (e.g. git-tracked $HOME).

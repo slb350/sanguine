@@ -43,7 +43,7 @@ test "a prompt sent while idle shows at once and only once, and one from an exte
     assert plain_rows(st.display_lines) == ["go", "", "go"]
 }
 
-test "a prompt that comes back is no longer in the transcript, unless the terminal has it already" {
+test "a prompt that comes back is no longer in the transcript, also when a finished turn went to the scrollback meanwhile" {
     let st = layout_state(true)
     let _ = submit_input(mut st, "go", false)
     st.apply_agent_event(.PromptUnsent { text: "go" })
@@ -61,7 +61,7 @@ test "a prompt that comes back is no longer in the transcript, unless the termin
     let _ = submit_input(mut st, "written", false)
     let _ = take_unflushed_inline_turns(mut st)
     st.apply_agent_event(.PromptUnsent { text: "written" })
-    assert plain_rows(st.display_lines).contains("written")
+    assert !plain_rows(st.display_lines).contains("written") && st.input.text() == "written"
     st.input.clear()
     // One that came back while it waited no longer waits.
     st.busy = true
@@ -89,20 +89,31 @@ test "a failed turn leaves the prompts behind it waiting" {
     st.apply_agent_event(.Error { message: "no route" })
     st.apply_agent_event(.TurnDone { reason: .Error })
     assert plain_rows(notice_lines(st, false)) == ["follow-up  and then this"]
-    let _ = handle_msg(mut st, .WorkerIdle)
+    let _ = handle_msg(mut st, .WorkerIdle {})
     assert notice_lines(st, false).is_empty()
+}
+
+test "the worker is idle only once it has dealt with everything that was sent to it" {
+    let st = busy_state()
+    let _ = submit_input(mut st, "and then this", true)
+    st.asked = 2
+    // It said so before the prompt reached it.
+    let _ = handle_msg(mut st, .WorkerIdle { upto: 1 })
+    assert st.busy && !st.turn_ended && plain_rows(notice_lines(st, false)) == ["follow-up  and then this"]
+    let _ = handle_msg(mut st, .WorkerIdle { upto: 2 })
+    assert !st.busy && st.turn_ended && notice_lines(st, false).is_empty()
 }
 
 test "once Esc has done its work, the notice says so" {
     let st = busy_state()
     assert handle_escape(mut st) == .CancelTurn && st.status_notice == "cancelling..."
-    let _ = handle_msg(mut st, .WorkerIdle)
+    let _ = handle_msg(mut st, .WorkerIdle {})
     assert st.status_notice == "cancelled"
     // What the worker had to say about it stays.
     st.busy = true
     let _ = handle_escape(mut st)
     let _ = handle_msg(mut st, .StatusNotice { text: "compaction cancelled" })
-    let _ = handle_msg(mut st, .WorkerIdle)
+    let _ = handle_msg(mut st, .WorkerIdle {})
     assert st.status_notice == "compaction cancelled"
 }
 
@@ -191,12 +202,34 @@ test "a prompt that waits for its image is listed with those that wait" {
 /// What is left in the terminal when the user quits now.
 priv fn left_behind(mut st: AppState) -> str { sanitize_display_text(format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 0 })).trim() }
 
-test "quitting names a prompt that no turn has taken" {
-    for flushed in [false, true] {
+test "a prompt is not in the scrollback before a turn has taken it" {
+    for taken in [true, false] {
         let st = layout_state(false)
+        // At startup, the scrollback waits for the terminal to say what its background is, and the first prompt can come before that.
+        st.open_transcript([], ["extension `a` is broken"])
         let _ = submit_input(mut st, "fix the bug", false)
-        if flushed { st.mark_flushed() }
-        assert left_behind(mut st) == "not sent: fix the bug"
+        st.push_transcript_line("system", "a hook said this")
+        assert sanitize_display_text(take_unflushed_inline_turns(mut st)).trim() == "warning: extension `a` is broken"
+        assert frame_text(mut st, 80, 16).contains("fix the bug")
+        st.apply_agent_event(if taken { .PromptTaken { text: "fix the bug" } } else { .PromptUnsent { text: "fix the bug" } })
+        let written = sanitize_display_text(take_unflushed_inline_turns(mut st))
+        assert written.contains("fix the bug") == taken && written.contains("a hook said this")
+        assert st.input.text() == (if taken { "" } else { "fix the bug" })
+    }
+}
+
+test "quitting names a prompt that no turn has taken" {
+    for (text, images, said) in [("fix the bug", 0u64, "fix the bug"), ("", 1u64, "[image #1 png 4x3]"), ("look at this", 1u64, "look at this\n[image #1 png 4x3]")] {
+        for (busy, flushed) in [(false, false), (false, true), (true, false)] {
+            let st = layout_state(false)
+            st.push_transcript_line("user", "an earlier prompt")
+            st.mark_flushed()
+            st.busy = busy
+            for _ in 0..images { st.pending_images.push(.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }) }
+            let _ = submit_input(mut st, text, false)
+            if flushed { let _ = take_unflushed_inline_turns(mut st) }
+            assert left_behind(mut st) == "not sent: ${said}"
+        }
     }
     let st = layout_state(false)
     let _ = submit_input(mut st, "fix the bug", false)

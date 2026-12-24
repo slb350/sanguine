@@ -1,0 +1,291 @@
+namespace sanguine.tui
+
+/// How the program starts to blank a frame whose top is `rows` above the cursor.
+priv fn going_up(rows: u64) -> str { "\r\u{1b}[0m\u{1b}[${rows}A\u{1b}7" }
+
+test "a narrower window wraps the rows of the last frame, and all of them are erased" {
+    let frame = LastFrame { window: terminal.winsize_cells(80, 24), used: [80, 41, 40, 0, 12] }
+    let wrapped: Vec<(WhenNarrower, u64, u64, u16, u64, u64)> = [
+        // At 40 columns, the first row takes two, and so does the second.
+        (.Wrap, 3, 5, 40, 5, 7), (.Wrap, 0, 45, 40, 1, 7), (.Wrap, 3, 5, 80, 3, 5), (.Wrap, 0, 0, 10, 0, 20), (.Cut, 3, 5, 40, 3, 5),
+        // Behind the last character, where the cursor is while something is typed. A full row keeps it at its end.
+        (.Wrap, 1, 41, 40, 3, 7), (.Wrap, 1, 45, 40, 3, 7), (.Wrap, 2, 40, 40, 4, 7), (.Wrap, 3, 0, 40, 5, 7), (.Wrap, 3, 45, 40, 5, 7), (.WrapWithCursor, 3, 45, 40, 6, 7),
+    ]
+    for (how, row, col, cols, above, rows) in wrapped { assert once_wrapped(frame, how, row, col, terminal.winsize_cells(cols, 24)) == (above, rows) }
+    assert leave_region_seq(5, 3) == "\r\u{1b}[0m\u{1b}[5A\u{1b}7\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}8"
+    assert leave_region_seq(0, 1) == "\r\u{1b}[0m\u{1b}7\u{1b}[2K\u{1b}8"
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // Three rows of 78 columns, a blank one and the prompt, where the cursor is.
+        for (program, up) in [("kitty", 7u64), ("screen", 7u64), ("xterm", 4u64)] {
+            let st = layout_state(false)
+            st.busy = true
+            st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Size { cols: 40, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], program)?
+            assert seen.contains(going_up(up)) && !seen.contains(going_up(up + 1))
+            assert st.flushed_transcript_count == 0
+        }
+        // tmux would keep a frame that is cleared from the top left of the window.
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "Ask" }, .Size { cols: 100, rows: 24 }, .See { text: "Ask" }, .Type { text: "\u{3}" }])?
+        let clears = seen.split("\u{1b}[J")
+        assert clears[clears.len() - 2].contains(ROWS_BLANKED)
+    }
+}
+
+test "in VS Code, rows that are added below the cursor push it down as well" {
+    // A question, a blank row, the prompt with the cursor, the status line and the footer.
+    let frame = LastFrame { window: terminal.winsize_cells(80, 24), used: [20, 0, 36, 28, 80] }
+    let wrapped: Vec<(u16, u16, u64, u64)> = [
+        (80, 24, 2, 5), (79, 24, 3, 6), (39, 24, 4, 7),
+        // The footer pushes the cursor down to its own first row, but from there on the terminal may have cut it off.
+        // It then no longer keeps the row that the cursor was on from being wrapped.
+        (20, 24, 5, 10), (10, 24, 8, 18),
+        // The window may have lost the footer before the terminal wrapped it.
+        (79, 23, 2, 6),
+    ]
+    for (cols, rows, above, all) in wrapped { assert once_wrapped(frame, .PushCursor, 2, 4, terminal.winsize_cells(cols, rows)) == (above, all) }
+    // The row of the cursor is wrapped only once the footer has pushed the cursor off it. Until then it may have been cut off down to the width of the footer.
+    for (draft, footer, cols, above) in [(70u64, 80u64, 60u16, 4u64), (70, 50, 60, 2), (70, 40, 30, 4), (70, 0, 30, 2)] {
+        let typed = LastFrame { window: terminal.winsize_cells(80, 24), used: [20, 0, draft, 0, footer] }
+        assert once_wrapped(typed, .PushCursor, 2, 4, terminal.winsize_cells(cols, 24)).0 == above
+    }
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // A window that was shorter in between has lost the footer, even if it is as high as before by now.
+        let st = layout_state(false)
+        st.busy = true
+        st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
+        let (_, short) = shown_on_pty(mut st, [.See { text: "Steer" }, .Type { text: DARK }, .Size { cols: 70, rows: 10 }, .Pause { ms: 15 }, .Size { cols: 79, rows: 24 }, .See { text: "Steer" }, .Type { text: "\u{3}" }], "vscode")?
+        assert short.contains(going_up(7)) && !short.contains(going_up(8))
+        // The cursor is one row below the top, and the footer ends with a blank in the last column.
+        for (program, up) in [("vscode", 2u64), ("tmux", 1u64), ("kitty", 1u64)] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: DARK }, .Size { cols: 79, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
+            assert seen.contains(going_up(up)) && !seen.contains(going_up(up + 1))
+        }
+    }
+}
+
+test "tmux is asked for the size, because it may tell one that the window no longer has" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // The program is told 40 columns. The rows of the frame are wrapped only if the window has as many by the time it is asked.
+        for (real, wraps) in [(80u16, false), (40u16, true)] {
+            let st = layout_state(false)
+            st.busy = true
+            st.push_transcript_line("system", std.text.join([std.text.repeat("x", 78) for _ in 0..3u64], "\n"))
+            let steps: Vec<AtTerminal> = [
+                .Answer { cols: 80, rows: 24 }, .Type { text: DARK }, .See { text: "Steer" }, .Answer { cols: real, rows: 24 }, .Size { cols: 40, rows: 24 }, .See { text: "Steer" },
+                // What is typed while the program waits for the answer is not lost.
+                .Type { text: "abc" }, .See { text: "abc" }, .Type { text: "\u{3}" },
+            ]
+            let (_, seen) = shown_on_pty(mut st, steps, "tmux")?
+            assert seen.contains(going_up(4)) != wraps && st.input.text() == "abc"
+            // The frame is laid out for the width that the window has.
+            assert (st.layout.cols > 40) != wraps
+        }
+    }
+}
+
+test "tmux's answer is taken out of whatever else arrives" {
+    let cases: Vec<(str, bool, str)> = [
+        ("\u{1b}[8;24;80t", true, ""), ("a\u{1b}\u{1b}[8;24;80tb", true, "a\u{1b}b"), ("\u{1b}[200~one\u{1b}[8;24;80t two\u{1b}[201~", true, "\u{1b}[200~one two\u{1b}[201~"),
+        // A key that begins like an answer, and answers that are not whole.
+        ("\u{1b}[8;5u\u{1b}[8;24;80t", true, "\u{1b}[8;5u"), ("\u{1b}[8;5u test", false, "\u{1b}[8;5u test"), ("\u{1b}[8;24;8", false, "\u{1b}[8;24;8"), ("\u{1b}[8;0;80t", false, "\u{1b}[8;0;80t"), ("", false, ""),
+    ]
+    for (raw, answered, rest) in cases {
+        let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("tmux"), false), tui.RunConfig { alt_screen: false, inline_rows: 16u16 })
+        rt.rx.push_str(raw)
+        assert take_answer(mut rt) == (if answered { .Some(terminal.winsize_cells(80, 24)) } else { .None }) && std.text.from_utf8_lossy(rt.rx.view_of()) == rest
+    }
+}
+
+test "Esc still counts when tmux's answer comes right behind it" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.overlay = .Help
+        let (_, seen) = shown_on_pty(mut st, [
+            .Answer { cols: 80, rows: 24 }, .Type { text: DARK }, .See { text: "Commands and keys" }, .Answer { cols: 80, rows: 24, before: "\u{1b}" },
+            .Tell { msgs: [.StatusNotice { text: "news" }] }, .See { text: "news" }, .Answer { cols: 80, rows: 24 }, .Pause { ms: 300 }, .Type { text: "\u{3}" },
+        ], "tmux")?
+        assert st.overlay == .None && st.input.is_empty() && !seen.contains("24;80t")
+    }
+}
+
+test "a terminal that never answers is asked for its size only once" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "a" }, .See { text: "a" }, .Size { cols: 60, rows: 24 }, .Type { text: "b" }, .See { text: "ab" }, .Type { text: "\u{3}" }], "tmux")?
+        assert count_of(seen, "\u{1b}[18t") == 1 && st.input.text() == "ab"
+    }
+}
+
+test "a row that the window may have just lost is reached with line feeds" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // A cursor move stops at the bottom of a window that is shorter by now, and the way back up then ends above the region.
+        for program in ["tmux", "vscode"] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: DARK }, .Tell { msgs: [.SystemLine { text: "one" }] }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
+            assert seen.contains("\u{1b}[2K\n\n\u{1b}[2K")
+        }
+    }
+}
+
+test "right after a change of the width, or one that is over already, nothing counts as wrapped" {
+    let ms: u64 = 1_000_000
+    let wide = terminal.winsize_cells(80, 24)
+    let narrow = terminal.winsize_cells(40, 24)
+    let frame: LastFrame = LastFrame { window: wide, used: [80, 80, 12] }
+    // The first change is certain, and so is one that comes later.
+    note_size(mut frame, narrow, true, .Wrap, 1000 * ms)
+    assert once_wrapped(frame, .Wrap, 2, 5, narrow) == (4, 5)
+    note_size(mut frame, narrow, true, .Wrap, 1050 * ms)
+    assert once_wrapped(frame, .Wrap, 2, 5, narrow) == (2, 3)
+    note_size(mut frame, narrow, true, .Wrap, 1200 * ms)
+    assert once_wrapped(frame, .Wrap, 2, 5, narrow) == (4, 5)
+    // The window is back at its old size, or nothing has changed, or only its height.
+    for (size, moved, how, doubt) in [(wide, true, WhenNarrower.Wrap, true), (wide, false, .Wrap, false), (terminal.winsize_cells(80, 20), true, .Wrap, false), (wide, true, .WrapWritten, false)] {
+        let f: LastFrame = LastFrame { window: wide, used: [80, 80, 12] }
+        note_size(mut f, size, moved, how, 1000 * ms)
+        note_size(mut f, narrow, true, how, 1050 * ms)
+        assert (once_wrapped(f, .Wrap, 2, 5, narrow) == (2, 3)) == doubt
+    }
+    // tmux knows better, but only if it answers.
+    let f: LastFrame = LastFrame { window: wide, used: [80, 80, 12], unanswered: true }
+    for at in [1000u64, 1050] { note_size(mut f, narrow, true, .WrapWritten, at * ms) }
+    assert once_wrapped(f, .WrapWritten, 2, 5, narrow) == (2, 3)
+}
+
+test "a window that is back at its old size gets its frame again, blanked from inside" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for program in ["vscode", "kitty"] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: DARK }, .Type { text: "\u{1b}[48;24;40;0;0t\u{1b}[48;24;80;0;0t" }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
+            // Once for this and once at the end.
+            assert count_of(seen, ROWS_BLANKED) == 2
+        }
+    }
+}
+
+test "in Ghostty, the saved cursor leads back to the top of the frame, and painted rows keep away from the edge" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (version, follows) in [("0.9.0", false), ("1.1.0", false), ("1.2.0", true), ("2.0.0", true)] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: "\u{1b}P>|ghostty ${version}\u{1b}\\x" }, .See { text: "x" }, .Size { cols: 60, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }])?
+            assert seen.contains("\u{1b}8\u{1b}[0m\u{1b}[J") == follows
+            // The background of the prompt then ends before the columns that are kept free.
+            assert seen.contains("x \u{1b}[46b") == follows
+        }
+    }
+}
+
+test "inside another terminal, a program goes by the inner one" {
+    let around: Vec<(str, bool, bool, bool, WhenNarrower)> = [
+        ("xterm-256color", false, false, false, .PushCursor), ("tmux-256color", true, false, false, .WrapWritten), ("screen-256color", true, false, false, .WrapWritten),
+        ("screen.xterm-256color", false, true, false, .WrapWithCursor), ("xterm-256color", false, false, true, .KeepSaved),
+    ]
+    for (term_name, has_tmux, has_sty, has_zellij, how) in around {
+        let env = terminal.Env { term_name: term_name.clone(), program: .Some("vscode"), program_version: .Some("1.130.0"), has_tmux, has_sty, has_zellij }
+        assert when_narrower(terminal.caps_from_term_env(env)) == how
+    }
+    assert when_narrower(terminal.caps_from_term_env(terminal.Env { term_name: "screen", has_sty: true })) == .WrapWithCursor
+    assert when_narrower(terminal.caps_from_term_env(terminal.Env { term_name: "xterm-256color" })) == .Cut
+}
+
+test "in GNU screen, the blanks behind a text have no bright color, and rows that were wrapped are pushed out" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: DARK }, .Size { cols: 79, rows: 24 }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], "screen")?
+        // Only opening the terminal and the first frame erase from the top of the region on.
+        assert seen.contains("(/help for commands)\u{1b}[39m\u{a0}") && seen.contains("${going_up(1)}\u{1b}[24L") && count_of(seen, "\u{1b}[J") == 2
+    }
+}
+
+test "a row that gets shorter is cleared as a whole where all that was written on it counts" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // Everything moves down by one row. A blank takes the place of the prompt, and the status line that of the footer.
+        for (program, cleared) in [("tmux", 2u64), ("vscode", 2u64), ("kitty", 0u64)] {
+            let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "fullscreen" }, .Type { text: DARK }, .Tell { msgs: [.SystemLine { text: "one" }] }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }], program)?
+            // The end clears all sixteen.
+            assert seen.contains("one") && count_of(seen, "\u{1b}[2K") == cleared + 16
+        }
+    }
+}
+
+test "what counts as written on a row is what the library writes" {
+    for text in 0..11u64 {
+        for before in [0u64, 7, 10] {
+            let g = terminal.new_grid(10, 1)
+            let enc = terminal.new_encoder(false)
+            let out = std.bytes.Bytes.new()
+            let _ = terminal.put_str(mut g, 0, 0, std.text.repeat("a", before), terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE })
+            let _ = terminal.diff(mut g, mut enc, mut out)
+            terminal.clear(mut g)
+            out.clear()
+            let _ = terminal.put_str(mut g, 0, 0, std.text.repeat("b", text), terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE })
+            let counted = written_to(g, 0, text, false)
+            let _ = terminal.diff(mut g, mut enc, mut out)
+            // Blanks are written where something was, unless they are erased.
+            let blanks = if (out.to_str() ?? "").contains("\u{1b}[K") || before <= text { 0 } else { before - text }
+            assert counted == text + blanks
+        }
+    }
+    // Behind a button that has the focus, a few blanks still have its background. More of them are erased, which doesn't count.
+    for colored in 0..7u64 {
+        let g = terminal.new_grid(20, 1)
+        let _ = terminal.put_str(mut g, 0, 0, "ok", terminal.Style { fg: .Default, bg: .Default, attr: terminal.ATTR_NONE })
+        let _ = terminal.put_str(mut g, 2, 0, std.text.repeat(" ", colored), terminal.Style { fg: .Default, bg: .Rgb { r: 51, g: 17, b: 24 }, attr: terminal.ATTR_NONE })
+        assert written_to(g, 0, 2, true) == 2 + (if colored < 4 { colored } else { 0 })
+    }
+}
+
+test "while the window gets narrower, a frame keeps away from the edge" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        // The right part of the footer takes 29 columns, and the second frame comes without a key.
+        let (_, seen) = shown_on_pty(mut layout_state(false), [.See { text: "\u{1b}[51C" }, .Size { cols: 70, rows: 24 }, .See { text: "\u{1b}[31C" }, .See { text: "\u{1b}[41C" }, .Type { text: "\u{3}" }], "vscode")?
+        let frames = seen.split("\u{1b}[31C")
+        assert frames.len() > 1 && frames[0].contains("\u{1b}[51C") && frames[frames.len() - 1].contains("\u{1b}[41C")
+    }
+}
+
+test "a prompt's background ends with its text in the scrollback where painted rows wrap" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (version, painted) in [("1.3.1", false), ("1.1.0", true)] {
+            let st = layout_state(false)
+            st.push_transcript_line("user", "what the user asked")
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "${DARK}\u{1b}P>|ghostty ${version}\u{1b}\\x" }, .See { text: "x" }, .Tell { msgs: [.WorkerIdle {}] }, .See { text: "fullscreen" }, .Type { text: "\u{3}" }])?
+            let text = seen.split(ROWS_BLANKED)[1].split("\u{1b}[J")[0].clone()
+            assert text.contains("what the user asked") && text.contains("\u{1b}[K") == painted
+        }
+    }
+}
+
+test "a turn that ends as the window changes is wrapped for the new one" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let words: UiMsg = .SystemLine { text: std.text.repeat("word ", 20) }
+        let st = layout_state(false)
+        st.look_reported = true
+        let (_, seen) = shown_on_pty(mut st, [
+            .See { text: "Ask" }, .Size { cols: 40, rows: 24, told: false }, .Tell { msgs: [words, .WorkerIdle {}] }, .See { text: "Ask" }, .Type { text: "\u{3}" },
+        ])?
+        let text = seen.split(ROWS_BLANKED)[1].split("\u{1b}[J")[0].clone()
+        assert count_of(text, "word") == 20
+        for line in text.split("\r\n") { assert cells(sanitize_display_text(line)) <= 40 }
+    }
+}
+
+test "a window that changes just before the end is blanked from inside" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for key in ["\u{3}", "\u{6}"] {
+            let st = layout_state(false)
+            let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "${DARK}x" }, .See { text: "x" }, .Size { cols: 80, rows: 10, told: false }, .Type { text: key.clone() }])?
+            // Then the terminal is closed at the top of the region.
+            assert st.last_inline_rows == 1 && seen.contains(going_up(1)) && seen.contains(ROWS_BLANKED)
+        }
+    }
+}
+
+test "the region is blanked from inside at the end, also when the program has not been told that the window is shorter" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        // The window shrinks and the user quits before the next frame.
+        let _ = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{1b}[48;10;80;0;0tx\u{3}" }])?
+        assert st.last_inline_rows == 1
+        // Leaving fullscreen with a key behind it draws a frame for a screen that has ended.
+        let full = layout_state(true)
+        let (end, _) = shown_on_pty(mut full, [.See { text: "Ask" }, .Type { text: "\u{6}a" }])?
+        assert end == .Switched && full.last_inline_rows == 0
+    }
+}

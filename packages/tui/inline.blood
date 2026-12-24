@@ -15,18 +15,19 @@ priv fn leave_region_seq(row: u64, rows: u64) -> str {
     "\r\u{1b}[0m${up}\u{1b}7\u{1b}[2K${std.text.repeat("\u{1b}[1B\u{1b}[2K", rows.saturating_sub(1))}\u{1b}8"
 }
 
-/// Transcript items completed since the last call, as styled scrollback, and marks them written.
+/// Transcript items completed since the last call, as styled scrollback, and marks them written. A prompt that no turn has taken yet can still be called off, so it stays, and so does what comes after it.
 /// `push_item` sanitized the text, so the only escape codes in it are the colors added here.
 pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
     st.set_layout(TranscriptLayout { fullscreen: false, ..st.layout })
     let out = std.bytes.Bytes.new()
     let th = scrollback_theme(st.active_theme(), st.look)
     let enc = scrollback_encoder(th.depth)
-    for i in st.flushed_rows()..st.display_lines.len() {
+    let from = st.flushed_rows()
+    st.flushed_transcript_count = st.unread_prompt() ?? st.transcript.len()
+    for i in from..st.flushed_rows() {
         push_ansi_line(mut out, mut enc, st.display_lines[i], th, st.layout, st.look.wraps_paint)
         out.push_byte('\n')
     }
-    st.mark_flushed()
     out.to_str() ?? ""
 }
 
@@ -56,11 +57,7 @@ pub fn format_inline_transition_output(
     if transition is .ExitFromInline { .. } | .ExitFromFullscreen {
         st.end_calls(true)
         st.end_live_reply()
-        if std.mem.take(mut st.sent) is .Some(text) {
-            // It is in the transcript, but no turn has taken it.
-            st.drop_unread_prompt()
-            st.push_transcript_line("system", "not sent: ${text}")
-        }
+        if st.drop_unread_prompt() is .Some(shown) { st.push_transcript_line("system", "not sent: ${shown}") }
         for q in std.mem.take(mut st.queued) { st.push_transcript_line("system", "not sent: ${q.shown}") }
         if st.held_submit is .Some((text, _)) { st.push_transcript_line("system", "not sent: ${if text.trim().is_empty() { "an image" } else { text }}") }
     }
