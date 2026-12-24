@@ -236,10 +236,8 @@ priv fn run_print(prompt: str, opts: RunOptions, place: RunPlace) -> u8 needs {
     } {
         let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"print\"}", .None)
         let (code, text) = run_print_session_existing(move sess, prompt)
-        write_stdout(text)
-        if !text.ends_with("\n") && !text.is_empty() {
-            write_stdout("\n")
-        }
+        // It is free of control characters already, and `write_stdout` would take out the tabs too.
+        if (try std.sys.Stdio.write_out(if text.is_empty() || text.ends_with("\n") { text } else { "${text}\n" })) is .Err(_) {}
         code
     }
 }

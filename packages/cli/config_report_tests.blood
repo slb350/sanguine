@@ -34,3 +34,57 @@ test "a config that can't be looked up is an error, and not the defaults" {
         assert build_doctor_report().contains("INVALID")
     }
 }
+
+test "a config that can't be read says why, and doctor then exits with 1" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-config-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.TestControl.set("HOME", tmp.path())
+        assert run_doctor() == 0
+        let path = tmp.join(".sanguine/config.toml")?
+        // A folder of that name.
+        std.sys.Fs.make_dir_all(path)?
+        assert (try read_config()) is .Err(e) && !e.message.contains("UTF-8") && e.message.contains("config.toml")
+        assert run_doctor() == 1
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, b"mode = \"\xff\"\n".to_vec())?
+        assert (try read_config()) is .Err(e) && e.message.contains("UTF-8")
+        std.sys.write_text(path, "mode = \"manual\"\n")?
+        assert run_doctor() == 0
+    }
+}
+
+test "auth login names the config file when it is wrong" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture,
+        std.tasks.PoolTasks, std.os.Libc, sanguine.curl.CurlSys,
+    } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        std.sys.write_text("/home/tester/.sanguine/config.toml", "mod = \"manual\"\n")?
+        assert run_auth_login("work") == 2
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("config.toml: ")
+    }
+}
+
+test "what goes to the terminal has no escape codes in it, wherever it came from" {
+    provide { std.sys.Stdio.Capture } {
+        write_stdout("  - work\u{1b}]0;title\u{7}: logged in\n")
+        let out = std.text.from_utf8_lossy(std.sys.Stdio.CaptureControl.stdout_bytes().view_of())
+        assert !out.contains("\u{1b}") && !out.contains("\u{7}") && out.ends_with(": logged in\n")
+    }
+}
+
+test "a key pasted where a variable's name belongs is not shown" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc,
+        sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Live, std.sys.Process.Test,
+    } {
+        for (value, shown) in [("sk-SECRET789", false), ("AIzaSySECRET789", false), ("LAN_KEY", true)] {
+            let cfg = sanguine.llm.SanguineConfig.parse_toml("[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_env = \"${value}\"\n")?
+            let _ = refresh_local_providers("/cache", cfg)
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert said.contains("no credentials for local provider `lan`") && said.contains(value) == shown
+        }
+    }
+}

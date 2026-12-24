@@ -39,8 +39,9 @@ pub fn trust_store_path() -> str needs { std.sys.Env } {
     std.path.join(sanguine_root(), "trusted-repos.json")
 }
 
+/// Both writers take out escape codes: names, paths and URLs in the text can come from anywhere.
 priv fn write_stdout(s: str) needs { std.sys.Stdio } {
-    if (try std.sys.Stdio.write_out(s)) is .Err(_) {}
+    if (try std.sys.Stdio.write_out(terminal.sanitize(s))) is .Err(_) {}
 }
 
 priv fn write_stderr(s: str) needs { std.sys.Stdio } {

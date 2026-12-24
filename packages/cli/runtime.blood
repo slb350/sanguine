@@ -61,13 +61,8 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let cfg_opt: Option<sanguine.auth.OAuthProviderConfig> = if provider == "openai-codex" || provider == "codex" {
         .Some(sanguine.auth.codex_oauth_profile())
     } else {
-        match (try read_config()) {
-            .Ok(scfg) => sanguine.ext.find_oauth_cfg(sanguine.ext.oauth_configs_from_sanguine_config(scfg).view_of(), provider)
-            .Err(e) => {
-                write_stderr("sanguine auth login: ${e.message}")
-                return 2u8
-            }
-        }
+        let .Some(scfg) = config_or_complain() else { return 2u8 }
+        sanguine.ext.find_oauth_cfg(sanguine.ext.oauth_configs_from_sanguine_config(scfg).view_of(), provider)
     }
     let .Some(cfg) = move cfg_opt else {
         write_stderr("sanguine auth login: unsupported OAuth provider `$provider` (supported: `openai-codex` or `[oauth.$provider]` in ~/.sanguine/config.toml)")

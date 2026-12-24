@@ -108,6 +108,21 @@ pub fn discover_all(
     discover_all_with_trust(home, repo_root, mounts, true)
 }
 
+/// `text` on one line, with a space for each control character and `\u{fffd}` for what changes the direction of the text. A repository's config could otherwise hide entries of the report or add some.
+priv fn field(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        if c < 0x20 || (c >= 0x7f && c < 0xa0) || c == 0x2028 || c == 0x2029 {
+            out.push(" ")
+        } else if (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0x200e || c == 0x200f || c == 0x061c {
+            out.push("\u{fffd}")
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
 /// Formats a human-readable, redacted inspection report of all discovered interop assets.
 pub fn format_inspect_report(inv: InteropInventory) -> str {
     let out = std.bytes.Bytes.new()
@@ -115,32 +130,38 @@ pub fn format_inspect_report(inv: InteropInventory) -> str {
     out.push_str("  MCP servers (${inv.mcp_servers.len()}):\n")
     for s in inv.mcp_servers {
         let kind_lbl = match s.transport {
-            .Stdio { command, .. } => "stdio ($command)"
-            .StreamableHttp { url, .. } => "http (${sanguine.core.redact_url_secrets(url)})"
+            .Stdio { command, .. } => "stdio (${field(command)})"
+            .StreamableHttp { url, .. } => "http (${field(sanguine.core.redact_url_secrets(url))})"
         }
-        out.push_str("    - ${s.name} [${s.source}]: $kind_lbl\n")
+        out.push_str("    - ${field(s.name)} [${field(s.source)}]: $kind_lbl\n")
     }
     out.push_str("  Imported models (${inv.models.len()}):\n")
     for m in inv.models {
-        let key_note = if m.api_key_env.is_empty() { "no env var" } else { "env:${m.api_key_env}" }
-        out.push_str("    - ${m.qualified()} (ctx=${m.n_ctx}, $key_note)\n")
+        let key_note = if m.api_key_env.is_empty() {
+            "no env var"
+        } else if sanguine.core.is_env_name(m.api_key_env) {
+            "env:${m.api_key_env}"
+        } else {
+            "env var with an unusual name"
+        }
+        out.push_str("    - ${field(m.qualified())} (ctx=${m.n_ctx}, $key_note)\n")
     }
     out.push_str("  Skill directories (${inv.skill_dirs.len()}):\n")
     for d in inv.skill_dirs {
-        out.push_str("    - ${d.path} [${d.source}]\n")
+        out.push_str("    - ${field(d.path)} [${field(d.source)}]\n")
     }
     out.push_str("  Agent roles (${inv.roles.len()}):\n")
     for r in inv.roles {
-        out.push_str("    - ${r.name} [${r.source}]: ${r.description}\n")
+        out.push_str("    - ${field(r.name)} [${field(r.source)}]: ${field(r.description)}\n")
     }
     out.push_str("  External rules (inspect-only, never auto-injected) (${inv.inspect_only_rules.len()}):\n")
     for r in inv.inspect_only_rules {
-        out.push_str("    - [${r.harness}] ${r.path} (${r.byte_len} bytes)\n")
+        out.push_str("    - [${field(r.harness)}] ${field(r.path)} (${r.byte_len} bytes)\n")
     }
     if !inv.warnings.is_empty() {
         out.push_str("  Warnings (${inv.warnings.len()}):\n")
         for w in inv.warnings {
-            out.push_str("    ! $w\n")
+            out.push_str("    ! ${field(w)}\n")
         }
     }
     out.to_str() ?? ""

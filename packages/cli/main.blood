@@ -75,10 +75,7 @@ pub fn main() -> u8 {
                         }
                     }
                 }
-                .Doctor => {
-                    write_stdout(build_doctor_report())
-                    0u8
-                }
+                .Doctor => run_doctor()
                 .ModelsList => run_models_list(cwd)
                 .ModelsRefresh => run_models_refresh()
                 .Print { prompt, model, mode, session_id, continue_last, flags } => {

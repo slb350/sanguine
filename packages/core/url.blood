@@ -139,3 +139,14 @@ pub fn trim_trailing_slash(url: str) -> str {
     }
     url[0..end].clone()
 }
+
+/// Whether `name` is written like the name of a variable: `OPENAI_API_KEY`. In a config, anything else may be the key itself, put there by mistake, and must not be shown. A key can be all capitals and digits, so without an underscore only `sure` makes it a name.
+pub fn is_env_name(name: str, sure: bool = false) -> bool {
+    let underscore = false
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '_' { underscore = true }
+        if !((c >= 'A' && c <= 'Z') || (i > 0 && (c == '_' || (c >= '0' && c <= '9')))) { return false }
+    }
+    underscore || (sure && !name.is_empty())
+}

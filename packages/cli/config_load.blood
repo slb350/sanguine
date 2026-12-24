@@ -46,6 +46,12 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     terminal.sanitize(out.to_str() ?? "")
 }
 
+/// Prints what `doctor` found. Returns 1 if the config is wrong, so that a script can use it as a check.
+pub fn run_doctor() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    write_stdout(build_doctor_report())
+    if (try read_config()) is .Err(_) { 1 } else { 0 }
+}
+
 /// `~/.sanguine/config.toml`, or the defaults if there is none. One that can't be read or parsed is
 /// an error: going on with the defaults would switch to `auto` mode unasked.
 pub fn read_config() -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
@@ -55,9 +61,20 @@ pub fn read_config() -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys
         .Ok(true) => {}
         .Err(_) => fail sanguine.llm.ConfigError { message: "unable to look for `$path`" }
     }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(raw) = move raw_opt else {
-        fail sanguine.llm.ConfigError { message: "unable to read `$path` as UTF-8" }
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let why = match e.kind {
+                .NotFound => "it links to a file that doesn't exist"
+                .Denied => "permission denied"
+                .IsDir => "it is a folder"
+                _ => std.text.show(e.kind)
+            }
+            fail sanguine.llm.ConfigError { message: "unable to read `$path`: $why" }
+        }
+    }
+    let .Ok(raw) = (try std.text.from_utf8_slice(bytes.view_of())) else {
+        fail sanguine.llm.ConfigError { message: "`$path` is not UTF-8 text" }
     }
     sanguine.llm.SanguineConfig.parse_toml(raw)?
 }
@@ -125,7 +142,10 @@ pub fn refresh_local_providers(
         match (try sanguine.auth.AuthResolver.resolve(source)) {
             .Ok(sec) => resolved_key = sec.expose().to_owned()
             .Err(e) => {
-                let why = format_local_refresh_error(std.text.show(e), "")
+                let why = match e {
+                    .MissingEnv { name } => if sanguine.core.is_env_name(name) { "$name is not set" } else { "the variable that api_key_env names is not set" }
+                    _ => format_local_refresh_error(std.text.show(e), "")
+                }
                 write_stderr("sanguine: warning: no credentials for local provider `${p.name}` ($why); probing without")
             }
         }
@@ -145,7 +165,7 @@ pub fn refresh_local_providers(
                         if (try std.sys.Fs.write_atomic(out_path, json)) is .Err(_) {
                             write_stderr("sanguine: warning: failed to save local model cache for `${p.name}`")
                         } else {
-                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${terminal.sanitize(out_path)}\n")
+                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${out_path}\n")
                             total_models += count
                         }
                     }
@@ -180,7 +200,7 @@ priv fn run_models_list(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
     let inv = sanguine.interop.discover_all_with_trust(home_dir(), cwd, mounts, false)
     let reg = build_registry(cfg, inv.models.view_of())
     let keys = reg.list_keys()
-    for k in keys { write_stdout("${terminal.sanitize(k)}\n") }
+    for k in keys { write_stdout("${k}\n") }
     0u8
 }
 

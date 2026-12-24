@@ -23,16 +23,73 @@ priv fn run_print_worker(
     }
 }
 
-/// Ends the paragraph that `out` stops in, if there is one.
-priv fn end_paragraph(mut out: std.bytes.Bytes) {
-    let text = out.view_of()
-    let n = text.len()
-    if n == 0 || (n > 1 && text[n - 1] == '\n' && text[n - 2] == '\n') { return }
-    out.push_str(if text[n - 1] == '\n' { "\n" } else { "\n\n" })
+/// `raw` without control characters. The rest stays as the model wrote it, tabs included, because the output may go into a file.
+priv fn printable(raw: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let bytes: [u8] = raw
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        // U+0080 to U+009F. Some terminals obey these too.
+        if b == 0xc2 && at + 1 < bytes.len && bytes[at + 1] < 0xa0 {
+            at += 2
+            continue
+        }
+        if b == '\n' || b == '\t' || (b >= 0x20 && b != 0x7f) { out.push_byte(b) }
+        at += 1
+    }
+    out.to_str() ?? ""
 }
 
-/// Runs one prompt to completion and ends the session. Returns the exit code and the text to print;
-/// a reply cut off by the model's output limit counts as a failure.
+/// The output of a `-p` run. Each reply is a paragraph of its own, and so are the lines that say what went wrong.
+priv struct Printout {
+    priv out: std.bytes.Bytes
+    /// The blank start of a reply that has not said anything yet.
+    priv lead: std.bytes.Bytes
+    priv new_reply: bool = true
+    /// Whether the last line is about the run and not part of a reply.
+    priv noted: bool = false
+}
+
+priv fn is_blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+priv fn end_paragraph(mut p: Printout) {
+    let end = p.out.len()
+    while end > 0 && is_blank(p.out.byte(end - 1)) { end -= 1 }
+    p.out.truncate(end)
+    if end > 0 { p.out.push_str("\n\n") }
+}
+
+priv fn add_text(mut p: Printout, raw: str) {
+    let text = printable(raw)
+    if !p.new_reply {
+        p.out.push_str(text)
+        return
+    }
+    // Blank lines at its start would be on top of the one that sets it apart.
+    p.lead.push_str(text)
+    let lead = p.lead.view_of()
+    let line: u64 = 0
+    for i in 0..lead.len() {
+        if lead[i] == '\n' { line = i + 1 }
+        if is_blank(lead[i]) { continue }
+        end_paragraph(mut p)
+        p.out.push_bytes(p.lead.view_of()[line..])
+        p.lead.clear()
+        p.new_reply = false
+        p.noted = false
+        return
+    }
+}
+
+priv fn add_note(mut p: Printout, text: str) {
+    if !p.noted { end_paragraph(mut p) }
+    p.out.push_str("${printable(text)}\n")
+    p.noted = true
+    p.new_reply = true
+}
+
+/// Runs one prompt to completion and ends the session. Returns the exit code and the text to print. A reply that was cut off or refused counts as a failure. Warnings go to stderr as they come.
 pub fn run_print_session_existing(
     move sess: sanguine.agent.AgentSession,
     prompt: str,
@@ -46,6 +103,7 @@ pub fn run_print_session_existing(
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
+    std.sys.Stdio,
     std.tasks.Tasks,
 } {
     let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
@@ -61,10 +119,9 @@ pub fn run_print_session_existing(
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
 
-    let out = std.bytes.Bytes.new()
+    let page = Printout { out: std.bytes.Bytes.new(), lead: std.bytes.Bytes.new() }
     let cut_short = false
-    // Whether the next text belongs to another reply than the text so far.
-    let next_reply = false
+    let used_tools = false
     let outcome = sanguine.agent.TurnOutcome.Completed
     scope {
         let worker = fork {
@@ -73,20 +130,21 @@ pub fn run_print_session_existing(
         }
         while (try ev_ch.recv()) is .Ok(ev) {
             match move ev {
-                .PromptTaken { .. } | .ToolCallStart { .. } => next_reply = true
-                .TextDelta { text } => {
-                    if next_reply && !text.is_empty() {
-                        end_paragraph(mut out)
-                        next_reply = false
-                    }
-                    out.push_str(terminal.sanitize(text))
+                .PromptTaken { .. } => page.new_reply = true
+                .ToolCallStart { .. } => {
+                    page.new_reply = true
+                    used_tools = true
                 }
-                .Error { message } => {
-                    out.push_str("\n[error] ${terminal.sanitize(message)}\n")
-                }
+                .TextDelta { text } => add_text(mut page, text)
+                .Error { message } => add_note(mut page, "[error] ${message}")
+                .StatusNotice { text, level } => if level != .Info { write_stderr("sanguine: ${text}") }
                 .TurnDone { reason: .MaxTokens } => {
                     cut_short = true
-                    out.push_str("\n[stopped] the reply hit the model's output limit and is incomplete\n")
+                    add_note(mut page, "[stopped] the reply hit the model's output limit and is incomplete")
+                }
+                .TurnDone { reason: .Refusal } => {
+                    cut_short = true
+                    add_note(mut page, "[stopped] the model refused to go on")
                 }
                 _ => {}
             }
@@ -98,15 +156,19 @@ pub fn run_print_session_existing(
     }
     // Only a turn that failed leaves prompts behind. Nobody is there to send them again.
     for p in sanguine.agent.take_inbox(inbox) {
-        out.push_str("\n[not run] queued prompt: ${terminal.sanitize(p.text)}\n")
+        add_note(mut page, "[not run] queued prompt: ${p.text}")
     }
     std.sync.Shared.with_mutex(shared_sess) { mut s =>
         sanguine.agent.finish_session(mut s, "{\"mode\":\"print\"}")
+    }
+    if outcome is .Completed && page.out.is_empty() && !used_tools {
+        cut_short = true
+        add_note(mut page, "[stopped] the model sent an empty reply")
     }
     let code = match outcome {
         .Completed => if cut_short { 1u8 } else { 0u8 }
         .Cancelled => 130u8
         .Failed { .. } => 1u8
     }
-    (code, out.to_str() ?? "")
+    (code, page.out.to_str() ?? "")
 }

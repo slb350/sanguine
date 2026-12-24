@@ -169,3 +169,21 @@ test "interop redacts URL secrets, blocks writes into external harness dirs or s
         assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${repo}/.codex/AGENTS.md")) is .Err
     }
 }
+
+test "a config can't hide or forge a line of the report, or show a key" {
+    let inv = sanguine.interop.InteropInventory.empty()
+    let evil = "x\u{1b}[2K\u{1b}[1A\n    - fake [me]: stdio (ls)\u{9d}\u{7}\r\u{202e}y"
+    inv.mcp_servers.push(sanguine.core.McpServerSpec { name: evil.clone(), transport: .Stdio { command: evil.clone(), args: [], env: [], cwd: "" }, source: evil.clone() })
+    inv.skill_dirs.push(sanguine.core.SkillDir { path: evil.clone(), source: evil.clone() })
+    inv.roles.push(sanguine.interop.RoleDef { name: evil.clone(), description: evil.clone(), model: .None, tools: [], path: "", source: evil.clone() })
+    inv.inspect_only_rules.push(sanguine.interop.InspectOnlyRule { harness: evil.clone(), path: evil.clone(), byte_len: 1 })
+    inv.warnings.push(evil.clone())
+    inv.models.push(sanguine.llm.ModelSpec {
+        provider: evil.clone(), id: evil, kind: .OpenAiChat, base_url: "", n_ctx: 1, max_output_tokens: 1,
+        supports_images: false, thinking_levels: [], api_key_env: "sk-SECRET789",
+    })
+    let rep = sanguine.interop.format_inspect_report(inv)
+    for c in rep.chars() { assert c == 10 || (c >= 0x20 && !(c >= 0x7f && c < 0xa0) && c != 0x202e) }
+    assert rep.split("\n").len() == sanguine.interop.format_inspect_report(sanguine.interop.InteropInventory.empty()).split("\n").len() + 7
+    assert !rep.contains("SECRET789")
+}
