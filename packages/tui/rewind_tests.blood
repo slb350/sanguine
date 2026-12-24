@@ -2,6 +2,7 @@ namespace sanguine.tui
 
 priv struct RewindStubCkptState {
     pub diff_text: str = "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-after\n+before\n"
+    pub files: Vec<str> = ["app.txt"]
     pub fail_restore: bool = false
     pub restore_calls: Vec<(str, str)> = []
     pub rollback_calls: Vec<(str, str)> = []
@@ -24,7 +25,7 @@ priv layer RewindStubCheckpoints(
     fn restore_with_rollback(cwd: str, oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
         let (should_fail, files) = std.sync.Shared.with_mutex(st) { mut s =>
             s.restore_calls.push((cwd.clone(), oid.clone()))
-            (s.fail_restore, extract_diff_paths(s.diff_text))
+            (s.fail_restore, s.files.clone())
         }
         if should_fail {
             fail sanguine.core.CheckpointError { message: "disk full while restoring" }
@@ -113,7 +114,7 @@ priv fn run_rewind_worker_cmd(
             let _ = cmds.send(Ask { cmd: move cmd, asked_at: 0u64 })
             loop {
                 let .Ok(m) = (try rx.recv()) else { break }
-                let done = m is .WorkerIdle
+                let done = m is .WorkerIdle { .. }
                 msgs.push(move m)
                 if done { break }
             }
@@ -267,6 +268,7 @@ test "a files-only rewind tells the model" {
 
         let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {
             diff_text: "--- a/src/lib.blood\n+++ b/src/lib.blood\n@@ -1 +1 @@\n-new\n+old\n--- a/extra.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-temp\n",
+            files: ["src/lib.blood", "extra.txt"],
         })
         defer std.sync.Shared.release_mutex(move ckpt_st)
 
@@ -279,7 +281,7 @@ test "a files-only rewind tells the model" {
 
         let (req, _) = sanguine.agent.build_request(after_sess.active_branch().view_of(), 64_000u64)
         assert !req.messages.is_empty()
-        let last_txt = req.messages[req.messages.len() - 1u64].first_text()
+        let last_txt = req.messages[req.messages.len() - 1u64].text()
         assert last_txt.contains("<context-update>")
         assert last_txt.contains("src/lib.blood")
         assert last_txt.contains("extra.txt")
@@ -377,4 +379,19 @@ test "worker ExecuteRewind rolls back files active_leaf and restores prompt when
         assert after2.tree.len() == orig_len
         assert msgs2.any({ m => m is .RewindFailed { restore_prompt, .. } && restore_prompt == "keep draft 2" })
     }
+}
+
+test "/rewind gives back all that the user wrote before the model's first reply, and nothing else" {
+    let tree = sanguine.core.SessionTree.new()
+    let shot = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "a.png", width: 8u32, height: 8u32 }
+    let before = tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.assistant_text("an earlier reply") })
+    let at = tree.append(.Some(before.clone()), 2u64, .Message { msg: sanguine.core.Message.user_text("also fix main.py") })
+    at = tree.append(.Some(at), 3u64, .Message { msg: sanguine.core.Message { role: .User, blocks: [.Text { text: "a rule" }], automatic: true } })
+    at = tree.append(.Some(at), 4u64, .Message { msg: sanguine.core.Message { role: .User, blocks: [.Text { text: "but do not touch load()" }, shot.clone()] } })
+    at = tree.append(.Some(at), 5u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c1", name: "edit", args_json: "{}" }] } })
+    at = tree.append(.Some(at), 6u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "c1", content: [.Text { text: "ok" }] }] } })
+    at = tree.append(.Some(at), 7u64, .Message { msg: sanguine.core.Message.user_text("a steer") })
+    let branch = tree.branch_path(at)?
+    assert find_turn_prompt_after(branch.view_of(), before) == .Some(("also fix main.py\n\nbut do not touch load()", [shot]))
+    assert find_turn_prompt_after(branch.view_of(), at) is .None
 }

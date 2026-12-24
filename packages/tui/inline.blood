@@ -1,75 +1,65 @@
 namespace sanguine.tui
 
 /// ANSI sequence that moves back up over the `rows`-line inline viewport left by
-/// `terminal.host_inline_off(rows)` and clears it before writing permanent scrollback.
+/// `terminal.host_inline_off(rows)` and clears it before writing permanent scrollback. It goes row by row, because tmux keeps a screen that is cleared from its top left in the history.
 pub fn erase_inline_region_seq(rows: u16) -> str {
     if rows == 0u16 {
         return ""
     }
-    "\r\u{1b}[${rows}A\u{1b}[J"
+    "\r${std.text.repeat("\u{1b}[1A\u{1b}[2K", rows.to_u64())}"
 }
 
-/// Formats newly completed transcript items for native inline terminal scrollback,
-/// sanitizing all control/escape sequences and advancing `st.flushed_transcript_count`
-/// and `st.flushed_display_line_count` while retaining full history in `st.transcript`
-/// and `st.display_lines` for `Ctrl+F` fullscreen.
+/// Blanks the inline region from inside, where the cursor is `row` rows below its top, and leaves the cursor at its top left. Rows that have left the window can't be blanked, and don't put it in the wrong place either.
+priv fn leave_region_seq(row: u64, rows: u64) -> str {
+    let up = if row > 0 { "\u{1b}[${row}A" } else { "" }
+    "\r\u{1b}[0m${up}\u{1b}7\u{1b}[2K${std.text.repeat("\u{1b}[1B\u{1b}[2K", rows.saturating_sub(1))}\u{1b}8"
+}
+
+/// Transcript items completed since the last call, as styled scrollback, and marks them written. A prompt that no turn has taken yet can still be called off, so it stays, and so does what comes after it.
+/// `push_item` sanitized the text, so the only escape codes in it are the colors added here.
 pub fn take_unflushed_inline_turns(mut st: AppState) -> str {
-    if st.flushed_transcript_count >= st.transcript.len() {
-        st.flushed_transcript_count = st.transcript.len()
-        st.flushed_display_line_count = st.display_lines.len()
-        return ""
-    }
+    st.set_layout(TranscriptLayout { fullscreen: false, ..st.layout })
     let out = std.bytes.Bytes.new()
-    for i in st.flushed_transcript_count..st.transcript.len() {
-        let item = st.transcript[i]
-        let role = sanitize_display_text(item.role)
-        let body = sanitize_display_text(item.body)
-        let lines = if role == "assistant" {
-            render_markdown_lines(body, 96)
-        } else {
-            body.split("\n")
-        }
-        if lines.is_empty() {
-            out.push_str("[${role}]\n")
-        } else {
-            for j in 0..lines.len() {
-                let clean_line = sanitize_display_text(lines[j])
-                if j == 0 {
-                    out.push_str("[${role}] ${clean_line}\n")
-                } else {
-                    out.push_str("  ${clean_line}\n")
-                }
-            }
-        }
+    let th = scrollback_theme(st.active_theme(), st.look)
+    let enc = scrollback_encoder(th.depth)
+    let from = st.flushed_rows()
+    st.flushed_transcript_count = st.unread_prompt() ?? st.transcript.len()
+    for i in from..st.flushed_rows() {
+        push_ansi_line(mut out, mut enc, st.display_lines[i], th, st.layout, st.look.wraps_paint)
+        out.push_byte('\n')
     }
-    st.flushed_transcript_count = st.transcript.len()
-    st.flushed_display_line_count = st.display_lines.len()
     out.to_str() ?? ""
 }
 
 @derive(Copy, Eq, Show)
 pub enum InlineTransition {
-    InlineTurnFlush { erase_rows: u16 }
     InlineToFullscreen { erase_rows: u16 }
     FullscreenToInline
     ExitFromInline { erase_rows: u16 }
     ExitFromFullscreen
 }
 
-/// Builds the exact stdout payload emitted when exiting a `tui.run` pass:
+/// Builds the exact stdout payload emitted once a screen has ended:
 /// - Inline exits erase the stale `erase_rows`-line inline viewport before optionally flushing turns.
 /// - Fullscreen exits omit the erase sequence (alt-screen already restored the primary screen)
 ///   and flush any turns completed while in fullscreen.
+/// - On the way out for good, a reply that is still streaming goes along as far as it got, and so do the prompts that the model never got.
 pub fn format_inline_transition_output(
     mut st: AppState,
     transition: InlineTransition,
 ) -> str {
     let (erase_rows, flush_turns): (u16, bool) = match transition {
-        .InlineTurnFlush { erase_rows } => (erase_rows, true)
         .InlineToFullscreen { erase_rows } => (erase_rows, false)
         .FullscreenToInline => (0u16, true)
         .ExitFromInline { erase_rows } => (erase_rows, true)
         .ExitFromFullscreen => (0u16, true)
+    }
+    if transition is .ExitFromInline { .. } | .ExitFromFullscreen {
+        st.end_calls(true)
+        st.end_live_reply()
+        if st.drop_unread_prompt() is .Some(shown) { st.push_transcript_line("system", "not sent: ${shown}") }
+        for q in std.mem.take(mut st.queued) { st.push_transcript_line("system", "not sent: ${q.shown}") }
+        if st.held_submit is .Some((text, _)) { st.push_transcript_line("system", "not sent: ${if text.trim().is_empty() { "an image" } else { text }}") }
     }
     let out = std.bytes.Bytes.new()
     if erase_rows > 0u16 {

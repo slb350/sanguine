@@ -30,6 +30,12 @@ test "url_host reads the host a client would actually connect to" {
     }
 }
 
+test "the server of an address has no path in it" {
+    for (url, server) in [("https://u:pw@host.example:8443/KEY/v1?k=v", "https://host.example:8443"), ("http://[::1]:80", "http://[::1]:80"), ("host.example/KEY", "host.example"), ("https:\\\\host.example\\KEY", "https:")] {
+        assert sanguine.core.url_server(url) == server
+    }
+}
+
 test "only loopback and private addresses count as local" {
     let wrong: Vec<str> = []
     for url in [
@@ -48,4 +54,10 @@ test "only loopback and private addresses count as local" {
         if sanguine.core.is_local_url(url) { wrong.push(url.clone()) }
     }
     assert wrong == []
+}
+
+test "only what is written like a variable's name counts as one" {
+    for name in ["OPENAI_API_KEY", "A_1"] { assert sanguine.core.is_env_name(name) }
+    for other in ["", "sk-abc", "AIzaSyABC_d", "LITERALTOKEN998877", "1_A", "_A", "A B_C", "A_B\n"] { assert !sanguine.core.is_env_name(other) }
+    assert sanguine.core.is_env_name("TOKEN", true) && !sanguine.core.is_env_name("", true)
 }

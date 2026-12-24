@@ -1,0 +1,171 @@
+namespace sanguine.tui
+
+/// What a window shows, for as long as a question takes to settle.
+priv fn frame_text(mut st: AppState, cols: u16, rows: u16) -> str {
+    let app = tui.TestApp.new<UiMsg>(cols, rows)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    st.frame_written(st.now_ms)
+    st.now_ms += QUESTION_SETTLE_MS
+    assert tui.audit_frame(app.rt.view.decl, app.rt.laid, app.rt.grid).is_empty()
+    app.text()
+}
+
+priv fn long_notice(mut st: AppState) {
+    st.queued.push(QueuedLine { text: "s", shown: "s", steer: true })
+    st.notify(std.text.repeat("notice ", 60))
+}
+
+/// A frame with the prompt and the footer in place, which nothing above them may push away.
+priv fn has_prompt(text: str) -> bool {
+    (text.contains("Ask Sanguine") || text.contains("Steer with Enter") || text.contains("Answer with y") || text.contains("A question is waiting")) && text.contains("glm-5.4") && text.contains("% of 64k")
+}
+
+priv fn numbered(n: u64) -> str {
+    let words: Vec<str> = []
+    for i in 0..n { words.push("w${1000 + i}") }
+    std.text.join(words, "_")
+}
+
+test "an approval question shows its whole command or says how much of it is hidden, in any window" {
+    for (cols, rows, fullscreen) in [(60u16, 16u16, false), (80u16, 16u16, false), (100u16, 16u16, false), (80u16, 24u16, true), (60u16, 20u16, true), (100u16, 40u16, true)] {
+        for words in [5u64, 60u64, 80u64, 400u64] {
+            for noisy in [false, true] {
+                let st = layout_state(fullscreen)
+                for i in 0..40u64 { st.push_transcript_line("system", "row-${i}-end") }
+                if noisy { long_notice(mut st) }
+                let args = numbered(words)
+                let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: args.clone() })
+                let text = frame_text(mut st, cols, rows)
+                assert has_prompt(text) && text.contains("[y] once") && text.contains("[n/Esc] deny")
+                let joined = std.text.replace(std.text.replace(std.text.replace(text, "\n", ""), " ", ""), "┃", "")
+                if text.contains("NOT SHOWN: ") {
+                    // What is on the screen and what is said to be missing add up to the command.
+                    let at = joined.find("NOTSHOWN:") ?? 0
+                    let count = joined[at + 9..joined.len()].clone()
+                    let digits = count[0..count.find("m") ?? 0].clone()
+                    let hidden = (try std.num.parse_u64(digits)).ok() ?? 0
+                    assert hidden > 0 && joined[0..at].ends_with(args[0..args.len() - hidden])
+                } else {
+                    assert joined.contains(args)
+                }
+            }
+        }
+    }
+}
+
+test "the selected row of a picker stays in view in any window" {
+    for (cols, rows, fullscreen) in [(80u16, 16u16, false), (80u16, 12u16, false), (80u16, 24u16, true)] {
+        for noisy in [false, true] {
+            for pick in 0..20u64 {
+                let st = layout_state(fullscreen)
+                if noisy { long_notice(mut st) }
+                for i in 0..20u64 {
+                    st.filtered_models.push("lab/model-${i}-end")
+                    st.tree_rows.push(sanguine.core.TreeRowSnapshot { id: "${i}", label: "entry-${i}-end", active: false })
+                }
+                st.overlay = .ModelPicker
+                st.model_picker_idx = pick
+                let models = frame_text(mut st, cols, rows)
+                assert has_prompt(models) && models.contains("› lab/model-${pick}-end")
+                st.overlay = .Tree
+                st.tree_picker_idx = pick
+                let tree = frame_text(mut st, cols, rows)
+                assert has_prompt(tree) && tree.contains("entry-${pick}-end") && tree.contains("›")
+            }
+        }
+    }
+}
+
+test "a tool's own panel is in view while the tool runs, below a transcript that fills the window" {
+    for (rows, fullscreen) in [(24u16, true), (16u16, false)] {
+        let st = layout_state(fullscreen)
+        for i in 0..60u64 { st.push_transcript_line("system", "row-${i}-end") }
+        st.apply_agent_event(.ToolCallStart { id: "t", name: "deploy", args_json: "{\"name\":\"prod\"}" })
+        let lines: Vec<sanguine.ext.WidgetNode> = []
+        for i in 0..4u64 { lines.push(.Text { text: "step-${i}-end" }) }
+        st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .ToolRenderer, node: .Some(.Panel { id: "p", title: "Deploying", children: lines }) })
+        let text = frame_text(mut st, 80u16, rows)
+        assert has_prompt(text) && text.contains("row-59-end") && text.contains("deploy prod")
+        assert text.contains("Deploying") && text.contains("step-0-end") && text.contains("step-3-end")
+    }
+}
+
+test "an extension's panel that does not fit is cut with a count, and never the prompt" {
+    for slot in [sanguine.ext.WidgetSlot.AboveInput, sanguine.ext.WidgetSlot.Modal, sanguine.ext.WidgetSlot.BelowTranscript] {
+        for (rows, fullscreen) in [(24u16, true), (16u16, false)] {
+            let st = layout_state(fullscreen)
+            for i in 0..60u64 { st.push_transcript_line("system", "row-${i}-end") }
+            let lines: Vec<sanguine.ext.WidgetNode> = []
+            for i in 0..50u64 { lines.push(.Text { text: "step-${i}-end" }) }
+            st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot, node: .Some(.Col { children: lines }) })
+            let text = frame_text(mut st, 80u16, rows)
+            assert has_prompt(text) && text.contains("step-0-end") && text.contains("more lines")
+            // A dialog may cover the transcript.
+            assert text.contains("row-59-end") || slot is .Modal
+        }
+    }
+}
+
+test "a question comes before an extension's panel and before another overlay, which gets no keys meanwhile" {
+    let st = layout_state(false)
+    let lines: Vec<sanguine.ext.WidgetNode> = []
+    for i in 0..50u64 { lines.push(.Text { text: "step-${i}-end" }) }
+    st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Col { children: lines }) })
+    for i in 0..20u64 { st.tree_rows.push(sanguine.core.TreeRowSnapshot { id: "${i}", label: "entry-${i}-end", active: false }) }
+    st.overlay = .Tree
+    let _ = handle_msg(mut st, .RequestApproval { id: 1, tool_name: "bash", args_json: numbered(40) })
+    let text = frame_text(mut st, 80u16, 16u16)
+    assert text.contains("w1039") && text.contains("[n/Esc] deny") && has_prompt(text) && !text.contains("entry-0-end")
+    let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.tree_picker_idx == 0 && st.overlay == .Tree
+    st.now_ms += QUESTION_SETTLE_MS
+    assert handle_terminal_event(mut st, .Key { code: 'y', mods: 0u8, kind: terminal.KEY_PRESS }, b"") == .Approval { id: 1, decision: .AllowOnce }
+    assert frame_text(mut st, 80u16, 16u16).contains("entry-0-end")
+}
+
+test "every panel keeps the prompt in view, and says so when it leaves lines out" {
+    for (cols, rows, fullscreen) in [(80u16, 16u16, false), (60u16, 16u16, false), (80u16, 24u16, true)] {
+        for noisy in [false, true] {
+            let st = layout_state(fullscreen)
+            for i in 0..40u64 { st.push_transcript_line("system", "row-${i}-end") }
+            if noisy { long_notice(mut st) }
+            st.last_compaction_note = "Tier 0 masked 3 outputs"
+            let report: Vec<str> = []
+            for i in 0..30u64 { report.push("server-${i}-end") }
+            st.interop_report = std.text.join(report, "\n")
+            for i in 0..9u64 { st.checkpoint_rows.push(CheckpointRow { entry_id: "e${i}", before_id: "b${i}", oid: "nogit:${i}", note: "turn-${i}-end" }) }
+            st.rewind_diff_text = std.text.repeat("+line\n", 40)
+            st.overlay = .ContextHud
+            let hud = frame_text(mut st, cols, rows)
+            assert has_prompt(hud) && hud.contains("Total:") && hud.contains("Last:")
+            st.overlay = .Interop
+            let interop = frame_text(mut st, cols, rows)
+            assert has_prompt(interop) && interop.contains("server-0-end") && interop.contains("more lines")
+            st.overlay = .Rewind
+            st.rewind_picker_idx = 8
+            let rewind = frame_text(mut st, cols, rows)
+            assert has_prompt(rewind) && rewind.contains("turn-8-end") && rewind.contains("+line") && rewind.contains("more lines")
+            assert rewind.contains("not saved or") || rewind.contains("saved or restored")
+            let _ = handle_msg(mut st, .OpenTrustModal { hash: std.text.repeat("ab", 32), reason: "a new repository" })
+            let trust = frame_text(mut st, cols, rows)
+            assert has_prompt(trust) && trust.contains("to run?") && trust.contains("[n/Esc] Skip") && trust.contains("a new repository")
+        }
+    }
+}
+
+test "a short window counts the notices it has no room for, and keeps the prompt to the last" {
+    let st = layout_state(true)
+    st.busy = true
+    long_notice(mut st)
+    st.queued.push(QueuedLine { text: "later", shown: "later", steer: false })
+    st.pending_images.push(.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 })
+    assert frame_text(mut st, 80, 24).contains("later") && !frame_text(mut st, 80, 24).contains("more line")
+    for rows in 6..10u16 {
+        let text = frame_text(mut st, 80, rows)
+        assert has_prompt(text) && text.contains(" more line")
+    }
+    let small = layout_state(true)
+    assert has_prompt(frame_text(mut small, 80, 3))
+    assert frame_text(mut small, 80, 2).contains("glm-5.4") && frame_text(mut small, 80, 1).contains("Ask Sanguine")
+}

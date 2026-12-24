@@ -1,0 +1,29 @@
+namespace sanguine.tui
+
+/// `text` with the second of each pair in place of the first. What goes in is not searched again, since a paste can have the mark of another in it.
+priv fn swapped(text: str, pairs: [(str, str)]) -> str {
+    if pairs.is_empty() { return text.clone() }
+    std.text.join([swapped(part, pairs[1..pairs.len]) for part in text.split(pairs[0].0)], pairs[0].1)
+}
+
+/// What the model gets for `shown`, which is all or a part of the prompt: each mark becomes the text of its paste, unless the user has changed the mark.
+priv fn with_pastes(s: AppState, shown: str) -> str { swapped(shown, s.paste_marks.view_of()) }
+
+/// Puts a paste, or a prompt that comes back, into the input. That has only one line, so a mark such as `[paste #1, 12 lines]` stands for text with line breaks.
+priv fn put_in_prompt(mut s: AppState, raw: str) {
+    // Left to itself, `sanitize_display_text` would turn a tab into spaces, and blank lines, which terminals send as CRs in a row, into one line break.
+    let unix = std.text.replace(std.text.replace(raw, "\r\n", "\n"), "\r", "\n")
+    let text = std.text.join([sanitize_display_text(part) for part in unix.split("\t")], "\t")
+    let lines = std.bytes.count_byte(text, '\n') + if text.ends_with("\n") { 0 } else { 1 }
+    // The longest goes first, because one paste can be part of another.
+    let kept = [(p.1.clone(), p.0.clone()) for p in s.paste_marks]
+    kept.sort_by({ a, b => std.Ord.cmp(b.0.len(), a.0.len()) })
+    // A line that was copied with its line break goes in without it.
+    let shown = if lines == 1 { std.text.replace(text, "\n", "") } else { swapped(text, kept.view_of()) }
+    // Blank lines get no mark, because it would look like something that can be sent.
+    if shown.contains("\n") && !text.trim().is_empty() {
+        shown = "[paste #${s.paste_marks.len() + 1}, ${lines} lines]"
+        s.paste_marks.push((shown.clone(), text))
+    }
+    let _ = s.input.paste(sanitize_display_text(shown))
+}

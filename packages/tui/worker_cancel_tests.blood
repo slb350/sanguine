@@ -38,6 +38,24 @@ test "quitting while the model is still thinking doesn't wait for it" {
     }
 }
 
+/// An extension that says when a hook reaches it and never answers.
+priv const STUCK_PY: str = "import sys, json\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {}})\n    elif m['method'] == 'hook.fire':\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'reached'}})\n"
+
+test "quitting while a turn_start hook runs keeps the prompt out of the session" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-quithook-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = tmp.join("home/.sanguine/extensions/stuck")?
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "extension.toml"), "name = \"stuck\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 60000\n\n[hooks]\nturn_start = \"fail_open\"\n")?
+        std.sys.write_text(std.path.join(dir, "main.py"), STUCK_PY)?
+        let log = drive(tmp.path(), answers(1), [
+            .Do { cmd: .RunTurn { text: "fix the bug" } }, .UntilToast { text: "reached" },
+        ], plain_extras(tmp.path()))?
+        assert has_toast(log, "reached") && log.bodies.is_empty() && !log.session.contains("fix the bug")
+    }
+}
+
 test "Esc stops an extension command and leaves the extension loaded" {
     provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-escext-")?
@@ -164,7 +182,7 @@ test "what Esc overtook is not sent: a typed prompt comes back and an extension 
             .Esc, .UntilIdle, .Pause { ms: 1500 },
         ], plain_extras(tmp.path()))?
         assert !std.sys.Fs.read_text(ran)?.contains("/deploy")
-        assert log.msgs.any({ m => m.1 == .ReturnPrompt { text: "second" } })
+        assert log.msgs.any({ m => m.1 == .AgentEv { ev: .PromptUnsent { text: "second" } } })
         // The hook hears that the turn is over, but what it asks for next doesn't undo the `Esc`.
         assert std.sys.Fs.read_text(ran)?.contains("turn_end")
         assert log.bodies.len() == 1
@@ -186,7 +204,7 @@ test "Esc ends the wait for a turn_end hook, before which the UI stays busy" {
             .Do { cmd: .RunTurn { text: "go" } }, .UntilTurnDone, .Pause { ms: 200 }, .Esc, .UntilIdle, .Pause { ms: 1500 },
         ], plain_extras(tmp.path()))?
         let done = first_ms(log, { m => m is .AgentEv { ev } && ev is .TurnDone { .. } })
-        let idle = first_ms(log, { m => m is .WorkerIdle })
+        let idle = first_ms(log, { m => m is .WorkerIdle { .. } })
         assert idle >= done + 150 && idle < done + 700
         assert log.bodies.len() == 1
     }
@@ -201,7 +219,7 @@ test "Esc gives up on extensions that are slow to start in /reload" {
             .Do { cmd: .Reload }, .Pause { ms: 300 }, .Esc, .UntilIdle, .Do { cmd: .RunTurn { text: "next" } }, .UntilIdle,
         ], plain_extras(tmp.path()))?
         let busy = first_ms(log, { m => m is .WorkerBusy })
-        let idle = first_ms(log, { m => m is .WorkerIdle })
+        let idle = first_ms(log, { m => m is .WorkerIdle { .. } })
         assert idle - busy < 2_000
         assert log.msgs.any({ m => m.1 is .StatusNotice { text } && text.contains("cancelled") })
         assert log.bodies.len() == 1 && std.sys.Fs.read_text(ran)?.starts_with("initialize")

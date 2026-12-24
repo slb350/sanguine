@@ -1,0 +1,140 @@
+namespace sanguine.tui
+
+priv const CRIMSON: [sanguine.llm.ThemeColor; 12] = [
+    sanguine.llm.ThemeColor { slot: .Background, rgb: 0x140b0d },
+    sanguine.llm.ThemeColor { slot: .Surface, rgb: 0x241317 },
+    sanguine.llm.ThemeColor { slot: .Selected, rgb: 0x4a1822 },
+    sanguine.llm.ThemeColor { slot: .Text, rgb: 0xf3e6e7 },
+    sanguine.llm.ThemeColor { slot: .Muted, rgb: 0xb99da1 },
+    sanguine.llm.ThemeColor { slot: .Faint, rgb: 0x947479 },
+    sanguine.llm.ThemeColor { slot: .Accent, rgb: 0xf0425f },
+    sanguine.llm.ThemeColor { slot: .Highlight, rgb: 0xf7a1ae },
+    sanguine.llm.ThemeColor { slot: .Success, rgb: 0x86c48f },
+    sanguine.llm.ThemeColor { slot: .Warning, rgb: 0xe8b25c },
+    sanguine.llm.ThemeColor { slot: .Error, rgb: 0xff8552 },
+    sanguine.llm.ThemeColor { slot: .Border, rgb: 0x6b2f3a },
+]
+
+priv const CRIMSON_LIGHT: [sanguine.llm.ThemeColor; 12] = [
+    sanguine.llm.ThemeColor { slot: .Background, rgb: 0xfffafa },
+    sanguine.llm.ThemeColor { slot: .Surface, rgb: 0xfbecef },
+    sanguine.llm.ThemeColor { slot: .Selected, rgb: 0xf5ccd4 },
+    sanguine.llm.ThemeColor { slot: .Text, rgb: 0x2a1216 },
+    sanguine.llm.ThemeColor { slot: .Muted, rgb: 0x6b4a50 },
+    sanguine.llm.ThemeColor { slot: .Faint, rgb: 0x8a6a70 },
+    sanguine.llm.ThemeColor { slot: .Accent, rgb: 0xb81237 },
+    sanguine.llm.ThemeColor { slot: .Highlight, rgb: 0x96284a },
+    sanguine.llm.ThemeColor { slot: .Success, rgb: 0x21683a },
+    sanguine.llm.ThemeColor { slot: .Warning, rgb: 0x7a4c00 },
+    sanguine.llm.ThemeColor { slot: .Error, rgb: 0xa34200 },
+    sanguine.llm.ThemeColor { slot: .Border, rgb: 0xd6a3ad },
+]
+
+/// What the terminal has said about itself, as of the last frame.
+@derive(Copy, Eq, Show)
+pub struct TerminalLook {
+    pub light: bool = false
+    pub depth: terminal.ColorDepth = .Truecolor
+    /// Whether `light` is what the terminal said, or can still be expected to say.
+    pub known: bool = true
+    /// Whether a row that is painted to the edge wraps when the window gets narrower, even if the text on it is short.
+    pub wraps_paint: bool = false
+}
+
+/// Takes in what the library has found out about the terminal: its theme `own` follows the background and the color depth. `cols` is the width to lay text out for.
+priv fn note_terminal(mut s: AppState, own: tui.Theme, cols: u64, width_method: ui.tokens.WidthMethod) {
+    s.look = TerminalLook { light: own.mode is .Light, depth: own.depth, known: s.look_reported || !s.look_overdue, ..s.look }
+    s.set_layout(TranscriptLayout { cols, unfolded: s.layout.unfolded, fullscreen: s.fullscreen, width_method })
+}
+
+/// The colors for this terminal. `inline` leaves the background to the terminal when the palette suits it.
+priv fn resolve_theme(cfg: sanguine.llm.ThemeConfig, look: TerminalLook, inline: bool) -> tui.Theme {
+    let dark = match cfg.preset {
+        .Crimson => true
+        .CrimsonLight => false
+        .Auto | .Neutral => !look.light
+    }
+    let th = tui.Theme.from(if dark { .Dark } else { .Light }, look.depth)
+    // With 16 colors or fewer, the library's theme uses the terminal's own palette.
+    if !(look.depth is .C16 | .Mono) {
+        if cfg.preset != .Neutral {
+            for c in if dark { CRIMSON } else { CRIMSON_LIGHT } { apply_color(mut th, c) }
+        }
+        for c in cfg.colors { apply_color(mut th, c) }
+    }
+    // A base that does not suit the terminal, or may not, stays painted, so light text never lands on a light ground.
+    if inline && look.known && dark != look.light && !cfg.colors.any({ c => c.slot == .Background }) {
+        th.base = tui.Color.default()
+    }
+    th
+}
+
+/// The colors for scrollback. On the terminal's own background, text that has no color set for it keeps the terminal's own, which goes with that background if it ever changes.
+priv fn scrollback_theme(cfg: sanguine.llm.ThemeConfig, look: TerminalLook) -> tui.Theme {
+    let th = resolve_theme(cfg, look, true)
+    if th.base.is_default() && !cfg.colors.any({ c => c.slot == .Text }) { th.text.foreground = tui.Color.default() }
+    th
+}
+
+priv fn apply_color(mut th: tui.Theme, color: sanguine.llm.ThemeColor) {
+    let c = tui.Color.hex(color.rgb)
+    match color.slot {
+        .Background => {
+            th.base = c
+            th.sunken = c
+        }
+        .Surface => {
+            th.raised = c
+            th.overlay = c
+        }
+        .Selected => th.selected = c
+        .Text => {
+            th.text.foreground = c
+            th.title.foreground = c
+        }
+        .Muted => th.quiet.foreground = c
+        .Faint => th.faint.foreground = c
+        .Accent => {
+            th.accent.foreground = c
+            th.border_focus = c
+        }
+        .Highlight => th.link.foreground = c
+        .Success => th.ok.foreground = c
+        .Warning => th.warn.foreground = c
+        .Error => th.danger.foreground = c
+        .Border => th.border = c
+    }
+}
+
+/// `cwd` with the home directory as `~`.
+priv fn short_path(cwd: str, home: str) -> str {
+    let shown = if !home.is_empty() && cwd == home {
+        "~"
+    } else if !home.is_empty() && cwd.starts_with("${home}/") {
+        "~${cwd[home.len()..cwd.len()]}"
+    } else {
+        cwd.clone()
+    }
+    sanitize_display_text(shown)
+}
+
+/// The theme settings in effect. Colors set in the config belong to the preset set there, so another one picked with `/theme` shows as it is.
+pub fn AppState.active_theme(s: AppState) -> sanguine.llm.ThemeConfig {
+    if s.theme_choice is .Some(preset) && preset != s.theme_config.preset {
+        return sanguine.llm.ThemeConfig { preset }
+    }
+    s.theme_config.clone()
+}
+
+/// `/theme`: names the current preset, or switches to `name` for this run.
+pub fn AppState.pick_theme(mut s: AppState, name: str) {
+    let choices = sanguine.llm.ThemePreset.names("|")
+    if name.is_empty() {
+        s.notify("current theme: ${s.active_theme().preset.label()} (use /theme ${choices})")
+    } else if sanguine.llm.ThemePreset.parse(name) is .Some(preset) {
+        s.theme_choice = .Some(preset)
+        s.notify("theme: ${name} (to keep it, set preset under [theme] in ~/.sanguine/config.toml)")
+    } else {
+        s.notify("unknown theme `${name}` (use /theme ${choices})", .Warning)
+    }
+}

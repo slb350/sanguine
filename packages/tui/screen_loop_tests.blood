@@ -1,0 +1,329 @@
+namespace sanguine.tui
+
+/// What happens at the terminal in a test, in order.
+priv enum AtTerminal {
+    Type { text: str }
+    /// All of them before the program wakes up.
+    Tell { msgs: Vec<UiMsg> }
+    /// Until the program has written this since the step before.
+    See { text: str }
+    /// So that what comes next is not read together with what came before.
+    Pause { ms: u64 }
+    /// The window gets this many columns and rows, and the program is told so or has to look.
+    Size { cols: u16, rows: u16, told: bool = true }
+    /// From here on, this is what the terminal answers when it is asked for the size of its window. `before` arrives together with it.
+    Answer { cols: u16, rows: u16, before: str = "" }
+}
+
+/// How blanking the sixteen rows of the region ends.
+priv const ROWS_BLANKED: str = "\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}[1B\u{1b}[2K\u{1b}8"
+/// The terminal says that its background is dark. If it says nothing for a while, there is a frame that a test may not expect.
+priv const DARK: str = "\u{1b}[?997;1n"
+/// How long the program gets to do what a step waits for.
+priv const PATIENCE_NS: u64 = 5_000_000_000
+
+/// A terminal of 80 by 24: the user's end, then the program's.
+priv fn open_pty() -> (i32, i32) needs { std.os.Libc } fails { std.os.Errno } {
+    let linux = std.os.linux()
+    let flags = std.os.O_RDWR | if linux { 0x100i32 } else { 0x20000i32 }
+    let user = std.os.Libc.open("/dev/ptmx", flags, 0u32)?
+    let v = std.os.SockValue { bytes: [0u8; 128] }
+    let name = if linux {
+        let _ = std.os.Libc.ioctl(user, 0x4004_5431u64, mut v)?
+        let _ = std.os.Libc.ioctl(user, 0x8004_5430u64, mut v)?
+        "/dev/pts/${std.os.SockValue.load_u32_le(v, 0u64)}"
+    } else {
+        for request in [0x2000_7454u64, 0x2000_7452u64, 0x4080_7453u64] { let _ = std.os.Libc.ioctl(user, request, mut v)? }
+        std.text.from_utf8_lossy(v.bytes[0u64..std.bytes.find_byte(v.bytes, 0u64, 128u64, 0u8)])
+    }
+    let program = std.os.Libc.open(name, flags, 0u32)?
+    set_size(program, 80, 24)?
+    (user, program)
+}
+
+priv fn set_size(fd: i32, cols: u16, rows: u16) needs { std.os.Libc } fails { std.os.Errno } {
+    let size = std.os.SockValue { bytes: [0u8; 128] }
+    std.os.SockValue.put_u32_le(mut size, 0u64, (cols.to_u32() << 16) | rows.to_u32())
+    let _ = std.os.Libc.ioctl(fd, if std.os.linux() { 0x5414u64 } else { 0x8008_7467u64 }, mut size)?
+}
+
+/// Goes through `steps` and returns all that the program wrote until `done`.
+priv fn sit_at(user: i32, steps: Vec<AtTerminal>, ui: std.sync.Channel<UiMsg>, waker: terminal.Waker, done: std.tasks.CancelToken) -> str needs { std.os.Libc, std.sys.Clock, std.tasks.Tasks, terminal.TermWakeSys } {
+    let seen = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0u8; 4096]
+    let at: u64 = 0
+    let from: u64 = 0
+    let give_up = std.sys.Clock.now() + PATIENCE_NS
+    let since = std.sys.Clock.now()
+    let answer = ""
+    let asked: u64 = 0
+    while !done.is_cancelled() {
+        // Set before the next question is read, or the program would wait for an answer in vain and not ask again.
+        while at < steps.len() && steps[at] is .Answer { cols, rows, before } {
+            answer = "${before}\u{1b}[8;${rows};${cols}t"
+            at += 1
+        }
+        if std.os.term_poll(user, std.os.POLLIN, 10) == 1 {
+            let n: i64 = (try std.os.Libc.read(user, mut chunk)).ok() ?? 0i64
+            if n <= 0 { break }
+            seen.push_bytes(chunk[0..n.to_u64()])
+            let questions = count_of(std.text.from_utf8_lossy(seen.view_of()), "\u{1b}[18t")
+            if !answer.is_empty() { for _ in asked..questions { let _ = try std.os.Libc.write(user, std.bytes.of_str(answer).view_of()) } }
+            asked = questions
+        }
+        if at == steps.len() { continue }
+        let waits = match steps[at] {
+            .See { text } => !std.text.from_utf8_lossy(seen.view_of()[from..seen.len()]).contains(text)
+            .Pause { ms } => std.sys.Clock.now() < since + ms * 1_000_000
+            _ => false
+        }
+        // Whatever a step waited for in vain, the test finds missing at the end.
+        if waits && std.sys.Clock.now() < give_up { continue }
+        match steps[at] {
+            .Type { text } => { let _ = try std.os.Libc.write(user, std.bytes.of_str(text).view_of()) }
+            .Tell { msgs } => {
+                for msg in msgs { let _ = ui.send(msg.clone()) }
+                waker.wake()
+            }
+            .See { .. } | .Pause { .. } | .Answer { .. } => {}
+            .Size { cols, rows, told } => {
+                let _ = try set_size(user, cols, rows)
+                if told { let _ = try std.os.Libc.write(user, std.bytes.of_str("\u{1b}[48;${rows};${cols};0;0t").view_of()) }
+            }
+        }
+        from = seen.len()
+        since = std.sys.Clock.now()
+        at += 1
+    }
+    std.text.from_utf8_lossy(seen.view_of())
+}
+
+/// Shows `st` on a terminal of its own while `steps` happen there, and returns how the screen ended and all that it wrote.
+priv fn shown_on_pty(mut st: AppState, steps: Vec<AtTerminal>, program_name: str = "ghostty") -> (ScreenEnd, str) needs {
+    std.os.Libc, std.os.ExitCleanup, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys,
+} fails { std.os.Errno } {
+    let (user, program) = open_pty()?
+    let ui = std.sync.Channel.unbounded<UiMsg>()
+    defer std.sync.Channel.release(move ui)
+    let wch = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wch)
+    let waker = wch.waker()
+    let done = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move done)
+    let cfg = tui.RunConfig { alt_screen: st.fullscreen, inline_rows: 16u16 }
+    let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some(program_name.clone()), false), cfg)
+    let result = scope {
+        let person = fork { sit_at(user, steps, ui, waker, done.token()) }
+        let host = terminal.host_open_fds(program, program, terminal.HostOptions { mouse: false, inline: if st.fullscreen { 0u16 } else { 16u16 } })
+        let end = run_screen(mut rt, mut st, move host, 16u16, wch, ui, { mut st, move m =>
+            if m is .ExtWidgetEvent { id, .. } { st.notify("pressed ${id}") }
+            handle_msg(mut st, move m)
+        }, { mut st, ev, raw =>
+            match handle_terminal_event(mut st, ev, raw) {
+                .Quit => .Quit
+                .None => .None
+                _ => .Redraw
+            }
+        })
+        done.cancel()
+        (end, std.tasks.Task.join(move person).ok() ?? "")
+    }
+    for fd in [user, program] { let _ = (try std.os.close(move std.os.from_raw(fd))).ok() }
+    result
+}
+
+test "a paste that is still arriving when a turn ends stays one paste" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (end, seen) = shown_on_pty(mut st, [
+            .See { text: "Ask" }, .Type { text: "\u{1b}[200~do not run this:\n" },
+            .Tell { msgs: [.SystemLine { text: "the whole answer" }, .WorkerIdle {}] }, .See { text: "the whole answer" },
+            .Type { text: "delete everything\nlast line\u{1b}[201~" }, .See { text: "[paste #1, 3 lines]" }, .Type { text: "\u{3}" },
+        ])?
+        assert end == .Quit && with_pastes(st, st.input.text()) == "do not run this:\ndelete everything\nlast line"
+        assert count_of(seen, "\u{1b}[?2004h") == 1
+    }
+}
+
+test "a finished turn goes above the region once, and the region starts over below it" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (_, seen) = shown_on_pty(mut st, [
+            .See { text: "Ask" }, .Tell { msgs: [.SystemLine { text: "first answer" }] }, .See { text: "first answer" }, .Tell { msgs: [.WorkerIdle {}] }, .See { text: "Ask" },
+            .Tell { msgs: [.SystemLine { text: "second answer" }] }, .See { text: "second answer" }, .Tell { msgs: [.WorkerIdle {}] }, .See { text: "Ask" }, .Type { text: "\u{3}" },
+        ])?
+        // The last one is for the end.
+        let turns = seen.split(ROWS_BLANKED)
+        assert turns.len() == 4
+        for (i, answer) in [(1u64, "first answer"), (2u64, "second answer")] {
+            // The text with a line end that works in raw mode, then sixteen blank rows, and the place to come back to.
+            let parts = turns[i].split("\u{1b}[J")
+            assert parts.len() == 2 && count_of(turns[i], answer) == 1
+            assert parts[0].contains(answer) && parts[0].ends_with("\r\n\r\u{1b}[0m")
+            assert parts[1].starts_with("${std.text.repeat("\n", 15)}\u{1b}[15A\u{1b}7") && parts[1].contains("Ask")
+        }
+        assert st.flushed_transcript_count == 2
+    }
+}
+
+test "keys that come together with Ctrl+F are kept" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for fullscreen in [false, true] {
+            let st = layout_state(fullscreen)
+            let (end, _) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{6}abc" }])?
+            assert end == .Switched && st.fullscreen != fullscreen && st.input.text() == "abc"
+        }
+    }
+}
+
+test "a switch between inline and fullscreen waits for the end of a paste" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for fullscreen in [false, true] {
+            for switch_key in ["\u{6}", "/fullscreen\r"] {
+                let st = layout_state(fullscreen)
+                let (end, _) = shown_on_pty(mut st, [
+                    .See { text: "Ask" }, .Type { text: "${switch_key}\u{1b}[200~one\r" }, .Pause { ms: 100 },
+                    .Tell { msgs: [.SystemLine { text: "the whole answer" }, .WorkerIdle {}] }, .Pause { ms: 100 }, .Type { text: "two\rthree\u{1b}[201~" },
+                ])?
+                assert end == .Switched && st.fullscreen != fullscreen
+                assert with_pastes(st, st.input.text()) == "one\ntwo\nthree" && st.sent is .None
+                // What is written to the fullscreen that is about to close never gets to the scrollback.
+                assert !fullscreen || st.flushed_transcript_count == 0
+            }
+        }
+    }
+}
+
+test "a paste may take long and stall for a while, but not for ever" {
+    for (gap, whole) in [(20_000_000_000u64, true), (40_000_000_000u64, false)] {
+        let rt = runtime(false)
+        let events: Vec<terminal.Event> = []
+        let now: u64 = 1
+        for piece in ["\u{1b}[200~one\r", "two\r", "three\r", "\u{1b}[201~"] {
+            // A message in between wakes the loop too, and is no sign that the paste goes on.
+            take_input(mut rt, now + gap / 2, mut events)
+            now += gap
+            rt.rx.push_str(piece)
+            take_input(mut rt, now, mut events)
+        }
+        assert (events.len() == 1 && events[0] is .Paste { .. }) == whole
+    }
+}
+
+test "the inline region follows the height of the window" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (rows, wanted) in [([10u16, 9u16], 8u16), ([10u16, 40u16], 16u16)] {
+            let st = layout_state(false)
+            let steps: Vec<AtTerminal> = [.See { text: "Ask" }]
+            for r in rows {
+                steps.push(.Size { cols: 80, rows: r })
+                steps.push(.See { text: "Ask" })
+            }
+            steps.push(.Type { text: "\u{3}" })
+            let (_, seen) = shown_on_pty(mut st, steps)?
+            let frames = seen.split("\u{1b}[J")
+            assert frames[frames.len() - 1].starts_with("${std.text.repeat("\n", wanted.to_u64() - 1)}\u{1b}[")
+        }
+    }
+}
+
+test "a key goes to what the keys before it have left on the screen" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "b", label: "Deploy" }) })
+        // Tab goes to the button, typing goes back to the prompt, and then a space must not press the button.
+        let _ = shown_on_pty(mut st, [.See { text: "Deploy" }, .Type { text: "\tx y" }, .See { text: "x y" }, .Type { text: "\u{3}" }])?
+        assert st.input.text() == "x y" && st.status_notice.is_empty()
+    }
+}
+
+test "Tab and Enter press an extension's button, but a paste goes to the prompt" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        for (keys, notice, sent) in [("\t\r", "pressed b", false), ("\t\u{1b}[200~hi\u{1b}[201~\r", "", true)] {
+            let st = layout_state(false)
+            st.apply_widget_update(sanguine.ext.WidgetUpdate { ext: "ci", slot: .AboveInput, node: .Some(.Button { id: "b", label: "Deploy" }) })
+            let _ = shown_on_pty(mut st, [.See { text: "Deploy" }, .Type { text: keys.clone() }, .See { text: if sent { "hi" } else { "pressed" } }, .Type { text: "\u{3}" }])?
+            assert (st.status_notice.clone(), st.sent == .Some("hi")) == (notice.clone(), sent)
+        }
+    }
+}
+
+test "startup warnings are in the scrollback before anything can replace them" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.look_reported = true
+        st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], ["extension `a` is broken"])
+        let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Tell { msgs: [.TranscriptReplaced { items: other }] }, .See { text: "in another branch" }, .Type { text: "\u{3}" }])?
+        // Opening the terminal clears the region once, and the first frame does it again below the text.
+        let above = seen.split("\u{1b}[J")[1].clone()
+        assert count_of(above, "the last question") == 1 && count_of(above, "extension `a` is broken") == 1
+        assert count_of(seen, "extension `a` is broken") == 1
+    }
+}
+
+test "a turn is in the scrollback before anything that comes after it can replace it" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.busy = true
+        st.push_transcript_line("user", "what the user asked")
+        let _ = handle_msg(mut st, .AgentEv { ev: .TextDelta { text: "what the model said" } })
+        let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
+        // The switch waited for this turn, and the worker stays busy until it is done with both.
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Steer" }, .Tell { msgs: [.AgentEv { ev: .TurnDone { reason: .EndTurn } }, .TranscriptReplaced { items: other }] }, .See { text: "in another branch" }, .Type { text: "\u{3}" }])?
+        let turns = seen.split(ROWS_BLANKED)
+        assert st.busy && turns.len() == 3 && turns[1].contains("what the user asked") && turns[1].contains("what the model said")
+        assert row_of(turns[1], "what the model said") < row_of(turns[1], "in another branch")
+    }
+}
+
+test "a message that waited does not replace the text once the terminal has said what its background is" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], ["extension `a` is broken"])
+        let other: Vec<TranscriptItem> = [TranscriptItem { role: "user", body: "in another branch" }]
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Tell { msgs: [.TranscriptReplaced { items: other }] }, .Pause { ms: 50 }, .Type { text: DARK }, .See { text: "in another branch" }, .Pause { ms: 100 }, .Type { text: "\u{3}" }])?
+        assert [l.clone() for l in seen.split("\r\n") if l.contains("extension `a` is broken") && l.ends_with("\u{1b}[0m")].len() == 1
+    }
+}
+
+test "a terminal that never says how light it is gets a background without a key press, and loses it once it does" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let base = "48;2;20;11;13"
+        let st = layout_state(false)
+        let plain = "\u{1b}[0m\u{1b}[K"
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .See { text: base.clone() }, .Type { text: "\u{1b}[?997;1n" }, .See { text: plain.clone() }, .Type { text: "\u{3}" }])?
+        let around = seen.split(base)
+        assert around.len() > 1 && around[0].contains("Ask") && around[around.len() - 1].contains(plain) && st.look.known && st.look_reported
+    }
+}
+
+test "a finished turn goes to the scrollback in the colors for what the terminal has said by then" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        let (user, program) = open_pty()?
+        let h = terminal.host_open_fds(program, program, terminal.HostOptions { mouse: false, inline: 16u16 })
+        defer {
+            let _ = terminal.Host.close(move h)
+            for fd in [user, program] { let _ = (try std.os.close(move std.os.from_raw(fd))).ok() }
+        }
+        let rt = new_runtime(.Dark, terminal.caps_for_env("xterm-256color", "truecolor", .None, .Some("ghostty"), false), tui.RunConfig { alt_screen: false, inline_rows: 16u16 })
+        rt.resize(80u16, 24u16)
+        let light: terminal.Event = .Background { light: true, rgb: .Some(0xffffff) }
+        let _ = rt.route_event(light)
+        let _ = handle_terminal_event(mut st, light, b"")
+        st.push_transcript_line("warning", "careful")
+        assert finished_turns(rt, mut st, h.size()).contains("38;2;122;76;0")
+    }
+}
+
+test "what a resumed session starts with is written in the colors for the terminal's background" {
+    provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys } {
+        let st = layout_state(false)
+        st.open_transcript([TranscriptItem { role: "user", body: "the last question" }], [])
+        let (_, seen) = shown_on_pty(mut st, [.See { text: "Ask" }, .Type { text: "\u{1b}]11;rgb:ffff/ffff/ffff\u{1b}\\" }, .See { text: "48;2;251;236;239" }, .Type { text: "x" }, .See { text: "x" }, .Type { text: "\u{3}" }])?
+        // Lines of the scrollback end like this, and rows of the region don't.
+        let kept: Vec<str> = [l.clone() for l in seen.split("\r\n") if l.contains("the last question") && l.ends_with("\u{1b}[K\u{1b}[0m")]
+        assert kept.len() == 1 && kept[0].split("\u{1b}[2K")[count_of(kept[0], "\u{1b}[2K")].contains("48;2;251;236;239")
+    }
+}

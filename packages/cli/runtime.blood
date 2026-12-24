@@ -61,13 +61,8 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let cfg_opt: Option<sanguine.auth.OAuthProviderConfig> = if provider == "openai-codex" || provider == "codex" {
         .Some(sanguine.auth.codex_oauth_profile())
     } else {
-        match (try read_config()) {
-            .Ok(scfg) => sanguine.ext.find_oauth_cfg(sanguine.ext.oauth_configs_from_sanguine_config(scfg).view_of(), provider)
-            .Err(e) => {
-                write_stderr("sanguine auth login: ${e.message}")
-                return 2u8
-            }
-        }
+        let .Some(scfg) = config_or_complain() else { return 2u8 }
+        sanguine.ext.find_oauth_cfg(sanguine.ext.oauth_configs_from_sanguine_config(scfg).view_of(), provider)
     }
     let .Some(cfg) = move cfg_opt else {
         write_stderr("sanguine auth login: unsupported OAuth provider `$provider` (supported: `openai-codex` or `[oauth.$provider]` in ~/.sanguine/config.toml)")
@@ -98,7 +93,7 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let code = match move code_res {
         .Ok(c) => c
         .Err(e) => {
-            write_stderr("sanguine auth login: authorization callback failed: ${std.text.show(e)}")
+            write_stderr("sanguine auth login: authorization callback failed: ${sanguine.ext.why_no_key(e)}")
             return 1u8
         }
     }
@@ -107,7 +102,7 @@ pub fn run_auth_login(provider: str) -> u8 needs {
     let tok = match move tok_res {
         .Ok(t) => move t
         .Err(e) => {
-            write_stderr("sanguine auth login: token exchange failed: ${std.text.show(e)}")
+            write_stderr("sanguine auth login: token exchange failed: ${sanguine.ext.why_no_key(e)}")
             return 1u8
         }
     }
@@ -156,6 +151,20 @@ pub fn run_auth_logout(provider: str) -> u8 needs { std.sys.Env, std.sys.Fs, std
             1u8
         }
     }
+}
+
+/// Copies a file of rules that another tool uses into `dest`.
+priv fn run_interop_import(src_path: str, dest: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let why = try {
+        let _ = sanguine.interop.import_rule_snippet(src_path, dest)?
+        write_stdout("Imported snippet from `${src_path}` into `${dest}` (source untouched).\n")
+        return 0u8
+    } catch {
+        sanguine.interop.ImportRefused { why } => why
+        std.sys.IoError { kind, path } => "`${path}`: ${std.text.show(kind)}"
+    }
+    write_stderr("sanguine interop import: $why")
+    1u8
 }
 
 @derive(Copy, Eq, Show)

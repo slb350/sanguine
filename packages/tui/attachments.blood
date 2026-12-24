@@ -51,7 +51,7 @@ pub fn AppState.attach_pending_image(mut s: AppState, move block: sanguine.core.
     let idx = s.pending_images.len() + 1u64
     let chip = format_image_chip(idx, block)
     s.pending_images.push(move block)
-    s.status_notice = "attached ${chip}"
+    s.notify("attached ${chip}")
 }
 
 pub fn AppState.clear_pending_images(mut s: AppState) -> u64 {
@@ -70,7 +70,7 @@ pub fn AppState.take_back_with_images(
 ) {
     if s.input.text().is_empty() && s.pending_images.is_empty() {
         if !text.is_empty() {
-            let _ = s.input.paste(text)
+            put_in_prompt(mut s, text)
         }
         for img in images {
             s.pending_images.push(img.clone())
@@ -78,7 +78,8 @@ pub fn AppState.take_back_with_images(
     } else {
         let shown = format_prompt_transcript(text, images)
         if !shown.is_empty() {
-            s.push_transcript_line("system", "not sent: $shown")
+            s.after_reply.push("not sent: $shown")
+            if s.live.text.is_empty() && s.running.is_empty() { s.end_live_reply() }
         }
     }
 }
@@ -86,9 +87,9 @@ pub fn AppState.take_back_with_images(
 priv fn read_clipboard_as_paste_done(session_id: str) -> UiMsg needs { sanguine.core.ClipboardImage } {
     match sanguine.core.ClipboardImage.read_image(session_id) {
         .Attached { block } => .PasteDone { block: .Some(move block), notice: "" }
-        .NoImage => .PasteDone { block: .None, notice: "clipboard does not contain an image" }
-        .UnsupportedPlatform => .PasteDone { block: .None, notice: "clipboard image paste is currently supported on macOS only" }
-        .Error { message } => .PasteDone { block: .None, notice: "clipboard paste failed: ${message}" }
+        .NoImage => .PasteDone { block: .None, notice: "clipboard does not contain an image", level: .Warning }
+        .UnsupportedPlatform => .PasteDone { block: .None, notice: "clipboard image paste is currently supported on macOS only", level: .Warning }
+        .Error { message } => .PasteDone { block: .None, notice: "clipboard paste failed: ${message}", level: .Error }
     }
 }
 

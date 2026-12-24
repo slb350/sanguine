@@ -331,7 +331,7 @@ test "same-model cached extraction that overflows true provider limit retries on
             6_000u64,
             "",
             cs.token(),
-            { n => notices.push(n.clone()) },
+            { n, _ => notices.push(n.clone()) },
         )
         assert out is .Extracted { .. }
         let (sizes, had_tools) = std.sync.Shared.with_mutex(cap_st) { s => (s.seen_sizes.clone(), s.seen_had_tools.clone()) }

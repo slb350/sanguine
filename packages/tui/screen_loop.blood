@@ -1,0 +1,447 @@
+namespace sanguine.tui
+
+/// How many messages may be handled before the next frame.
+priv const MESSAGES_A_FRAME: u64 = 256
+/// How soon to draw again after a frame that did not settle.
+priv const REDRAW_NS: u64 = 16_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+/// How long a terminal gets to say what its background is.
+priv const BACKGROUND_WAIT_NS: u64 = 500_000_000
+/// How long tmux gets to say how large the window is, which takes it about 0.1 ms. A terminal that only seems to be tmux may never say it.
+priv const ANSWER_WAIT_NS: u64 = 100_000_000
+/// How long a new size has to hold before the rows of the frame are counted as wrapped for it, and how long to wait for that at most.
+priv const SETTLE_NS: u64 = 40_000_000
+priv const SETTLE_LIMIT_NS: u64 = 160_000_000
+/// How long after a new width nobody can say what the terminal has made of the last frame, if the width changes again.
+priv const DOUBT_NS: u64 = 100_000_000
+/// How long a paste may stall. There is a limit because a paste whose end got lost would swallow every key.
+priv const PASTE_WAIT_NS: u64 = 30_000_000_000
+
+/// How many columns at the right stay free while the window may still be getting narrower. What ends that far from the edge doesn't wrap at the next step.
+priv const SPARE_COLUMNS: u16 = 10
+/// How long after a change of the width that is. tmux passes on a new size every 250 ms at most.
+priv const SPARE_NS: u64 = 500_000_000
+
+/// Why a screen ended.
+@derive(Copy, Eq, Show)
+priv enum ScreenEnd {
+    Quit
+    /// The other of inline and fullscreen comes next.
+    Switched
+    /// The terminal is gone, or could not be used in the first place.
+    Lost
+}
+
+/// `wanted` rows, but one less than the terminal has. The first row of an inline region as tall as the terminal scrolls away before it can be erased.
+priv fn inline_region(wanted: u16, terminal_rows: u16) -> u16 {
+    if terminal_rows > 1 { std.num.min<u16>(wanted, terminal_rows - 1) } else { wanted }
+}
+
+/// Fits the inline region to the terminal, whose height may have changed.
+priv fn fit_region(mut rt: tui.Runtime<UiMsg>, wanted: u16, size: terminal.Winsize) {
+    let rows = inline_region(wanted, size.ws_row)
+    if rt.inline_rows == 0 || rt.inline_rows == rows { return }
+    rt.inline_rows = rows
+    rt.resize(size.ws_col, size.ws_row)
+}
+
+/// What a terminal does with the rows on the screen when its window gets narrower.
+@derive(Copy, Eq, Show)
+priv enum WhenNarrower {
+    /// xterm cuts them off. The same is assumed of rxvt and of a terminal that is not known, because going up too far would erase what belongs to someone else.
+    Cut
+    /// Most others wrap them like text.
+    Wrap
+    /// GNU screen does so too, but takes the cursor for a character of its row. A blank with a background counts as well if it was written while the text color was a bright one.
+    WrapWithCursor
+    /// tmux wraps a row by all the columns that were written since the row was last cleared as a whole, even if they are blank by now.
+    WrapWritten
+    /// xterm.js, the terminal in VS Code, counts blanks that were written as well. It takes the last row first, and every row it adds pushes the cursor down by one, wherever that row is. The row that the cursor has reached by then is cut off instead, but with a full history it is always the cursor's own row.
+    PushCursor
+    /// Ghostty and Zellij wrap a row for the background behind its text as well, but the saved cursor stays with what it was on. The library saves it at the top left of the region.
+    KeepSaved
+}
+
+priv fn when_narrower(caps: terminal.Caps) -> WhenNarrower {
+    // Inside GNU screen or tmux, a program still sees the name of the terminal around it.
+    if caps.in_screen { return .WrapWithCursor }
+    if caps.mux is .Tmux { return .WrapWritten }
+    match caps.kind {
+        // Before version 1.2, the saved cursor could end up on a row above the region.
+        .Ghostty => if caps.ver_major > 1 || (caps.ver_major == 1 && caps.ver_minor >= 2) { .KeepSaved } else { .Wrap }
+        .Libghostty | .Zellij => .KeepSaved
+        .Screen => .WrapWithCursor
+        .Tmux => .WrapWritten
+        .VSCode | .XTermJs => .PushCursor
+        .Unknown | .XTerm | .Rxvt => .Cut
+        _ => .Wrap
+    }
+}
+
+/// The inline frame that is in the terminal: the window it was drawn for, and how many columns of each row count when the terminal wraps it.
+priv struct LastFrame {
+    priv window: terminal.Winsize
+    priv used: Vec<u64> = []
+    /// How many rows the window has lost since then, even if it is as high as before by now.
+    priv lost: u64 = 0
+    /// When the window last got another width, or 0.
+    priv changed_at: u64 = 0
+    /// Whether it had yet another width a moment before. The terminal may be further than this program knows then.
+    priv in_doubt: bool = false
+    /// Whether tmux has not answered when it was asked for the size of the window.
+    priv unanswered: bool = false
+}
+
+/// Whether the window has another size by now.
+priv fn LastFrame.is_stale(f: LastFrame, size: terminal.Winsize) -> bool {
+    !f.used.is_empty() && (size.ws_col != f.window.ws_col || size.ws_row != f.window.ws_row)
+}
+
+priv fn LastFrame.note_height(mut f: LastFrame, size: terminal.Winsize) {
+    f.lost = std.num.max<u64>(f.lost, f.window.ws_row.to_u64().saturating_sub(size.ws_row.to_u64()))
+}
+
+/// Whether the window got another width in the last `ns`.
+priv fn LastFrame.changed_within(f: LastFrame, ns: u64, now: u64) -> bool { f.changed_at > 0 && now < f.changed_at + ns }
+
+/// Notes that the window has `size` at the time `now`. If it has `moved` since the frame was drawn and the size is still the same, it had another one in between, and the terminal has wrapped the frame for that.
+priv fn note_size(mut f: LastFrame, size: terminal.Winsize, moved: bool, how: WhenNarrower, now: u64) {
+    if f.used.is_empty() || (size.ws_col == f.window.ws_col && (!moved || size.ws_row != f.window.ws_row)) { return }
+    // tmux has just said what is true, if it has said anything.
+    f.in_doubt = f.changed_within(DOUBT_NS, now) && (how != .WrapWritten || f.unanswered)
+    f.changed_at = now
+}
+
+/// How far below the top of the frame the cursor is, and how many rows the frame takes at most, once the terminal has wrapped it for a window of `size`. In the frame, the cursor was at `col` of `row`. Where the first is not certain, it is the least that it can be: a piece of the frame may stay behind then, but a row above the frame belongs to someone else.
+priv fn once_wrapped(f: LastFrame, how: WhenNarrower, row: u64, col: u64, size: terminal.Winsize) -> (u64, u64) {
+    let count = f.used.len()
+    if how == .Cut || f.in_doubt || size.ws_col >= f.window.ws_col { return (row, count) }
+    let cols = std.num.max<u64>(size.ws_col.to_u64(), 1)
+    // A window that gets shorter as well may first lose rows below the cursor.
+    let kept = count.saturating_sub(std.num.max<u64>(f.lost, f.window.ws_row.to_u64().saturating_sub(size.ws_row.to_u64())))
+    let above = row
+    let added: u64 = 0
+    let widest: u64 = 0
+    for back in 1..count + 1 {
+        let i = count - back
+        let more = f.used[i].saturating_sub(1) / cols
+        above += if i < row {
+            more
+        } else if how == .PushCursor && i > row && i < kept {
+            widest = std.num.max<u64>(widest, f.used[i])
+            // The cursor may have reached this row in an earlier step, but not before as many rows were added as there are in between.
+            std.num.min<u64>(more, (i - row).saturating_sub(added))
+        } else if how == .PushCursor && i == row {
+            // The terminal cuts off the row that the cursor is on. It wraps this one only after a row below has pushed the cursor down, and what is left of it then is no shorter than that row.
+            if above > row { std.num.min<u64>(more, widest.saturating_sub(1) / cols) } else { 0 }
+        } else if i > row {
+            0
+        } else if how == .WrapWithCursor {
+            col / cols
+        } else {
+            // Behind the text, the cursor stays on the last row of it.
+            std.num.min<u64>(col, f.used[i].saturating_sub(1)) / cols
+        }
+        added += more
+    }
+    (above, count + added)
+}
+
+priv fn up_by(rows: u64) -> str { if rows > 0 { "\u{1b}[${rows}A" } else { "" } }
+
+/// Blanks the frame that is in the terminal, whose window may have another size by now, and leaves the cursor at its top left.
+priv fn leave_frame(rt: tui.Runtime<UiMsg>, last: LastFrame, size: terminal.Winsize) -> str {
+    let how = when_narrower(rt.caps)
+    if how == .KeepSaved && size.ws_col < last.window.ws_col { return "\u{1b}8\u{1b}[0m\u{1b}[J" }
+    let (row, rows) = once_wrapped(last, how, rt.enc.row, rt.enc.col, size)
+    // GNU screen goes on taking rows that it has wrapped for a single one, even if they are cleared, unless new rows push them out at the bottom of the window. Rows that are deleted at its top would go to the history.
+    if how == .WrapWithCursor { return "\r\u{1b}[0m${up_by(row)}\u{1b}7\u{1b}[${size.ws_row}L" }
+    leave_region_seq(row, rows)
+}
+
+/// Starts the region at the cursor, with nothing but blank rows below. The library would first erase from there on, and when that is the first row of the window, GNU screen moves the whole window to its history.
+priv fn start_region(mut rt: tui.Runtime<UiMsg>) -> str {
+    let below = rt.enc.area.saturating_sub(1)
+    rt.enc.area = 0
+    terminal.invalidate(mut rt.grid)
+    terminal.encoder_inline(mut rt.enc)
+    "${std.text.repeat("\n", below)}${up_by(below)}\u{1b}7"
+}
+
+/// How far row `i` of a painted frame gets written when its text takes `text` columns, or how far it would be if nothing were there yet. The library erases the blanks behind the text all at once, but it writes those that have changed when they are three at most, and also a few with another background than the rest.
+priv fn written_to(g: terminal.Grid, i: u64, text: u64, afresh: bool) -> u64 {
+    let rest = g.cols
+    while rest > text && terminal.unpack_bg(terminal.cell(g, rest - 1, i).b) == terminal.unpack_bg(terminal.cell(g, g.cols - 1, i).b) { rest -= 1 }
+    let end = if rest - text <= 3 { rest } else { text }
+    for col in end..g.cols {
+        if !afresh && terminal.cell(g, col, i) == terminal.front_cell(g, col, i) { continue }
+        if g.cols - col > 3 { break }
+        end = col + 1
+    }
+    end
+}
+
+/// Clears row `i` of the region as a whole, in the terminal and in what the library takes to be there.
+priv fn clear_row(mut rt: tui.Runtime<UiMsg>, i: u64, mut out: std.bytes.Bytes) {
+    let from = rt.enc.row
+    // It would take the background of the pen.
+    terminal.write_sgr(mut rt.enc, terminal.BLANK_A, terminal.BLANK_B, mut out)
+    // Only a line feed gets to a row that the window has just lost at its bottom. A cursor move would end too far up, and so would the frame.
+    out.push_str(if i > from { std.text.repeat("\n", i - from) } else { up_by(from - i) })
+    rt.enc.row = i
+    out.push_str("\u{1b}[2K")
+    for cell in i * rt.grid.cols..(i + 1) * rt.grid.cols {
+        rt.grid.front_a.set(cell, terminal.BLANK_A)
+        rt.grid.front_b.set(cell, terminal.BLANK_B)
+    }
+}
+
+/// Puts a no-break space in the terminal's own text color behind the text of row `i`, if the row goes on with a background. The library then writes the blanks after it in that color too, and GNU screen doesn't count them.
+priv fn end_text(mut g: terminal.Grid, i: u64, mut used: u64) {
+    if used >= g.cols { return }
+    let bg = terminal.unpack_bg(terminal.cell(g, used, i).b)
+    if bg == .Default { return }
+    g.next_a.set(i * g.cols + used, terminal.pack_cell_a(0xa0, terminal.ATTR_NONE, 1))
+    g.next_b.set(i * g.cols + used, terminal.pack_cell_b(.Default, bg))
+    used += 1
+}
+
+/// Takes in the frame that was just painted, and returns what to write before it. Where everything written on a row counts, a row that gets shorter is first cleared as a whole, or it would still wrap for what it held before.
+priv fn LastFrame.follow(mut f: LastFrame, mut rt: tui.Runtime<UiMsg>, size: terminal.Winsize) -> str {
+    let how = when_narrower(rt.caps)
+    // The library clears the whole region before such a frame.
+    let afresh = rt.enc.area > 0
+    let clears = std.bytes.Bytes.new()
+    let used = [ui.tokens.str_width_with(rt.capture_row(i), rt.view.width_method) for i in 0..rt.rows.to_u64()]
+    for i in 0..used.len() {
+        if how == .WrapWithCursor { end_text(mut rt.grid, i, mut used[i]) }
+        if !(how is .WrapWritten | .PushCursor) { continue }
+        let held: u64 = if afresh { 0 } else { f.used[i] }
+        if written_to(rt.grid, i, used[i], true) < held && terminal.row_differs(rt.grid, i) {
+            clear_row(mut rt, i, mut clears)
+            held = 0
+        }
+        used[i] = std.num.max<u64>(held, written_to(rt.grid, i, used[i], afresh))
+    }
+    f.window = size
+    f.used = used
+    f.lost = 0
+    clears.to_str() ?? ""
+}
+
+/// What finished turns added to the transcript, for the scrollback of a window of `size`.
+priv fn finished_turns(rt: tui.Runtime<UiMsg>, mut st: AppState, size: terminal.Winsize) -> str {
+    note_terminal(mut st, rt.theme(), size.ws_col.to_u64(), rt.caps.width_method)
+    // The terminal is in raw mode, where a line feed only goes down.
+    std.text.join(take_unflushed_inline_turns(mut st).split("\n"), "\r\n")
+}
+
+/// Whether text waits to go to the scrollback, where its colors stay, until the terminal has said what goes with its background.
+priv fn waits_for_look(st: AppState) -> bool {
+    st.turn_ended && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() && !st.look_reported && !st.look_overdue
+}
+
+/// Takes tmux's answer to `CSI 18 t`, which is `CSI 8 ; rows ; columns t`, out of the input that has not been decoded yet. Behind a lone Esc, or in the middle of a paste, the decoder would take it for text.
+priv fn take_answer(mut rt: tui.Runtime<UiMsg>) -> Option<terminal.Winsize> {
+    let from = std.num.min<u64>(rt.keys.observed, rt.rx.len())
+    let fresh = rt.rx.view_of()[from..].to_vec()
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(fresh, at, fresh.len(), b"\x1b[8;")
+        if at == fresh.len() { return .None }
+        let end = std.bytes.find_byte(fresh, at, fresh.len(), 't')
+        let body = std.text.from_utf8_lossy(fresh[at + 4..std.num.max<u64>(end, at + 4)])
+        let numbers = [(try std.num.parse_u64(part)).ok() ?? 0 for part in body.split(";")]
+        if end < fresh.len() && numbers.len() == 2 && numbers.all({ n => n > 0 && n < 65_536 }) {
+            rt.rx.truncate(from + at)
+            rt.rx.push_bytes(fresh[end + 1..])
+            return .Some(terminal.winsize_cells(numbers[1].to_u16(), numbers[0].to_u16()))
+        }
+        // It was a key, such as Ctrl+Backspace in some terminals.
+        at += 1
+    }
+}
+
+/// The size of the window. If the terminal has wrapped rows of the frame for it, `leave_frame` goes up further, and by too much if the window is wide again when the terminal gets to that. So such a size has to hold for a moment first.
+priv fn settled_size(
+    mut rt: tui.Runtime<UiMsg>,
+    mut last: LastFrame,
+    mut h: terminal.Host,
+    wch: terminal.WakeChannel,
+    mut scratch: [u8],
+) -> terminal.Winsize needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let size = h.size()
+    let give_up = h.now() + SETTLE_LIMIT_NS
+    let until = h.now() + SETTLE_NS
+    last.note_height(size)
+    while h.now() < std.num.min<u64>(until, give_up) && once_wrapped(last, when_narrower(rt.caps), rt.enc.row, rt.enc.col, size).0 > rt.enc.row {
+        if rt.poll_host(mut h, wch, std.num.min<u64>(until, give_up), mut scratch) < 0 { break }
+        let was = std.mem.replace(mut size, h.size())
+        last.note_height(size)
+        if was.ws_col != size.ws_col || was.ws_row != size.ws_row { until = h.now() + SETTLE_NS }
+    }
+    size
+}
+
+/// The size that the window has now. tmux tells a program about a new one up to a quarter of a second late, and about one that the window no longer has when it is back at its old size by then. With a wrong width, `leave_frame` would erase rows that belong to someone else, so tmux is asked.
+priv fn window_size(
+    mut rt: tui.Runtime<UiMsg>,
+    mut last: LastFrame,
+    mut h: terminal.Host,
+    wch: terminal.WakeChannel,
+    mut scratch: [u8],
+) -> terminal.Winsize needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let how = when_narrower(rt.caps)
+    if how is .Wrap | .WrapWithCursor | .PushCursor { return settled_size(mut rt, mut last, mut h, wch, mut scratch) }
+    if last.unanswered || how != .WrapWritten || !h.write("\u{1b}[18t") { return h.size() }
+    let give_up = h.now() + ANSWER_WAIT_NS
+    while h.now() < give_up && rt.poll_host(mut h, wch, give_up, mut scratch) >= 0 {
+        if take_answer(mut rt) is .Some(size) { return size }
+    }
+    last.unanswered = true
+    h.size()
+}
+
+/// Draws a frame for a window of `size`. Inline, what a finished turn added to the transcript goes above it, into the terminal's scrollback.
+priv fn show_frame(mut rt: tui.Runtime<UiMsg>, mut st: AppState, mut last: LastFrame, mut h: terminal.Host, size: terminal.Winsize) -> bool needs { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let above = ""
+    let how = when_narrower(rt.caps)
+    st.look.wraps_paint = how == .KeepSaved
+    let ended = !waits_for_look(st) && std.mem.take(mut st.turn_ended) && !st.fullscreen && st.flushed_transcript_count < st.transcript.len()
+    // The library would clear the region in a way that makes tmux keep a copy of it.
+    let moved = rt.enc.area > 0 && !last.used.is_empty()
+    note_size(mut last, size, moved, how, h.now())
+    let sparing = last.changed_within(SPARE_NS, h.now())
+    let cols = if sparing { size.ws_col - std.num.min<u16>(SPARE_COLUMNS, size.ws_col / 4) } else { size.ws_col }
+    if ended || moved || last.is_stale(size) || (last.changed_at > 0 && cols != rt.cols) {
+        above = "${leave_frame(rt, last, size)}${if ended { finished_turns(rt, mut st, size) } else { "" }}"
+        // The region starts over where the cursor is then.
+        rt.enc.note_resume()
+        rt.resize(cols, size.ws_row)
+        if how == .WrapWithCursor { above = "${above}${start_region(mut rt)}" }
+    }
+    // Where painted rows wrap, a background has to end before the spared columns too, and erasing with one would paint up to the edge of the window.
+    rt.enc.bce = rt.caps.bce && !(sparing && how == .KeepSaved)
+    rt.paint_with_canvas(h.now(), { mut v => draw_frame(mut st, mut v) }, { _, _, _ => })
+    if !st.fullscreen { above = "${above}${last.follow(mut rt, size)}" }
+    let _ = rt.commit()
+    // The columns are needed again as soon as the window stays as it is.
+    if sparing { rt.mark_dirty() }
+    let written = (above.is_empty() || h.write(above)) && rt.flush(mut h)
+    if written { st.frame_written(h.now() / NS_PER_MS) }
+    written
+}
+
+/// Whether `act` ends the screen.
+priv fn ends(mut rt: tui.Runtime<UiMsg>, act: tui.Action) -> bool {
+    if act == .Redraw { rt.mark_dirty() }
+    act == .Quit
+}
+
+/// Runs the screen on `h` until it has to end. With `tui.run`, the terminal would have to be closed for every write to the scrollback. That loses what is being typed, and the rest of a paste would arrive as keys, with an Enter after every line.
+priv fn run_screen(
+    mut rt: tui.Runtime<UiMsg>,
+    mut st: AppState,
+    move h: terminal.Host,
+    inline_rows: u16,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<UiMsg>,
+    on: |mut AppState, move UiMsg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> ScreenEnd needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let last = LastFrame { window: h.size() }
+    let end = handle_screen(mut rt, mut st, mut last, mut h, inline_rows, wch, rx_ch, on, on_event)
+    // Closing goes down to the last row of the region. That one may have left the window by now, which tmux doesn't say at once, and then what is erased from there on would begin too far up.
+    if end != .Lost && !last.used.is_empty() {
+        let scratch: [u8; 4096] = [0; 4096]
+        let size = window_size(mut rt, mut last, mut h, wch, mut scratch)
+        note_size(mut last, size, rt.enc.area > 0, when_narrower(rt.caps), h.now())
+        let _ = h.write(leave_frame(rt, last, size)) && h.set_inline_rows(1)
+    }
+    // That is how far closing it goes down, also when the last frame was laid out for another height.
+    st.last_inline_rows = h.inline_rows()
+    if terminal.Host.close(move h) == 0 { end } else { .Lost }
+}
+
+/// Decodes what `poll_host` has read. The library gives a paste five seconds from its start. A long one over a slow connection takes more, and the rest of it would be typed, with an Enter after every line, so the time starts over whenever some of it arrives.
+priv fn take_input(mut rt: tui.Runtime<UiMsg>, now: u64, mut events: Vec<terminal.Event>) {
+    let arrived = rt.rx.len() > rt.keys.observed
+    rt.step_host_bytes(b"", false, now, mut events)
+    if arrived && rt.keys.cursor.mode is .Paste { body, seen, .. } {
+        rt.keys.deadline = now + PASTE_WAIT_NS
+        rt.keys.cursor.mode = .Paste { body, deadline: rt.keys.deadline, seen }
+    }
+}
+
+priv fn handle_screen(
+    mut rt: tui.Runtime<UiMsg>,
+    mut st: AppState,
+    mut last: LastFrame,
+    mut h: terminal.Host,
+    inline_rows: u16,
+    wch: terminal.WakeChannel,
+    rx_ch: std.sync.Channel<UiMsg>,
+    on: |mut AppState, move UiMsg| -> tui.Action,
+    on_event: |mut AppState, terminal.Event, [u8]| -> tui.Action,
+) -> ScreenEnd needs { terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    if !h.is_tty() { return .Lost }
+    let size = h.size()
+    rt.resize(size.ws_col, size.ws_row)
+    rt.note_host_size(size)
+    let fullscreen = st.fullscreen
+    let scratch: [u8; 4096] = [0; 4096]
+    let events: Vec<terminal.Event> = []
+    let give_up = h.now() + BACKGROUND_WAIT_NS
+    loop {
+        rt.compact_rx()
+        let handled: u64 = 0
+        st.now_ms = h.now() / NS_PER_MS
+        // A turn that has ended goes to the scrollback before another message can replace it.
+        while handled < MESSAGES_A_FRAME && !st.turn_ended && rx_ch.try_recv() is .Ok(msg) {
+            if ends(mut rt, on(mut st, move msg)) { return .Quit }
+            handled += 1
+        }
+        // Checked here so that keys that came together with Ctrl+F have been handled. While there is a deadline, a paste or a key has not come to its end, and the next screen would take the rest of it for something else.
+        let leaving = st.fullscreen != fullscreen
+        if leaving && rt.keys.deadline == 0 { return .Switched }
+        if !h.is_tty() || !h.apply(mut rt.modes) { return .Lost }
+        if !st.look_reported && !st.look_overdue && h.now() >= give_up {
+            st.look_overdue = true
+            rt.mark_dirty()
+        }
+        // 0 is no deadline.
+        let next: u64 = if st.look_reported || st.look_overdue { 0 } else { give_up }
+        // A frame would be laid out for the next screen, and a finished turn would be lost with this one.
+        if !leaving && (rt.is_dirty() || st.turn_ended) {
+            let now_size = if fullscreen { h.size() } else { window_size(mut rt, mut last, mut h, wch, mut scratch) }
+            fit_region(mut rt, inline_rows, now_size)
+            if !show_frame(mut rt, mut st, mut last, mut h, now_size) { return .Lost }
+            if rt.is_dirty() { next = h.now() + REDRAW_NS }
+        }
+        // With something to do already, the deadline is one that has passed, which only looks whether there is input.
+        let deadline = if rt.rx.len() > rt.keys.observed || (!st.turn_ended && rx_ch.len() > 0) { 1 } else { rt.keys.wait_deadline(next) }
+        if rt.poll_host(mut h, wch, deadline, mut scratch) < 0 { return .Lost }
+        let now = h.now()
+        st.now_ms = now / NS_PER_MS
+        events.clear()
+        // An answer that comes later than it was waited for.
+        if last.unanswered && take_answer(mut rt) is .Some(_) { last.unanswered = false }
+        take_input(mut rt, now, mut events)
+        h.sync_input_deadline(rt.keys.deadline)
+        for ev in events {
+            if rt.layout_dirty {
+                // An event goes to what the ones before it have left on the screen.
+                rt.paint_with_canvas(now, { mut v => draw_frame(mut st, mut v) }, { _, _, _ => })
+                rt.dirty = true
+            }
+            let act: tui.Action = match rt.route_event(ev) {
+                .Some(i) => match rt.msg_at(i) {
+                    .Some(msg) => on(mut st, move msg)
+                    .None => .None
+                }
+                .None => on_event(mut st, ev, rt.rx.view_of())
+            }
+            if ends(mut rt, act) { return .Quit }
+        }
+    }
+}

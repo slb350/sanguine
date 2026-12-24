@@ -123,6 +123,8 @@ pub struct CutCandidate {
 
 @derive(Eq, Show)
 pub enum Tier1Outcome {
+    /// The branch has no finished turn that could be left out.
+    NothingToCut
     Vetoed { reason: str }
     Cancelled
     Failed { message: str }
@@ -145,10 +147,7 @@ pub fn allocate_user_prompt_budget(prompts: [str], total_budget_bytes: u64) -> V
     }
     let rem_budget = total_budget_bytes
     let rem_count = n
-    loop {
-        if rem_count == 0u64 {
-            break
-        }
+    while rem_count > 0u64 {
         let share = rem_budget / rem_count
         let settled_any = false
         for i in 0..n {
@@ -174,9 +173,11 @@ pub fn allocate_user_prompt_budget(prompts: [str], total_budget_bytes: u64) -> V
                 let cut = p.floor_char_boundary(std.num.min<u64>(p.len(), long_share))
                 out.push(p[0..cut].clone())
             } else {
-                let body_cap = long_share - TRUNC_MARKER.len()
-                let cut = p.floor_char_boundary(std.num.min<u64>(p.len(), body_cap))
-                out.push("${p[0..cut]}${TRUNC_MARKER}")
+                // Both ends stay, because the question often stands below a long paste.
+                let half = (long_share - TRUNC_MARKER.len()) / 2
+                let tail = p.len() - half
+                while !p.is_char_boundary(tail) { tail += 1 }
+                out.push("${p[0..p.floor_char_boundary(half)]}${TRUNC_MARKER}${p[tail..p.len()]}")
             }
         }
     }
@@ -205,24 +206,10 @@ priv fn image_block_id(b: sanguine.core.ContentBlock) -> Option<str> {
 /// compaction up through `cut_after_entry_id`, carrying forward everything from any prior
 /// `CompactionCheckpoint` on the branch without duplication.
 priv fn extract_load_skill_name(tool_name: str, args_json: str) -> Option<str> {
-    if tool_name == "load_skill" {
-        let cur = std.json.Cursor.new(args_json)
-        let n = (try { cur.field("name")?.as_str()? }).ok() ?? ""
-        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
-    }
-    if tool_name == "call_tool" {
-        let cur = std.json.Cursor.new(args_json)
-        let inner = (try { cur.field("name")?.as_str()? }).ok() ?? ""
-        if inner != "load_skill" { return .None }
-        let nested = match (try { cur.field("arguments")?.as_str()? }) {
-            .Ok(s) => s
-            .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
-        }
-        let ncur = std.json.Cursor.new(nested)
-        let n = (try { ncur.field("name")?.as_str()? }).ok() ?? ""
-        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
-    }
-    .None
+    let (name, args) = sanguine.core.resolve_call(tool_name, args_json)
+    if name != "load_skill" { return .None }
+    let skill = (try { std.json.Cursor.new(args).field("name")?.as_str()? }).ok() ?? ""
+    if skill.trim().is_empty() { .None } else { .Some(skill.trim()) }
 }
 
 pub fn collect_survival_bundle(

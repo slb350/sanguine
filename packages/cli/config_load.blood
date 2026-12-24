@@ -15,20 +15,16 @@ priv fn check_env_status(name: str) -> str needs { std.sys.Env } {
     }
 }
 
-pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
+/// The report of `doctor` on the config, as a run in the folder `cwd` would find it, and on the credentials.
+pub fn build_doctor_report(cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
     let root = sanguine_root()
     let cfg_path = std.path.join(root, "config.toml")
     let cache_path = std.path.join(std.path.join(root, "cache"), "openrouter-models.json")
-    let has_cfg = (try std.sys.Fs.exists(cfg_path)).ok() ?? false
     let has_cache = (try std.sys.Fs.exists(cache_path)).ok() ?? false
 
-    let cfg_status = if !has_cfg {
-        "using defaults"
-    } else {
-        match (try read_config()) {
-            .Ok(c) => "valid (mode=${c.mode.label()}, default=${c.default_model})"
-            .Err(e) => "INVALID: ${e.message}"
-        }
+    let cfg_status = match (try checked_config(cwd)) {
+        .Ok(c) => if (try std.sys.Fs.exists(cfg_path)).ok() ?? false { "valid (mode=${c.mode.label()}, default=${c.default_model})" } else { "using defaults" }
+        .Err(e) => "INVALID: ${e.message}"
     }
 
     let out = std.bytes.Bytes.new()
@@ -47,19 +43,55 @@ pub fn build_doctor_report() -> str needs { std.sys.Env, std.sys.Fs } {
     out.push_str("    KIMI_API_KEY:       ${check_env_status("KIMI_API_KEY")}\n")
     out.push_str("    ZAI_API_KEY:        ${check_env_status("ZAI_API_KEY")}\n")
     out.push_str("    MINIMAX_API_KEY:    ${check_env_status("MINIMAX_API_KEY")}\n")
-    out.to_str() ?? ""
+    // The config's own words are in it.
+    clean_lines(out.to_str() ?? "")
+}
+
+/// Prints what `doctor` found. Returns 1 if the config is wrong, so that a script can use it as a check.
+pub fn run_doctor(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    write_stdout(build_doctor_report(cwd))
+    if (try checked_config(cwd)) is .Err(_) { 1 } else { 0 }
+}
+
+/// The config, if the models that it names exist for a run in the folder `cwd`.
+priv fn checked_config(cwd: str) -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
+    let cfg = read_config()?
+    let trusted = sanguine.ext.check_repo_trust(trust_store_path(), cwd) is .Trusted
+    let inv = sanguine.interop.discover_all_with_trust(home_dir(), cwd, sanguine.interop.InteropMountConfig.from_config(cfg.interop), trusted)
+    let reg = build_registry(cfg, inv.models.view_of())
+    let named: Vec<(str, str)> = [("default_model", cfg.default_model.clone())]
+    if !cfg.decision_model.trim().is_empty() { named.push(("decision_model", cfg.decision_model.clone())) }
+    for (setting, model) in named {
+        if (try reg.resolve(model)) is .Err(_) {
+            fail sanguine.llm.ConfigError { message: "$setting is `$model`, but there is no such model or thinking level" }
+        }
+    }
+    cfg
 }
 
 /// `~/.sanguine/config.toml`, or the defaults if there is none. One that can't be read or parsed is
 /// an error: going on with the defaults would switch to `auto` mode unasked.
 pub fn read_config() -> sanguine.llm.SanguineConfig needs { std.sys.Env, std.sys.Fs } fails { sanguine.llm.ConfigError } {
     let path = std.path.join(sanguine_root(), "config.toml")
-    if !((try std.sys.Fs.exists(path)).ok() ?? false) {
-        return sanguine.llm.SanguineConfig.default()
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(false) => return sanguine.llm.SanguineConfig.default()
+        .Ok(true) => {}
+        .Err(_) => fail sanguine.llm.ConfigError { message: "unable to look for `$path`" }
     }
-    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
-    let .Some(raw) = move raw_opt else {
-        fail sanguine.llm.ConfigError { message: "unable to read `$path` as UTF-8" }
+    let bytes = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => move b
+        .Err(e) => {
+            let why = match e.kind {
+                .NotFound => "it links to a file that doesn't exist"
+                .Denied => "permission denied"
+                .IsDir => "it is a folder"
+                _ => std.text.show(e.kind)
+            }
+            fail sanguine.llm.ConfigError { message: "unable to read `$path`: $why" }
+        }
+    }
+    let .Ok(raw) = (try std.text.from_utf8_slice(bytes.view_of())) else {
+        fail sanguine.llm.ConfigError { message: "`$path` is not UTF-8 text" }
     }
     sanguine.llm.SanguineConfig.parse_toml(raw)?
 }
@@ -126,16 +158,13 @@ pub fn refresh_local_providers(
         }
         match (try sanguine.auth.AuthResolver.resolve(source)) {
             .Ok(sec) => resolved_key = sec.expose().to_owned()
-            .Err(e) => {
-                let why = format_local_refresh_error(std.text.show(e), "")
-                write_stderr("sanguine: warning: no credentials for local provider `${p.name}` ($why); probing without")
-            }
+            .Err(e) => write_stderr("sanguine: warning: no credentials for local provider `${p.name}` (${sanguine.ext.why_no_key(e)}); probing without")
         }
         if !resolved_key.is_empty() {
             headers.push(sanguine.llm.HttpHeader { name: "Authorization", value: "Bearer $resolved_key" })
         }
         let url = "${base_trimmed}/models"
-        let safe_url = sanguine.core.redact_url_secrets(url)
+        let safe_url = sanguine.core.url_server(url)
         let res = try sanguine.curl.fetch_json(url, headers, 5_000)
         match move res {
             .Ok(json) => {
@@ -147,7 +176,7 @@ pub fn refresh_local_providers(
                         if (try std.sys.Fs.write_atomic(out_path, json)) is .Err(_) {
                             write_stderr("sanguine: warning: failed to save local model cache for `${p.name}`")
                         } else {
-                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${terminal.sanitize(out_path)}\n")
+                            write_stdout("refreshed local provider `${p.name}`: $count models cached at ${out_path}\n")
                             total_models += count
                         }
                     }
@@ -165,22 +194,24 @@ pub fn refresh_local_providers(
     total_models
 }
 
-priv fn run_models_list(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let loaded = try read_config()
-    let cfg = match move loaded {
-        .Ok(c) => move c
+/// The config, or nothing once it has said why it can't be read.
+priv fn config_or_complain() -> Option<sanguine.llm.SanguineConfig> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    match (try read_config()) {
+        .Ok(cfg) => .Some(cfg)
         .Err(e) => {
             write_stderr("sanguine: invalid config.toml: ${e.message}")
-            return 2u8
+            .None
         }
     }
+}
+
+priv fn run_models_list(cwd: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let .Some(cfg) = config_or_complain() else { return 2u8 }
     let mounts = sanguine.interop.InteropMountConfig.from_config(cfg.interop)
     let inv = sanguine.interop.discover_all_with_trust(home_dir(), cwd, mounts, false)
     let reg = build_registry(cfg, inv.models.view_of())
     let keys = reg.list_keys()
-    for k in keys {
-        write_stdout("$k\n")
-    }
+    for k in keys { write_stdout("${k}\n") }
     0u8
 }
 
@@ -192,8 +223,8 @@ priv fn run_models_refresh() -> u8 needs {
     sanguine.curl.CurlSys,
     sanguine.auth.AuthResolver,
 } {
-    let root = sanguine_root()
-    let cache_dir = std.path.join(root, "cache")
+    let .Some(cfg) = config_or_complain() else { return 2u8 }
+    let cache_dir = std.path.join(sanguine_root(), "cache")
     if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(_) {
         write_stderr("sanguine: failed to create cache dir $cache_dir")
         return 1u8
@@ -225,11 +256,6 @@ priv fn run_models_refresh() -> u8 needs {
             exit_code = 1u8
         }
     }
-    match (try read_config()) {
-        .Ok(cfg) => {
-            let _ = refresh_local_providers(cache_dir, cfg)
-        }
-        .Err(e) => write_stderr("sanguine: warning: skipping local provider refresh: ${e.message}")
-    }
+    let _ = refresh_local_providers(cache_dir, cfg)
     exit_code
 }

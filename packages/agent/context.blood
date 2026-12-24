@@ -1,8 +1,5 @@
 namespace sanguine.agent
 
-/// Stable tool through which the model calls anything enabled after the tool list was frozen.
-pub const DISPATCH_TOOL: str = "call_tool"
-
 /// Read-only, parallel-safe tool offered once a branch has been compacted to search/expand earlier turns.
 pub const RECALL_TOOL: str = "recall_session"
 
@@ -11,7 +8,7 @@ priv const PROVIDER_PART: str = "provider"
 
 priv fn dispatch_spec() -> sanguine.core.ToolSpec {
     sanguine.core.ToolSpec {
-        name: DISPATCH_TOOL,
+        name: sanguine.core.DISPATCH_TOOL,
         description: "Call a tool that a context update announced and that is not in your tool list. `arguments` must match the schema given there.",
         schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}",
         mutating: true,
@@ -222,7 +219,7 @@ priv fn context_changes(
         parts.push(sanguine.core.ContextPart { key, digest })
     }
     if !added.is_empty() {
-        text.push_str("These tools are now available. Call them with `${DISPATCH_TOOL}`:\n${added.to_str() ?? ""}\n")
+        text.push_str("These tools are now available. Call them with `${sanguine.core.DISPATCH_TOOL}`:\n${added.to_str() ?? ""}\n")
     }
 
     let gone: Vec<str> = []

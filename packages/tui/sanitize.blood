@@ -1,0 +1,236 @@
+namespace sanguine.tui
+
+/// Where the escape sequence at `at` ends, and whether it is one that would hide the text after it. As a terminal does, `as_terminal` lets such a sequence hide what is on its own line.
+priv fn escape_end(bytes: [u8], at: u64, as_terminal: bool) -> (u64, bool) {
+    let next = if at + 1 < bytes.len { bytes[at + 1] } else { 0 }
+    let i = at + 2
+    if next == '[' {
+        while i < bytes.len && bytes[i] >= 0x20 && bytes[i] <= 0x3f { i += 1 }
+        return (if i < bytes.len && bytes[i] >= 0x40 && bytes[i] <= 0x7e { i + 1 } else { i }, false)
+    }
+    if next == ']' || next == 'P' || next == 'X' || next == '^' || next == '_' {
+        while as_terminal && i < bytes.len && bytes[i] != '\n' {
+            if bytes[i] == 0x07 && next == ']' { return (i + 1, false) }
+            if bytes[i] == ESC && i + 1 < bytes.len && bytes[i + 1] == '\\' { return (i + 2, false) }
+            i += 1
+        }
+        return (at + 1, true)
+    }
+    i = at + 1
+    while i < bytes.len && bytes[i] >= 0x20 && bytes[i] <= 0x2f { i += 1 }
+    (if i < bytes.len && bytes[i] >= 0x30 && bytes[i] <= 0x7e { i + 1 } else { at + 1 }, false)
+}
+
+/// Whether the character at `at` is a C1 control character. Some terminals take these for the start of an escape sequence, but they also come from text that was encoded twice.
+priv fn is_c1(bytes: [u8], at: u64) -> bool { bytes[at] == 0xc2 && at + 1 < bytes.len && bytes[at + 1] < 0xa0 }
+
+/// Text from outside as it can be shown: without escape sequences and control characters, and with four spaces for a tab. Whatever could hide text leaves a `\u{fffd}` in its place, and the text stays.
+pub fn sanitize_display_text(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        if b == ESC {
+            let (end, hides) = escape_end(bytes, at, false)
+            if hides { out.push_str("\u{fffd}") }
+            at = end
+        } else if is_c1(bytes, at) {
+            out.push_str("\u{fffd}")
+            at += 2
+        } else if b == '\r' {
+            while at < bytes.len && bytes[at] == '\r' { at += 1 }
+            if at == bytes.len || bytes[at] != '\n' { out.push_byte('\n') }
+        } else {
+            if b == '\t' { out.push_str("    ") } else { out.push_byte(b) }
+            at += 1
+        }
+    }
+    terminal.sanitize(out.to_str() ?? "")
+}
+
+/// The columns of the terminal that `bash` runs a command in.
+priv const COMMAND_COLS: u64 = 120
+
+/// What is in one column of a row that a command writes.
+@derive(Copy)
+priv enum Column {
+    Blank
+    /// A character, by its place in what was written.
+    Char { at: u64, end: u64 }
+    /// More of the character to the left.
+    Rest
+}
+
+/// A line while a command writes it. What is too long for one row goes on in the next, and nothing gets back from there to the rows above.
+priv struct WrittenLine {
+    /// The text of the rows above.
+    above: std.bytes.Bytes
+    row: Vec<Column>
+    /// The column of the cursor.
+    col: u64 = 0
+    /// Whether something in `row` was written over or erased. It is a line of its own then, and otherwise still part of the row above.
+    changed: bool = false
+}
+
+/// Empties the columns `from` to `to`, and the rest of a character that is partly in them.
+priv fn WrittenLine.erase(mut l: WrittenLine, from: u64, to: u64) {
+    let start = std.num.min<u64>(from, l.row.len())
+    let end = std.num.min<u64>(to, l.row.len())
+    while start > 0 && start < l.row.len() && l.row[start] is .Rest { start -= 1 }
+    while end < l.row.len() && l.row[end] is .Rest { end += 1 }
+    for i in start..end { l.row[i] = .Blank }
+    if start < end { l.changed = true }
+}
+
+/// Goes on to a new row.
+priv fn WrittenLine.end_row(mut l: WrittenLine, bytes: [u8]) {
+    if l.changed && l.above.len() > 0 { l.above.push_byte('\n') }
+    for c in l.row {
+        match c {
+            .Blank => l.above.push_byte(' ')
+            .Char { at, end } => if bytes[at] == ESC { l.above.push_str("\u{fffd}") } else { l.above.push_bytes(bytes[at..end]) }
+            .Rest => {}
+        }
+    }
+    l.row.clear()
+    l.col = 0
+    l.changed = false
+}
+
+/// Writes a character at the cursor, or the blanks of a tab.
+priv fn WrittenLine.put(mut l: WrittenLine, bytes: [u8], c: Column, width: u64) {
+    // `man` goes back by one column to write a wide character again in bold, and means all of it.
+    if c is .Char { at, .. } && l.col < l.row.len() && l.row[l.col] is .Rest && bytes[at - 1] == 0x08 { l.col -= 1 }
+    for _ in l.row.len()..l.col { l.row.push(.Blank) }
+    if l.col + width > COMMAND_COLS { l.end_row(bytes) }
+    l.erase(l.col, l.col + width)
+    for _ in l.row.len()..l.col + width { l.row.push(.Blank) }
+    if c is .Char { .. } {
+        l.row[l.col] = c
+        for i in l.col + 1..l.col + width { l.row[i] = .Rest }
+    }
+    l.col += width
+}
+
+/// Moves the cursor or erases, for a code such as `ESC [ 2 K`. One with more than a number in it, such as `ESC [ ? 2 K`, does something else, and those that go to another line are left out.
+priv fn WrittenLine.obey(mut l: WrittenLine, code: [u8]) {
+    let n: u64 = 0
+    let i: u64 = 2
+    while i < code.len && std.text.is_ascii_digit(code[i]) {
+        n = std.num.min<u64>(n * 10 + (code[i] - '0').to_u64(), COMMAND_COLS)
+        i += 1
+    }
+    if i + 1 != code.len || code[1] != '[' { return }
+    let steps = std.num.max<u64>(n, 1)
+    match (code[i], n) {
+        ('G', _) => l.col = steps - 1
+        ('D', _) => l.col = l.col.saturating_sub(steps)
+        ('C', _) => l.col = std.num.min<u64>(l.col + steps, COMMAND_COLS - 1)
+        // To this line, erasing the screen does the same as erasing the line.
+        ('K' | 'J', 0) => l.erase(l.col, l.row.len())
+        ('K' | 'J', 1) => l.erase(0, l.col + 1)
+        ('K' | 'J', 2) => l.erase(0, l.row.len())
+        _ => {}
+    }
+}
+
+/// What a terminal shows once all of `raw`, a line that a command wrote, has been written.
+priv fn written_line(raw: str) -> str {
+    let bytes: [u8] = raw
+    let l = WrittenLine { above: std.bytes.Bytes.with_capacity(raw.len()), row: Vec.with_capacity<Column>(COMMAND_COLS) }
+    let at: u64 = 0
+    while at < bytes.len {
+        let b = bytes[at]
+        let (end, hides) = if b == ESC { escape_end(bytes, at, true) } else { (std.text.next_grapheme(raw, at), false) }
+        if b == '\r' {
+            l.col = 0
+        } else if b == 0x08 {
+            l.col = l.col.saturating_sub(1)
+        } else if b == '\t' && l.col < l.row.len() {
+            // Over text that is there already, a tab only moves the cursor.
+            l.col = std.num.min<u64>((l.col / 8 + 1) * 8, COMMAND_COLS - 1)
+        } else if b == ESC && !hides {
+            l.obey(bytes[at..end])
+        } else {
+            // What takes no room shows nothing, but a mark for what could hide text does.
+            let width = if hides || is_c1(bytes, at) { 1 } else if b == '\t' { 4 } else { ui.tokens.cluster_width_with(raw, at, end, .Unicode) }
+            if width > 0 { l.put(bytes, if b == '\t' { .Blank } else { .Char { at, end } }, width) }
+        }
+        at = end
+    }
+    l.end_row(bytes)
+    (l.above.to_str() ?? "").trim_end()
+}
+
+/// A command's output as it can be shown, with every line as a terminal has it in the end: progress bars go back and write over it.
+priv fn output_text(raw: str) -> str {
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        lines.push(if line.contains("\r") || line.contains("\u{8}") || line.contains("\u{1b}") { written_line(line) } else { line.clone() })
+    }
+    sanitize_display_text(std.text.join(lines, "\n"))
+}
+
+/// Whether `c` takes no room and shows nothing: soft hyphens, zero-width characters, invisible operators, tags.
+priv fn shows_nothing(c: u32) -> bool {
+    c == 0xad || (c >= 0x200b && c <= 0x200d) || (c >= 0x2060 && c <= 0x2064) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// Whether `c` is of a script that uses joiners to spell words, or part of an emoji, where a joiner is part of the text.
+priv fn uses_joiners(c: u32) -> bool {
+    (c >= 0x600 && c <= 0x1cff) || (c >= 0x2190 && c <= 0x2bff) || c == 0xfe0f || (c >= 0x1f000 && c <= 0x1faff)
+}
+
+/// Untrusted text that the user decides on. What `sanitize_display_text` would take out is written out, as in `\u{202e}`, so that nothing is missing without a trace.
+priv fn spell_out(raw: str) -> str {
+    let bytes: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let at: u64 = 0
+    let before: u32 = 0
+    while at < bytes.len {
+        let .Ok(d) = try std.bytes.decode_utf8_at(bytes, at) else {
+            out.push_str("\u{fffd}")
+            at += 1
+            continue
+        }
+        let c: u32 = d.c
+        let joins = (c == 0x200c || c == 0x200d) && uses_joiners(before) && (try std.bytes.decode_utf8_at(bytes, at + d.len)) is .Ok(next) && uses_joiners(next.c)
+        before = c
+        if shows_nothing(c) && !joins {
+            out.push_str("\\u{")
+            out.push_hex(c.to_u64(), 4, .Lower)
+            out.push_byte('}')
+        } else if terminal.is_term_hazard(c) {
+            terminal.push_visible(mut out, raw[at..at + d.len])
+        } else {
+            out.push_bytes(bytes[at..at + d.len])
+        }
+        at += d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// `spell_out` for text that keeps its lines and its indentation.
+priv fn spell_out_lines(raw: str) -> str {
+    let lines: Vec<str> = []
+    for line in raw.split("\n") {
+        let whole = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        lines.push(spell_out(std.text.replace(whole, "\t", "    ")))
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `spell_out` for a place that has one line.
+priv fn spell_out_line(raw: str) -> str {
+    let blanks: [u8; 3] = ['\n', '\r', '\t']
+    let line = raw.clone()
+    for b in blanks { line = std.text.replace_ascii_byte(line, b, ' ') }
+    spell_out(line)
+}
+
+/// Sanitized text for a place that has one line.
+priv fn one_line(raw: str) -> str {
+    let clean = sanitize_display_text(raw)
+    if clean.contains("\n") { std.text.replace(clean, "\n", " ") } else { clean }
+}

@@ -1,0 +1,84 @@
+namespace sanguine.agent
+
+/// Runs `/compact` on a session with `turns` finished turns. Returns the outcome, what the user sees, and the prompts left in the inbox.
+priv fn compact_run(turns: u64, cancelled: bool) -> (TurnOutcome, Vec<str>, Vec<str>) needs {
+    sanguine.llm.LlmTransport, sanguine.core.ArtifactStore, sanguine.core.ToolRunner, sanguine.core.HookBus,
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+    for i in 0..turns {
+        append_entry(mut sess, 2 * i + 1, .Message { msg: sanguine.core.Message.user_text("question ${i}") })
+        append_entry(mut sess, 2 * i + 2, .Message { msg: sanguine.core.Message.assistant_text("answer ${i}") })
+    }
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let events = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    if cancelled { cs.cancel() }
+    let outcome = compact_session_now(mut sess, "", inbox, sink, cs.token())
+    let shown = trace_of(events)
+    (outcome, move shown, [p.text.clone() for p in take_inbox(inbox)])
+}
+
+priv fn shrunk() -> sanguine.llm.StubResponse {
+    says("{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\",\\\"narrative_summary\\\":\\\"s\\\"}")
+}
+
+priv fn http_error(status: u16) -> sanguine.llm.StubResponse {
+    sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status, body: "key expired", error_code: .None }) }
+}
+
+test "a prompt that an extension queues during /compact runs after it" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([shrunk()]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let fired = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move fired)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        QueueAt(.PostCompact, [.FollowUp { text: "go on" }], 0, 1, fired), DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (outcome, _, left) = compact_run(3, false)?
+        assert outcome == .Completed && left == ["go on"]
+    }
+}
+
+test "/compact says when there is nothing to do and when it was cancelled, and warns about a retry" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([http_error(503), shrunk()]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (nothing, said, _) = compact_run(0, false)?
+        assert nothing == .Completed && said == ["Info: nothing to compact yet"]
+        let (stopped, told, _) = compact_run(3, true)?
+        assert stopped == .Cancelled && told == ["Info: compaction cancelled"]
+        let (done, shown, _) = compact_run(3, false)?
+        assert done == .Completed && shown.any({ l => l.starts_with("Warning: retrying (1/") })
+    }
+}
+
+test "a compaction that fails after an overflow says why" {
+    let too_long = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 400u16, body: "too long", error_code: .Some("context_length_exceeded") }) }
+    for config_error in [false, true] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([too_long.clone(), http_error(401)]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, sanguine.core.ArtifactStore.Fs("/sessions"),
+            sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox =>
+                append_entry(mut sess, 1, .Message { msg: sanguine.core.Message.user_text("earlier") })
+                append_entry(mut sess, 2, .Message { msg: sanguine.core.Message.assistant_text("earlier reply") })
+                if config_error { sess.decision_model_error = .Some("missing credentials for decision_model") }
+            })?
+            let why = if config_error { "missing credentials" } else { "401" }
+            assert run.outcome is .Failed && run.trace.any({ l => l.starts_with("Error: ") && l.contains(why) })
+        }
+    }
+}

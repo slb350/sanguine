@@ -41,6 +41,7 @@ priv fn load_ignore_file(path: str, rel_dir: str, tier: walk.Tier, mut ig: walk.
     }
 }
 
+/// Collects the files in `abs_dir`, and the repositories inside it, which git would take for submodules. Ignored folders are left out as a whole, as git does it: `node_modules` or `target` can have more files than all the rest.
 priv fn scan_worktree_non_ignored(
     abs_dir: str,
     rel_dir: str,
@@ -48,6 +49,7 @@ priv fn scan_worktree_non_ignored(
     mut ig: walk.Ignore,
     depth: u64,
     mut out: Vec<str>,
+    mut nested: Vec<str>,
 ) needs { std.sys.Fs } {
     if depth > CKPT_MAX_DEPTH { return }
     if is_inside_dir(abs_dir, state_dir) { return }
@@ -58,6 +60,7 @@ priv fn scan_worktree_non_ignored(
     let has_gitignore = false
     for de in entries {
         if depth > 0u64 && de.name == ".git" {
+            nested.push(rel_dir.clone())
             return
         }
         if de.name == ".gitignore" && (de.kind is .File || de.kind is .Symlink) {
@@ -81,7 +84,7 @@ priv fn scan_worktree_non_ignored(
         match de.kind {
             .Dir => {
                 if !ig.ignored_bytes(child_rel, walk.EntryKind.Dir) {
-                    scan_worktree_non_ignored(child_abs, child_rel, state_dir, mut ig, depth + 1u64, mut out)
+                    scan_worktree_non_ignored(child_abs, child_rel, state_dir, mut ig, depth + 1u64, mut out, mut nested)
                 }
             }
             .File | .Symlink => {
@@ -156,10 +159,12 @@ priv fn append_diff_entry(
     let patch = diff.format_unified(cur_bytes.view_of(), snap_bytes.view_of(), old_lbl, new_lbl, 3u64)
     let room = CKPT_MAX_DIFF_BYTES - out.len()
     let take = std.num.min<u64>(patch.len(), room)
-    out.push_bytes(patch.view_of()[0..take])
     if patch.len() > take {
-        out.push_str("\n... [diff preview truncated]\n")
+        // Only whole lines, so that none is shown as something it isn't.
+        while take > 0 && patch.view_of()[take - 1] != '\n' { take -= 1 }
     }
+    out.push_bytes(patch.view_of()[0..take])
+    if patch.len() > take { out.push_str("... [diff preview truncated]\n") }
 }
 
 priv fn git_diff_preview(
@@ -195,7 +200,8 @@ priv fn git_diff_preview(
     load_ignore_file(std.path.join(std.path.join(repo.common_dir, "info"), "exclude"), "", walk.Tier.Exclude, mut ig)
     load_ignore_file(paths.global_excludes, "", walk.Tier.Exclude, mut ig)
     let wt_paths: Vec<str> = []
-    scan_worktree_non_ignored(paths.root, "", paths.state_dir, mut ig, 0u64, mut wt_paths)
+    let nested: Vec<str> = []
+    scan_worktree_non_ignored(paths.root, "", paths.state_dir, mut ig, 0u64, mut wt_paths, mut nested)
 
     let all_set: Set<str> = Set.new()
     let all_paths: Vec<str> = []
@@ -232,7 +238,7 @@ priv fn git_diff_preview(
         }
         append_diff_entry(mut out, rel, cur_opt, snap_opt)
     }
-    out.to_str() ?? ""
+    std.text.from_utf8_lossy(out.view_of())
 }
 
 priv fn build_target_ignore(

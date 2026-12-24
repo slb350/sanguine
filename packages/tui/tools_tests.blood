@@ -7,7 +7,7 @@ test "AppState tracks overlapping parallel tool calls cleanly until all finish" 
     st.apply_agent_event(.ToolCallStart { id: "c2", name: "grep", args_json: "{\"pattern\":\"x\"}" })
     st.apply_agent_event(.ToolCallStart { id: "c3", name: "find", args_json: "{\"pattern\":\"*\"}" })
 
-    assert st.active_tools.len() == 3
+    assert st.running.len() == 3
     let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 30u16)
     let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
     assert app.text().contains("running 3 tools: read, grep, find")
@@ -15,11 +15,12 @@ test "AppState tracks overlapping parallel tool calls cleanly until all finish" 
     // End out of order: c2 finishes first, then c1, then c3
     st.apply_agent_event(.ToolOutputDelta { id: "c2", chunk: "grep hit" })
     st.apply_agent_event(.ToolCallEnd { id: "c2", name: "grep", is_error: false, diff_preview: .None })
-    assert st.active_tools.len() == 2 && st.active_tool is .Some(_)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    assert app.text().contains("running 2 tools: read, find")
 
     st.apply_agent_event(.ToolCallEnd { id: "c1", name: "read", is_error: false, diff_preview: .None })
-    assert st.active_tools.len() == 1 && st.active_tool == .Some("find")
+    assert st.running.len() == 1 && st.running[0].name == "find"
 
     st.apply_agent_event(.ToolCallEnd { id: "c3", name: "find", is_error: false, diff_preview: .None })
-    assert st.active_tools.is_empty() && st.active_tool is .None
+    assert st.running.is_empty()
 }

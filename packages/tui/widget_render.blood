@@ -1,126 +1,208 @@
 namespace sanguine.tui
 
-priv fn format_progress_bar(label: str, pct: u64) -> str {
-    let clamped = std.num.min<u64>(pct, 100u64)
-    let filled = clamped / 10u64
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
-    for i in 0..10u64 {
-        if i < filled {
-            out.push_byte('#')
-        } else {
-            out.push_byte('.')
-        }
+/// Entries of a widget's list that show at a time.
+priv const LIST_ROWS: u64 = 12
+
+priv fn badge_span(label: str, tone: str) -> TextSpan {
+    let tint: Tint = match tone {
+        "ok" => .Success
+        "warn" => .Warning
+        "error" => .Error
+        "info" => .Highlight
+        _ => .Muted
     }
-    out.push_str("] ")
-    out.push_u64(clamped)
-    out.push_str("% ")
-    out.push_str(sanitize_display_text(label))
-    out.to_str() ?? ""
+    TextSpan { text: "[${one_line(label)}]", tint, bold: true }
+}
+
+/// The columns of a progress bar.
+priv const BAR_COLS: u64 = 10
+
+/// What stands next to a progress bar.
+priv fn progress_text(label: str, pct: u64) -> str { "${std.num.min<u64>(pct, 100u64)}% ${one_line(label)}" }
+
+/// The columns that a child of a row can't do without, and those it has a use for.
+@derive(Copy, Eq, Show)
+priv struct Wish {
+    priv least: u64 = MIN_CELL_COLS
+    priv most: u64 = std.u64.MAX
+}
+
+priv fn wish(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> Wish {
+    match node {
+        .Text { .. } => {
+            let cols = std.num.max<u64>(own_cols(node, ext, v), 1)
+            Wish { least: std.num.min<u64>(cols, MIN_CELL_COLS), most: cols }
+        }
+        .Badge { .. } | .Button { .. } => {
+            let cols = own_cols(node, ext, v)
+            Wish { least: cols, most: cols }
+        }
+        // The library lays a bar out as wide as it can be.
+        .Progress { label, pct } => {
+            let cols = BAR_COLS + 1 + ui.tokens.str_width_with(progress_text(label, pct), v.width_method)
+            Wish { least: cols, most: cols }
+        }
+        .Row { children } => {
+            let gaps = children.len().saturating_sub(1)
+            let all = Wish { least: gaps, most: gaps }
+            for ch in children {
+                let w = wish(ch, ext, v)
+                all = Wish { least: all.least + w.least, most: all.most.saturating_add(w.most) }
+            }
+            all
+        }
+        .Col { children } => widest(children, ext, v)
+        // It fills what it gets, and leaves a column free on either side.
+        .Panel { children, .. } => Wish { least: widest(children, ext, v).least + 2 }
+        _ => Wish {}
+    }
+}
+
+/// What children under each other ask for together.
+priv fn widest(children: Vec<sanguine.ext.WidgetNode>, ext: str, v: tui.View<UiMsg>) -> Wish {
+    let all = Wish { least: 1, most: 1 }
+    for ch in children {
+        let w = wish(ch, ext, v)
+        all = Wish { least: std.num.max<u64>(all.least, w.least), most: std.num.max<u64>(all.most, w.most) }
+    }
+    all
+}
+
+/// The columns that `node` takes when nothing limits it.
+priv fn own_cols(node: sanguine.ext.WidgetNode, ext: str, v: tui.View<UiMsg>) -> u64 {
+    let alone = tui.View.new<UiMsg>(8, std.u16.MAX, std.u16.MAX, v.theme())
+    alone.width_method = v.width_method
+    alone.col { mut inner => draw_widget_node_depth(node, ext, mut inner, std.u64.MAX, 0, false) }
+    let laid = tui.engine.Laid.new(8)
+    laid.width_method = v.width_method
+    tui.engine.layout(alone.decl, std.u16.MAX, std.u16.MAX, mut laid)
+    laid.content_w[0]
+}
+
+/// How `cols` columns go to the children of a row: an even share each, but no less than a child needs and no more than it has a use for. Without room for all of them side by side there are no shares.
+priv fn row_shares(wishes: Vec<Wish>, cols: u64) -> Vec<u64> {
+    for less in 0..cols + 1 {
+        let shares: Vec<u64> = [std.num.max<u64>(std.num.min<u64>(w.most, cols - less), w.least) for w in wishes]
+        let sum: u64 = 0
+        for n in shares { sum += n }
+        if sum <= cols { return shares }
+    }
+    []
 }
 
 priv fn draw_widget_node_depth(
     node: sanguine.ext.WidgetNode,
     ext: str,
     mut v: tui.View<UiMsg>,
+    cols: u64,
     depth: u64,
+    focusable: bool,
 ) {
     if depth > 12 {
         return
     }
     match node {
         .Row { children } => {
-            v.row(tui.Box { width: .Fill }) { mut v =>
-                for ch in children {
-                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
+            let shares = row_shares([wish(ch, ext, v) for ch in children], cols.saturating_sub(children.len().saturating_sub(1)))
+            if shares.is_empty() {
+                for ch in children { draw_widget_node_depth(ch, ext, mut v, cols, depth + 1, focusable) }
+                return
+            }
+            v.row(tui.Box { width: .Fill, gap: 1 }) { mut v =>
+                for i in 0..children.len() {
+                    // Some draw several rows, which belong under each other.
+                    v.col { mut v => draw_widget_node_depth(children[i], ext, mut v, shares[i], depth + 1, focusable) }
                 }
             }
         }
         .Col { children } => {
             v.col(tui.Box { width: .Fill }) { mut v =>
-                for ch in children {
-                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
-                }
+                for ch in children { draw_widget_node_depth(ch, ext, mut v, cols, depth + 1, focusable) }
             }
         }
         .Panel { id, title, children } => {
-            let safe_title = sanitize_display_text(title)
+            let safe_title = one_line(title)
             let key = "${ext}:${sanitize_display_text(id)}"
+            // It leaves a column free on either side.
             tui.kit.panel(mut v, key, safe_title) { mut v =>
-                for ch in children {
-                    draw_widget_node_depth(ch, ext, mut v, depth + 1)
-                }
+                for ch in children { draw_widget_node_depth(ch, ext, mut v, cols.saturating_sub(2), depth + 1, focusable) }
             }
         }
         .Text { text } => {
-            v.text_untrusted(sanitize_display_text(text))
+            for line in wrap_tinted(sanitize_display_text(text), cols, v.width_method, .Text) { draw_line(line, mut v) }
         }
         .Markdown { source } => {
-            let clean = sanitize_display_text(source)
-            let lines = render_markdown_lines(clean, 96)
-            for line in lines {
-                v.text_untrusted(line)
-            }
+            // Text keeps two columns free, which a panel already has.
+            for line in move reply_lines(source, TranscriptLayout { cols: cols + 2, fullscreen: true, width_method: v.width_method }) { draw_line(line, mut v) }
         }
         .Badge { label, tone } => {
-            let t = sanitize_display_text(tone)
-            let l = sanitize_display_text(label)
-            v.text_untrusted("[${t}:${l}] ")
+            draw_spans([badge_span(label, tone)], mut v)
         }
         .Progress { label, pct } => {
-            v.text_untrusted(format_progress_bar(label, pct))
+            let th = v.theme()
+            let shown = std.num.min<u64>(pct, 100u64)
+            v.row(tui.Box { gap: 1 }) { mut v =>
+                v.progress(tui.ProgressOptions { permille: (shown * 10).to_u16(), foreground: th.accent.foreground, track_color: th.faint.foreground, width: .fixed(BAR_COLS.to_u16()) })
+                draw_spans([TextSpan { text: progress_text(label, pct), tint: .Muted }], mut v)
+            }
         }
         .Button { id, label } => {
-            let safe_id = sanitize_display_text(id)
-            let safe_lbl = sanitize_display_text(label)
-            let key = "${ext}:btn:${safe_id}"
+            let safe_lbl = one_line(label)
+            let key = "${ext}:btn:${sanitize_display_text(id)}"
+            let th = v.theme()
+            let background = if v.is_focused(v.child_id(key)) { th.selected } else { tui.Color.default() }
             v.button(
                 key,
                 safe_lbl.clone(),
                 UiMsg.ExtWidgetEvent {
                     ext: ext.clone(),
-                    id: safe_id,
+                    id: id.clone(),
                     kind: "click",
-                    value: safe_lbl,
+                    value: label.clone(),
                 },
+                foreground: th.text.foreground,
+                background: background,
+                disabled: !focusable,
             )
         }
         .List { id, items, selected } => {
-            let safe_id = sanitize_display_text(id)
-            let cap = std.num.min<u64>(items.len(), 12)
-            for i in 0..cap {
-                let prefix = if i == selected { "> " } else { "  " }
-                let clean_item = sanitize_display_text(items[i])
-                let row_key = "${ext}:list:${safe_id}:${i}"
+            // With more entries than that, the last row counts the others.
+            let shown = if items.len() > LIST_ROWS { LIST_ROWS - 1 } else { items.len() }
+            let first = first_in_view(items.len(), selected, shown)
+            for i in first..first + shown {
+                let row_key = "${ext}:list:${sanitize_display_text(id)}:${i}"
                 v.box_keyed(row_key, tui.Box { width: .Fill, focusable: false }) { mut v =>
                     v.on_click(UiMsg.ExtWidgetEvent {
                         ext: ext.clone(),
-                        id: safe_id.clone(),
+                        id: id.clone(),
                         kind: "select",
-                        value: clean_item.clone(),
+                        value: items[i].clone(),
                     })
-                    v.text_untrusted("${prefix}${clean_item}")
+                    draw_line(choice_line(items[i], i == selected), mut v)
                 }
             }
+            if shown < items.len() { draw_line(one_span("  … ${items.len() - shown} more", .Faint), mut v) }
         }
     }
 }
 
-/// Renders a sanitized declarative extension widget tree onto a native `pkg/tui` `View`.
+/// Renders a sanitized declarative extension widget tree onto a native `pkg/tui` `View`. Without `focusable`, its buttons can't have the keyboard.
 pub fn draw_widget_node(
     node: sanguine.ext.WidgetNode,
     ext: str,
     mut v: tui.View<UiMsg>,
+    focusable: bool = true,
 ) {
-    draw_widget_node_depth(node, ext, mut v, 0u64)
+    let cols = v.width().to_u64()
+    draw_widget_node_depth(node, ext, mut v, cols, 0u64, focusable)
 }
 
-/// Flattens a `.StatusItem` widget node into a compact status-bar string.
-pub fn status_widget_summary(node: sanguine.ext.WidgetNode) -> str {
+/// What a `.StatusItem` widget shows in the footer.
+priv fn status_widget_span(node: sanguine.ext.WidgetNode) -> Option<TextSpan> {
     match node {
-        .Badge { label, .. } => "[${sanitize_display_text(label)}]"
-        .Text { text } => sanitize_display_text(text)
-        .Progress { label, pct } => "${sanitize_display_text(label)}:${std.num.min<u64>(pct, 100u64)}%"
-        _ => ""
+        .Badge { label, tone } => .Some(badge_span(label, tone))
+        .Text { text } => .Some(TextSpan { text: one_line(text), tint: .Highlight })
+        .Progress { label, pct } => .Some(TextSpan { text: "${one_line(label)}:${std.num.min<u64>(pct, 100u64)}%", tint: .Highlight })
+        _ => .None
     }
 }

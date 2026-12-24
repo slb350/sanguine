@@ -39,7 +39,7 @@ test "a call that was cancelled before it began is never sent" {
         defer std.tasks.CancelSource.close(move cs)
         cs.cancel()
         assert host.call_tool("ext__demo__mark", "{}", cs.token()).first_text().contains("never started")
-        assert host.handle_command("/go", "", cs.token()) is .Some(shown) && shown.contains("never started")
+        assert host.handle_command("/go", "", cs.token()) is .Some(shown) && shown.text.contains("never started")
         poll_for(mut host, 300)
         assert ran(exts, "demo") == "initialize "
     }
@@ -88,7 +88,7 @@ test "prompts that come out of cancelled work are dropped, and others are kept" 
         poll_for(mut host, 1_500)
         assert ran(exts, "demo").contains("turn_end")
         assert host.drain_signals() == []
-        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, level: .Warning, .. } && text.contains("dropped a prompt") })
 
         // The same while the next call is already waiting for its reply, whose own prompt counts.
         let _ = host.fire_hook(.TurnEnd, "{\"reason\":\"cancelled\"}", .Some(cs.token()))
@@ -130,7 +130,7 @@ test "prompts of an extension that never answers a cancelled call wait until it 
         assert host.drain_signals() == []
         assert !host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
         poll_for(mut host, 1_300)
-        assert host.drain_callbacks().any({ cb => cb is .Toast { text, .. } && text.contains("dropped a prompt") })
+        assert host.drain_callbacks().any({ cb => cb is .Toast { text, level: .Warning, .. } && text.contains("dropped a prompt") })
         assert host.drain_signals() == []
 
         // In the next turn the extension is on to something else, and is heard at once.
@@ -238,5 +238,33 @@ test "an awaited tool_result hook queued behind a cancelled call finishes or fai
         let dec = host.fire_hook(.ToolResult, "{\"name\":\"read\",\"args\":{},\"output\":\"ok\",\"is_error\":false}", .None)
         assert dec == .Continue
         assert call(mut host, "ext__demo__mark", "{}").first_text() == "done"
+    }
+}
+
+test "an extension gets time to start, however fast its calls have to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "late", "timeout_ms = 100\n\n[hooks]\ntool_call = \"fail_closed\"\n", "import time\ntime.sleep(0.6)\n${BUSY_PY}")?
+        let (host, warns) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        assert warns.is_empty() && host.exts.len() == 1
+    }
+}
+
+test "a stdio MCP server gets time to start, however fast its calls have to be" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-mcp-start-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let py = tmp.join("late.py")?
+        std.sys.write_text(py, "import sys, json, time\ntime.sleep(2.5)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' in m:\n        r = {'tools': [{'name': 'ping'}]} if m['method'] == 'tools/list' else {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}}}\n        print(json.dumps({'jsonrpc': '2.0', 'id': m['id'], 'result': r}), flush=True)\n")?
+        let spec = stdio_spec("late", py, tmp.path())
+        spec.timeout_ms = 2_000
+        let mgr = McpManager.new([move spec])
+        defer McpManager.shutdown(move mgr)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert mgr.enable("late", cs.token())?.len() == 1
     }
 }

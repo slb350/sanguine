@@ -10,12 +10,7 @@ priv const RECALL_EXCERPT_BYTES: u64 = 2_048
 priv fn format_recall_entry_full(e: sanguine.core.SessionEntry) -> Option<str> {
     match e.kind {
         .Message { msg } => {
-            let role = match msg.role {
-                .User => "user"
-                .Assistant => "assistant"
-                .Tool => "tool"
-                .System => "system"
-            }
+            let role = msg.role.label()
             let out = std.bytes.Bytes.new()
             out.push_str("[${e.id}] ${role}:\n")
             let any = false

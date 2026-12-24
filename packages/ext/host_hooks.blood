@@ -208,7 +208,7 @@ priv fn tell_prepared_hooks(
     let results = await_prepared_group(targets, move calls, outbox, cancel)
     for i in 0..results.len() {
         if results[i] is .Some(.Err(err)) && !(err is .Cancelled { .. }) {
-            outbox_push_ui(outbox, .Toast { ext: targets[i].ext_name.clone(), text: "hook `$hook` failed: ${rpc_error_text(err)}" })
+            outbox_push_ui(outbox, .Toast { ext: targets[i].ext_name.clone(), text: "hook `$hook` failed: ${rpc_error_text(err)}", level: .Error })
         }
     }
 }
@@ -285,7 +285,7 @@ priv fn ask_prepared_hooks(
         if policy == .FailClosed {
             return .Deny { reason: "extension `$ext_name` failed closed on `$hook`: $problem" }
         }
-        outbox_push_ui(outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem" })
+        outbox_push_ui(outbox, .Toast { ext: ext_name, text: "hook `$hook` failed: $problem", level: .Error })
     }
     if point == .PreCompact && (!merged_pins.is_empty() || !merged_guidance.is_empty()) {
         return .CompactHints {

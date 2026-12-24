@@ -1,0 +1,202 @@
+namespace sanguine.tui
+
+/// Stands for a table while the text around it is rendered.
+priv const TABLE_MARK: str = "\u{e000}"
+/// When columns would have to be narrower than this, each row becomes a list instead.
+priv const MIN_CELL_COLS: u64 = 8
+
+/// A Markdown table that has no layout yet. The first of its cells are the header's.
+priv struct CellTable {
+    priv aligns: Vec<md.Align>
+    priv cells: Vec<StyledLine>
+}
+
+/// Takes the tables out of `source` and leaves a marked heading in place of each. The Markdown renderer cuts off the text of cells that don't fit.
+priv fn lift_tables(source: str) -> (str, Vec<CellTable>) {
+    let tables: Vec<CellTable> = []
+    if !source.contains("|") { return (source.clone(), move tables) }
+    // They are rendered together, since a long reply can have many tables.
+    let cells: Vec<str> = []
+    let rest = std.bytes.Bytes.new()
+    let at: u64 = 0
+    md.parse_events(source, .Document, { batch, mut _scratch =>
+        for i in 0..batch.events.len {
+            if batch.events[i] is .Table { text, layout } {
+                let table = text.slice(batch.text)
+                let aligns: Vec<md.Align> = []
+                let first = cells.len()
+                for c in layout.start..layout.end {
+                    aligns.push(batch.columns[c].align)
+                    cells.push(std.text.from_utf8_lossy(batch.columns[c].cell.slice(table)))
+                }
+                let row_at = layout.body
+                let found: Vec<md.Span> = []
+                while row_at < table.len {
+                    let row_end = std.bytes.find_byte(table, row_at, table.len, '\n')
+                    let row = table[row_at..row_end]
+                    md.split_table_row(row, mut found)
+                    for c in 0..aligns.len() {
+                        cells.push(if c < found.len() { std.text.from_utf8_lossy(found[c].slice(row)) } else { "" })
+                    }
+                    row_at = row_end + 1
+                }
+                rest.push_str(source[at..batch.sources[i].start])
+                rest.push_str("# ${TABLE_MARK}${tables.len()}${TABLE_MARK}")
+                at = batch.sources[i].end
+                tables.push(CellTable { cells: [StyledLine { spans: [] } for _ in first..cells.len()], aligns: move aligns })
+            }
+        }
+    })
+    let styled = styled_cells(cells, source)
+    let next: u64 = 0
+    for table in mut tables {
+        for i in 0..table.cells.len() {
+            table.cells[i] = styled[next].clone()
+            if i < table.aligns.len() {
+                for span in mut table.cells[i].spans { span.bold = true }
+            }
+            next += 1
+        }
+    }
+    rest.push_str(source[at..source.len()])
+    (rest.to_str() ?? "", move tables)
+}
+
+/// Renders each cell to one line. As the rows of a table with a single column, cells get their inline styles and are never taken for lists or headings.
+priv fn styled_cells(cells: Vec<str>, source: str) -> Vec<StyledLine> {
+    if cells.is_empty() { return [] }
+    let column = std.bytes.Bytes.new()
+    column.push_str("|x|\n|-|\n")
+    for cell in cells { column.push_str("| ${cell} |\n") }
+    // Links in the cells may be defined anywhere in the text.
+    if source.contains("]:") { column.push_str("\n${source}") }
+    let rows = scan_rendered(md.to_ansi(column.to_str() ?? "", std.u32.MAX.to_u64()))
+    let out: Vec<StyledLine> = []
+    for i in 0..cells.len() {
+        let line = StyledLine { spans: if i + 2 < rows.len() { line_spans(rows[i + 2].clone()) } else { [] } }
+        let spans: Vec<TextSpan> = []
+        push_part(mut spans, line.spans, 0, line.plain().trim_end().len())
+        out.push(StyledLine { spans: move spans })
+    }
+    out
+}
+
+/// The table that `line` stands for, and where its mark starts in the line.
+priv fn marked_table(line: StyledLine, tables: u64) -> Option<(u64, u64)> {
+    let text = line.plain()
+    let parts = text.split(TABLE_MARK)
+    if parts.len() != 3 { return .None }
+    let n: Option<u64> = try std.num.parse_u64(parts[1])
+    match n {
+        .Some(i) if i < tables => .Some((i, parts[0].len()))
+        _ => .None
+    }
+}
+
+/// Adds the rows of `table` where `line` has its mark. What comes before the mark is a list marker, indentation or quote bars.
+priv fn push_table(mut out: Vec<StyledLine>, table: CellTable, line: StyledLine, mark_at: u64, cols: u64, method: ui.tokens.WidthMethod) {
+    let first: Vec<TextSpan> = []
+    push_part(mut first, line.spans, 0, mark_at)
+    // Quote bars go on down the side, and a list marker doesn't.
+    let next: Vec<TextSpan> = []
+    for span in first {
+        let gaps: Vec<str> = [std.text.repeat(" ", ui.tokens.str_width_with(part, method)) for part in span.text.split("│")]
+        next.push(TextSpan { text: std.text.join(gaps, "│"), tint: span.tint })
+    }
+    let used = ui.tokens.str_width_with(line.plain()[0..mark_at], method)
+    let rows = table_rows(table, cols.saturating_sub(used), method)
+    for i in 0..rows.len() {
+        let spans = if i == 0 { first.clone() } else { next.clone() }
+        spans.append_move(rows[i].spans.clone())
+        out.push(StyledLine { spans: move spans })
+    }
+}
+
+priv fn cell_cols(cell: StyledLine, method: ui.tokens.WidthMethod) -> u64 { ui.tokens.str_width_with(cell.plain(), method) }
+
+/// The width of each column: that of its text when all of it fits, and otherwise the widest columns give way first.
+priv fn column_cols(t: CellTable, room: u64, method: ui.tokens.WidthMethod) -> Vec<u64> {
+    let n = t.aligns.len()
+    let wide: Vec<u64> = []
+    for c in 0..n { wide.push(1) }
+    for i in 0..t.cells.len() { wide[i % n] = std.num.max<u64>(wide[i % n], cell_cols(t.cells[i], method)) }
+    let most: u64 = 1
+    for w in wide { most = std.num.max<u64>(most, w) }
+    most = std.num.min<u64>(most, std.num.max<u64>(room, 1))
+    loop {
+        let sum: u64 = 0
+        for w in wide { sum += std.num.min<u64>(w, most) }
+        if sum <= room || most == 1 { break }
+        most -= 1
+    }
+    for w in mut wide { w = std.num.min<u64>(w, most) }
+    wide
+}
+
+priv fn table_rows(t: CellTable, cols: u64, method: ui.tokens.WidthMethod) -> Vec<StyledLine> {
+    let n = t.aligns.len()
+    let room = cols.saturating_sub(3 * (n - 1))
+    let widths = column_cols(t, room, method)
+    let broken = false
+    let taken: u64 = 0
+    for w in widths { taken += w }
+    let squeezed = taken > room
+    for i in 0..t.cells.len() {
+        if cell_cols(t.cells[i], method) > widths[i % n] {
+            broken = true
+            squeezed = squeezed || widths[i % n] < MIN_CELL_COLS
+        }
+    }
+    if squeezed { return listed_rows(t, cols, method) }
+    let dashes: Vec<str> = []
+    for w in widths { dashes.push(std.text.repeat("─", w)) }
+    let rule = one_span(std.text.join(dashes, "─┼─"), .Faint)
+    let out: Vec<StyledLine> = []
+    let rows = t.cells.len() / n
+    for r in 0..rows {
+        let columns: Vec<Vec<StyledLine>> = []
+        let height: u64 = 1
+        for c in 0..n {
+            let lines = fold_lines([t.cells[r * n + c].clone()], widths[c], method)
+            height = std.num.max<u64>(height, lines.len())
+            columns.push(move lines)
+        }
+        for k in 0..height {
+            let spans: Vec<TextSpan> = []
+            for c in 0..n {
+                if c > 0 { spans.push(TextSpan { text: " │ ", tint: .Faint }) }
+                let cell = if k < columns[c].len() { columns[c][k].clone() } else { StyledLine { spans: [] } }
+                let pad = widths[c].saturating_sub(cell_cols(cell, method))
+                let left = match t.aligns[c] {
+                    .Right => pad
+                    .Center => pad / 2
+                    _ => 0
+                }
+                if left > 0 { spans.push(TextSpan { text: std.text.repeat(" ", left) }) }
+                spans.append_move(cell.spans)
+                if pad > left { spans.push(TextSpan { text: std.text.repeat(" ", pad - left) }) }
+            }
+            out.push(StyledLine { spans: move spans })
+        }
+        // Rows of several lines each need something between them.
+        if r == 0 || (broken && r + 1 < rows) { out.push(rule.clone()) }
+    }
+    out
+}
+
+/// Each row as a list of its cells, each after the name of its column.
+priv fn listed_rows(t: CellTable, cols: u64, method: ui.tokens.WidthMethod) -> Vec<StyledLine> {
+    let n = t.aligns.len()
+    let out: Vec<StyledLine> = []
+    for i in (if t.cells.len() > n { n } else { 0 })..t.cells.len() {
+        if i > n && i % n == 0 { out.push(StyledLine { spans: [] }) }
+        let spans: Vec<TextSpan> = []
+        if i >= n {
+            spans = t.cells[i % n].spans.clone()
+            spans.push(TextSpan { text: ": ", bold: true })
+        }
+        spans.append_move(t.cells[i].spans.clone())
+        for row in move fold_lines([StyledLine { spans: move spans }], cols, method) { out.push(move row) }
+    }
+    out
+}

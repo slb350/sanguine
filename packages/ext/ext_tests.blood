@@ -17,7 +17,10 @@ priv fn command(
 ) -> Option<str> needs { std.sys.Clock, std.tasks.Tasks } {
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
-    h.handle_command(cmd, args, cs.token())
+    match h.handle_command(cmd, args, cs.token()) {
+        .Some(reply) => .Some(reply.text.clone())
+        .None => .None
+    }
 }
 
 test "skill discovery indexes YAML frontmatter lazily with repo > user > external precedence and loads full body on demand" {
@@ -161,7 +164,7 @@ test "crashing extensions isolate fail_open hooks with toast and block fail_clos
         let dec_open = h_open.fire_hook(.ToolCall, "{}", .None)
         assert dec_open == .Continue
         let toasts = h_open.drain_callbacks()
-        let saw_toast = toasts.any({ cb => cb is .Toast { ext: "crashy-open", .. } })
+        let saw_toast = toasts.any({ cb => cb is .Toast { ext: "crashy-open", level: .Error, .. } })
         assert saw_toast
         sanguine.ext.ExtensionHost.shutdown(move h_open)
 

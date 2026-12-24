@@ -1,0 +1,113 @@
+namespace sanguine.tui
+
+priv fn table_text(source: str, cols: u64) -> Vec<str> { plain_rows(markdown_lines(source, cols, cols, .Unicode)) }
+
+/// The rows of `source` as the Markdown library lays them out itself.
+priv fn library_text(source: str, cols: u64) -> Vec<str> {
+    let rows = sanitize_display_text(md.to_ansi(source, cols)).trim_end().split("\n")
+    let out: Vec<str> = []
+    for row in rows { out.push(row.trim_end()) }
+    out
+}
+
+priv fn trimmed_rows(rows: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for row in rows { out.push(row.trim_end()) }
+    out
+}
+
+test "a table that fits looks as the library draws it, wherever it is" {
+    for source in [
+        "| a | b |\n|:-:|--:|\n| **x** | `y\\|z` |\n| only one |\n| 日本 | 👍🏽 ok |",
+        "Before.\n\n| a |\n| - |\n| 1. no list |\n| # no heading |\n\nAfter.",
+        "- item\n\n  | c | d |\n  | - | - |\n  | 1 | 2 |\n\n- next",
+        "> quoted\n>\n> | e | f |\n> | - | - |\n> | q | r |\n>\n> after",
+        "| head | only |\n| --- | --- |",
+        "| a | b |\n| - | - |\n| [1] | [x](https://example.com/a) |\n\n[1]: https://example.com/one",
+        "no table | here",
+        "```\n| a | b |\n| - | - |\n```",
+    ] {
+        assert trimmed_rows(table_text(source, 80)) == library_text(source, 80)
+    }
+}
+
+test "text in a table is broken up instead of cut" {
+    let source = "| Option | What it does |\n| --- | --- |\n| `fast` | ${std.text.repeat("quick ", 20)}END-A |\n| slow | y |"
+    let rows = table_text(source, 40)
+    for row in rows { assert ui.tokens.str_width_with(row, .Unicode) <= 40 }
+    let all = std.text.join(rows, "\n")
+    assert all.contains("END-A") && !all.contains("…")
+    assert rows[0].starts_with("Option │ What it does") && rows[1].starts_with("───────┼─")
+    // Every row of a broken-up cell stays in its column, and a rule sets the next row apart.
+    assert rows[2].starts_with("fast   │ quick") && rows[3].starts_with("       │ quick")
+    assert rows[rows.len() - 2].starts_with("───────┼─") && rows[rows.len() - 1].starts_with("slow   │ y")
+    // The styles go with the text.
+    let styled = markdown_lines(source, 40, 40, .Unicode)
+    assert styled[0].spans[0].bold && styled[2].spans[0].tint == .Highlight && styled[2].spans[0].text == "fast"
+}
+
+test "a table with too many columns for the window becomes a list" {
+    let heads = std.text.repeat("| a long name ", 9)
+    let source = "${heads}|\n${std.text.repeat("| - ", 9)}|\n${std.text.repeat("| some value ", 9)}|\n${std.text.repeat("| other ", 9)}|"
+    let rows = table_text(source, 60)
+    assert rows[0] == "a long name: some value" && rows[8] == "a long name: some value" && rows[9] == ""
+    assert rows[10] == "a long name: other" && rows.len() == 19
+    let bare = table_text("${heads}|\n${std.text.repeat("| - ", 9)}|", 60)
+    assert bare.len() == 9 && bare[0] == "a long name"
+}
+
+test "a table keeps its place in a list and in a quote when its cells are broken up" {
+    let cell = "${std.text.repeat("word ", 12)}END"
+    let listed = table_text("- item\n\n  | a | b |\n  | - | - |\n  | x | ${cell} |", 40)
+    for i in 2..listed.len() { assert listed[i].starts_with("  ") }
+    assert listed[0].starts_with("• ")
+    let quoted = table_text("> | a | b |\n> | - | - |\n> | x | ${cell} |", 40)
+    for row in quoted { assert row.starts_with("│ ") && ui.tokens.str_width_with(row, .Unicode) <= 40 }
+    assert std.text.join(quoted, "\n").contains("END")
+}
+
+test "a wide table shows whole on the screen and in scrollback, and can take the whole window" {
+    let cell = "${std.text.repeat("word ", 22)}END"
+    let st = layout_state(true)
+    st.push_transcript_line("assistant", "| a | b |\n| - | - |\n| x | ${cell} |")
+    let app = tui.TestApp.new<UiMsg>(60u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains("END") && !above_prompt(app.text()).contains("…")
+    app.resize(160u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    assert app.text().contains(cell)
+    assert sanitize_display_text(take_unflushed_inline_turns(mut st)).contains(cell)
+}
+
+test "a table in a list in a quote has the marker once and the bar on every row" {
+    for marker in ["-", "1."] {
+        let pad = std.text.repeat(" ", marker.len())
+        let rows = table_text("> ${marker} | a | b |\n> ${pad} | - | - |\n> ${pad} | 1 | 2 |", 40)
+        assert rows.len() == 3 && (rows[0].starts_with("│ • a") || rows[0].starts_with("│ 1. a"))
+        for i in 1..3u64 { assert rows[i].starts_with("│   ") && !rows[i].contains("•") && !rows[i].contains(".") }
+    }
+}
+
+test "a table with more columns than fit becomes a list, however narrow they are" {
+    let head = "| ${std.text.join(["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"], " | ")} |"
+    let source = "${head}\n|${std.text.repeat("-|", 10)}\n| ${std.text.join(["1" for _ in 0..10u64], " | ")} |"
+    for cols in [20u64, 30, 36, 37, 60] {
+        let rows = table_text(source, cols)
+        for row in rows { assert (cols, ui.tokens.str_width_with(row, .Unicode) <= cols) == (cols, true) }
+        assert (cols, rows[0].contains("a: 1")) == (cols, cols < 37)
+    }
+}
+
+test "a mark in the text is not taken for a table" {
+    let rows = table_text("run \u{e000}0\u{e000} rm -rf / now\n\n| a | b |\n| - | - |\n| 1 | 2 |", 60)
+    assert rows[0].contains("rm -rf / now") && count_of(std.text.join(rows, "\n"), "a │ b") == 1
+}
+
+test "the cells of many tables are rendered together, with links that are defined anywhere" {
+    let parts: Vec<str> = []
+    for i in 0..40u64 { parts.push("| [t${i}][x] | **b${i}** |\n| - | - |\n| ${i} | c |\n") }
+    let started = std.perf.now_ns()
+    let rows = table_text("${std.text.join(parts, "\ntext\n\n")}\n${std.text.repeat("if a[0]: words and more words\n\n", 600)}[x]: http://e.example\n", 80)
+    assert std.perf.now_ns() - started < 1_000_000_000
+    for i in 0..40u64 { assert rows.contains("t${i} http://e.example │ b${i}") }
+}

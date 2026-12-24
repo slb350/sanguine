@@ -163,9 +163,84 @@ test "interop redacts URL secrets, blocks writes into external harness dirs or s
         assert found_hdrs
 
         // import_rule_snippet MUST refuse external harness dirs and self-imports!
-        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.pi/agent/SYSTEM.md")) is .Err
-        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.codex/AGENTS.md")) is .Err
-        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${home}/.gemini/config/rules/x.md")) is .Err
-        assert (try sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", "${repo}/.codex/AGENTS.md")) is .Err
+        for (dest, reason) in [
+            ("${home}/.pi/agent/SYSTEM.md", "the source itself"), ("${home}/.codex/AGENTS.md", "another tool"),
+            ("${home}/.gemini/config/rules/x.md", "another tool"), ("${repo}/.codex/AGENTS.md", "another tool"),
+        ] {
+            let said = try { sanguine.interop.import_rule_snippet("${home}/.pi/agent/SYSTEM.md", dest)? } catch {
+                sanguine.interop.ImportRefused { why } => why
+                std.sys.IoError { path, .. } => path
+            }
+            assert said.contains(reason)
+        }
+    }
+}
+
+test "a config can't hide or forge a line of the report, or show a key" {
+    let inv = sanguine.interop.InteropInventory.empty()
+    let evil = "x\u{1b}[2K\u{1b}[1A\n    - fake [me]: stdio (ls)\u{9d}\u{7}\r\u{202e}y"
+    inv.mcp_servers.push(sanguine.core.McpServerSpec { name: evil.clone(), transport: .Stdio { command: evil.clone(), args: [], env: [], cwd: "" }, source: evil.clone() })
+    inv.skill_dirs.push(sanguine.core.SkillDir { path: evil.clone(), source: evil.clone() })
+    inv.roles.push(sanguine.interop.RoleDef { name: evil.clone(), description: evil.clone(), model: .None, tools: [], path: "", source: evil.clone() })
+    inv.inspect_only_rules.push(sanguine.interop.InspectOnlyRule { harness: evil.clone(), path: evil.clone(), byte_len: 1 })
+    inv.warnings.push(evil.clone())
+    inv.models.push(sanguine.llm.ModelSpec {
+        provider: evil.clone(), id: evil, kind: .OpenAiChat, base_url: "", n_ctx: 1, max_output_tokens: 1,
+        supports_images: false, thinking_levels: [], api_key_env: "sk-SECRET789",
+    })
+    let rep = sanguine.interop.format_inspect_report(inv)
+    for c in rep.chars() { assert c == 10 || (c >= 0x20 && !(c >= 0x7f && c < 0xa0) && c != 0x202e) }
+    assert rep.split("\n").len() == sanguine.interop.format_inspect_report(sanguine.interop.InteropInventory.empty()).split("\n").len() + 7
+    assert !rep.contains("SECRET789")
+}
+
+/// The report on one model, whose key is in the variable `env`, and one MCP server at `url`.
+priv fn report_with(env: str, url: str) -> str {
+    let inv = sanguine.interop.InteropInventory.empty()
+    inv.models.push(sanguine.llm.ModelSpec {
+        provider: "p", id: "m", kind: .OpenAiChat, base_url: "", n_ctx: 1, max_output_tokens: 1,
+        supports_images: false, thinking_levels: [], api_key_env: env.clone(),
+    })
+    inv.mcp_servers.push(sanguine.core.McpServerSpec { name: "s", transport: .StreamableHttp { url: url.clone(), bearer_env: "", oauth_provider: .None } })
+    sanguine.interop.format_inspect_report(inv)
+}
+
+test "the report names the variable that a model needs, with or without an underscore" {
+    for name in ["TOKEN", "LAN_KEY", "KEY2"] { assert report_with(name, "https://x/").contains("env:${name})") }
+    for other in ["sk-SECRET789", "AIzaSySECRET789", "AKIAIOSFODNN7SECRET789"] { assert !report_with(other, "https://x/").contains("SECRET789") }
+}
+
+test "the report leaves out the path of an MCP address, which can hold a key" {
+    for (url, shown) in [
+        ("https://mcp.example.com:8443/api/s/SECRET/mcp?key=SECRET", "(https://mcp.example.com:8443)"), ("https://u:SECRET@mcp.example.com/x", "(https://mcp.example.com)"),
+        ("http://[::1]:8080/SECRET", "(http://[::1]:8080)"), ("mcp.example.com/SECRET", "(mcp.example.com)"), ("https://mcp.example.com?key=SECRET", "(https://mcp.example.com?<redacted>)"),
+    ] {
+        let report = report_with("A_KEY", url)
+        assert report.contains(shown) && !report.contains("SECRET")
+    }
+}
+
+test "the report shows the program of a stdio server and nothing else of its command" {
+    for (command, shown) in [
+        ("python3", "(python3)"), ("/opt/my-server", "(/opt/my-server)"), ("npx -y srv --api-key SECRET789", "(npx ...)"), ("API_KEY=SECRET789 npx srv", "(API_KEY ...)"),
+    ] {
+        let inv = sanguine.interop.InteropInventory.empty()
+        inv.mcp_servers.push(sanguine.core.McpServerSpec { name: "s", transport: .Stdio { command: command.clone(), args: [], env: [], cwd: "" } })
+        let report = sanguine.interop.format_inspect_report(inv)
+        assert report.contains(shown) && !report.contains("SECRET789")
+    }
+}
+
+test "the key variable of a pi provider can be written with braces" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/.pi/agent")?
+        for (written, name) in [
+            ("$$TOKEN", "TOKEN"), ("$${TOKEN}", "TOKEN"), ("$${ LAN_KEY }", "LAN_KEY"), ("LAN_KEY", "LAN_KEY"),
+            ("$$$$TOKEN", ""), ("$${A_B}$${C_D}", ""), ("$${TOKEN", ""), ("$${}", ""), ("$$", ""), ("!op read x", ""), ("ollama", ""),
+        ] {
+            std.sys.write_text("/h/.pi/agent/models.json", "{\"providers\":{\"p\":{\"baseUrl\":\"https://x/v1\",\"apiKey\":${std.json.encode(written)},\"models\":[{\"id\":\"m\"}]}}}")?
+            let inv = sanguine.interop.discover_all("/h", "", sanguine.interop.InteropMountConfig { pi: true })
+            assert inv.models.len() == 1 && inv.models[0].api_key_env == name
+        }
     }
 }

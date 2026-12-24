@@ -41,7 +41,7 @@ Modern AI coding agent harnesses spend most of their time juggling concurrent st
   - `sdd` — Spec-Driven Development + software-factory mode (multi-process orchestration lands in Milestone 4)
   - `manual` — interactive confirmation gate before mutating tools (`write`, `edit`, `bash`, MCP tools), enforceable immediately mid-turn via `/mode manual`, with **command/script SHA-256 scoped `bash` session approvals**
 - **Multimodal & parallel core tools:** Up to 16 concurrent parallel-safe tool calls per wave with barrier ordering; prefix-free `read` (raw text ranges + PNG/JPEG/WebP base64 image attachment), `read_artifact` (paged text & image artifact reload), `recall_session`, `write` & `edit` (atomic, preserving symlinks, modes, and CRLF line endings, powered by Blood's `pkg/diff`), `bash` (secret-stripped `pkg/pty` with `PAGER=cat`, idle-stall timeout, post-hook `>32 KiB` artifact spilling, and `SIGTERM -> SIGKILL` process-group `Esc` kill), `grep` (`.gitignore`-aware `pkg/regex` + `pkg/walk` with `CancelToken`), and `find`.
-- **Tree-structured `.jsonl` sessions & Inline-first TUI:** Project-scoped branchable session history (`--continue` / `--session ID`) with byte-level UTF-8 crash recovery, `/tree`, `/context`, `/compact`, `/rewind`, `/paste`, `/clear-images`, `/model`, `/mode`, `/reload`, `/skill:<name>`, `/interop`, `/quit`, overlapping parallel-tool indicator, inline scrollback flushing, and `Ctrl+F` real `alt_screen` fullscreen.
+- **Tree-structured `.jsonl` sessions & Inline-first TUI:** Project-scoped branchable session history (`--continue` / `--session ID`) with byte-level UTF-8 crash recovery, `/tree`, `/context`, `/compact`, `/rewind`, `/paste`, `/clear-images`, `/model`, `/mode`, `/theme`, `/reload`, `/skill:<name>`, `/interop`, `/fullscreen`, `/help`, `/quit`, overlapping parallel-tool indicator, inline scrollback flushing, and `Ctrl+F` real `alt_screen` fullscreen.
 
 ## Roadmap
 
@@ -74,10 +74,35 @@ export ANTHROPIC_API_KEY=...        # or OPENAI_API_KEY / GEMINI_API_KEY / OPENR
 ./target/sanguine                   # inline interactive TUI (auto mode)
 ./target/sanguine --mode manual     # explicit approval before mutating tools
 ./target/sanguine --mode sdd        # spec-driven development mode
-./target/sanguine -p "inspect README.md"
+./target/sanguine -p "inspect README.md"   # one prompt; exits with 1 if it fails, is refused or gets nothing done, and with 2 if it can't start
 ./target/sanguine models list
 ./target/sanguine models refresh    # refresh OpenRouter + local OpenAI-compatible servers
 ```
+
+## Theme
+
+![Sanguine in the crimson, crimson-light and neutral presets](docs/images/themes.png)
+
+Set a preset, and any color you want different from it, in `~/.sanguine/config.toml`:
+
+```toml
+[theme]
+preset = "auto"        # auto, crimson, crimson-light or neutral
+accent = "#ff3355"     # #rrggbb or #rgb
+```
+
+`auto` is crimson on a dark terminal and crimson-light on a light one. `/theme crimson-light` switches for the current run.
+
+| Key | Colors |
+| --- | --- |
+| `background` | fullscreen, and inline if you set it, if the preset does not suit the terminal, or if the terminal does not say what its background is |
+| `surface`, `selected` | your messages, the prompt and approval questions; the chosen row in a picker |
+| `text`, `muted`, `faint` | replies (inline scrollback keeps the terminal's text color unless you set `text`); tool output and status; hints |
+| `accent`, `highlight` | headings, bullets and the prompt's bar in auto mode; inline code, links, tool names and the bar in sdd mode |
+| `success`, `warning`, `error` | finished tools and added lines; warnings, approvals and the bar in manual mode; failures and removed lines |
+| `border` | rules under panel titles |
+
+Terminals with 256 colors get the nearest match. With 16 colors or fewer, Sanguine uses the terminal's own palette and ignores the colors set here.
 
 ## Workspace Architecture
 

@@ -78,6 +78,8 @@ priv struct ToolRequest {
     priv name: str
     priv args_json: str
     priv problem: Option<str>
+    /// Whether a hook put `args_json` in place of what the model wrote.
+    priv rewritten: bool = false
 }
 
 /// Everything one response has produced so far, with blocks in the order they were streamed.
@@ -92,8 +94,9 @@ priv struct StepDraft {
 
 priv enum StepResult {
     Finished { blocks: Vec<sanguine.core.ContentBlock>, tool_requests: Vec<ToolRequest>, stop_reason: sanguine.core.StopReason }
-    Cancelled
-    Failed { message: str, overflow: bool = false }
+    /// `said` is the text that came before the reply broke off.
+    Cancelled { said: Vec<sanguine.core.ContentBlock> = [] }
+    Failed { message: str, overflow: bool = false, said: Vec<sanguine.core.ContentBlock> = [] }
 }
 
 priv fn push_draft(mut d: StepDraft, kind: DraftKind, id: str, name: str, body: str) {
@@ -119,8 +122,10 @@ priv fn apply_stream_event(
     match move ev {
         .TextDelta { text } => {
             let i = open_draft(mut d, .Text)
+            // Another text block of the same reply is set apart, as in `Message.text`.
+            let gap = d.blocks[i].body.is_empty() && !text.is_empty() && d.blocks[0..i].any({ b => b.kind == .Text && !(b.body.to_str() ?? "").trim().is_empty() })
             d.blocks[i].body.push_str(text)
-            emit(out_events, .TextDelta { text })
+            emit(out_events, .TextDelta { text: if gap { "\n\n${text}" } else { text } })
         }
         .ThinkingDelta { text } => {
             let i = open_draft(mut d, .Thinking)
@@ -167,24 +172,32 @@ priv fn apply_stream_event(
 /// Turns streamed arguments into a runnable request, or one that explains why it can't run.
 priv fn tool_request(id: str, name: str, raw_args: str, cut_off: bool) -> ToolRequest {
     let raw = raw_args.trim()
-    let parsed = try std.json.Value.parse(raw)
-    let is_object = match parsed {
-        .Ok(v) => v.is_object()
-        .Err(_) => raw.is_empty() && !cut_off
-    }
-    let problem: Option<str> = if is_object {
-        .None
-    } else if cut_off {
-        .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")
-    } else {
-        .Some("`$name` was not run: its arguments were not a JSON object.")
+    let problem: Option<str> = match (try std.json.Value.parse(raw)) {
+        // JSON readers differ in which of two values they take, so a guard extension could pass one while the tool runs the other.
+        .Ok(v) if v.is_object() => match sanguine.core.repeated_key(v) {
+            .Some(key) => .Some("`$name` was not run: its arguments give `$key` twice (capitals make no difference). Send the call again with every key once.")
+            .None => .None
+        }
+        _ if cut_off => .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")
+        _ if raw.is_empty() => .None
+        _ => .Some("`$name` was not run: its arguments were not a JSON object.")
     }
     ToolRequest {
         id: id.clone(),
         name: name.clone(),
-        args_json: if is_object && !raw.is_empty() { raw.clone() } else { "{}" },
+        args_json: if problem is .None && !raw.is_empty() { raw.clone() } else { "{}" },
         problem,
     }
+}
+
+/// The text of a reply that broke off. Its reasoning and calls are left out: they are not complete, and providers refuse them.
+priv fn said_so_far(d: StepDraft) -> Vec<sanguine.core.ContentBlock> {
+    let out: Vec<sanguine.core.ContentBlock> = []
+    for b in d.blocks {
+        let text = b.body.to_str() ?? ""
+        if b.kind is .Text && !text.trim().is_empty() { out.push(.Text { text }) }
+    }
+    out
 }
 
 priv fn finish_step(move d: StepDraft, provider: str) -> StepResult {
@@ -221,19 +234,24 @@ priv fn finish_step(move d: StepDraft, provider: str) -> StepResult {
     .Finished { blocks: move blocks, tool_requests: move tool_requests, stop_reason }
 }
 
+/// Sends the model the session as it is after the last hook that runs before a request, with the steers that came in up to then.
 priv fn run_model_step(
-    sess: AgentSession,
-    req: sanguine.llm.ChatRequest,
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    mut pending: std.VecDeque<QueuedPrompt>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
 ) -> StepResult needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
     sanguine.core.HookBus,
+    std.sys.Fs,
     std.sys.Random,
     std.sys.Clock,
     std.tasks.Tasks,
 } {
+    // Neither hook is to hear of a request that is not made.
+    if cancel.is_cancelled() { return .Cancelled {} }
     let selector = sess.pinned_selector()
     let pre = sanguine.core.HookBus.fire(.PreRequest, "{\"model\":${std.json.encode(selector)}}", .Some(cancel))
     // PostRequest ALWAYS fires once PreRequest was invoked, including on deny, error, or cancel.
@@ -241,11 +259,19 @@ priv fn run_model_step(
 
     // First, because a guard that was cut off denies the request.
     if cancel.is_cancelled() {
-        return .Cancelled
+        return .Cancelled {}
     }
     if pre is .Deny { reason } {
         return .Failed { message: "pre_request denied: $reason" }
     }
+
+    drain_hook_signals(mut sess, inbox, out_events, cancel)
+    // What is in the inbox after a cancel was typed since, and is not for this turn.
+    if cancel.is_cancelled() { return .Cancelled {} }
+    take_steers(mut sess, inbox, mut pending, out_events)
+    let (req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+    sess.last_budget = budget
+    emit_budget(out_events, budget)
 
     // The images are in the encoded request now. Let go of them before the reply streams in.
     let sreq = {
@@ -264,26 +290,26 @@ priv fn run_model_step(
         sreq,
         kind,
         cancel,
-        { notice => emit(out_events, .StatusNotice { text: redact_secret(notice, sess.api_key) }) },
+        { notice => emit(out_events, .StatusNotice { text: redact_secret(notice, sess.api_key), level: .Warning }) },
         { ev => apply_stream_event(mut draft, ev.clone(), out_events) },
     )
     match outcome {
-        .Cancelled => return .Cancelled
+        .Cancelled => return .Cancelled { said: said_so_far(draft) }
         .Failed { message, transport_err, sse_error_code } => {
             let http_ov = match transport_err {
                 .Some(te) => sanguine.llm.is_context_overflow(te)
                 .None => false
             }
             let overflow = http_ov || sanguine.llm.is_context_overflow_error(sse_error_code ?? "", message)
-            return .Failed { message: redact_secret(message, sess.api_key), overflow }
+            return .Failed { message: redact_secret(message, sess.api_key), overflow, said: said_so_far(draft) }
         }
         .Completed => {}
     }
     if draft.err_msg is .Some(em) {
-        return .Failed { message: redact_secret(em, sess.api_key) }
+        return .Failed { message: redact_secret(em, sess.api_key), said: said_so_far(draft) }
     }
     if !draft.saw_done {
-        return .Failed { message: "incomplete response stream (EOF before terminal event)" }
+        return .Failed { message: "incomplete response stream (EOF before terminal event)", said: said_so_far(draft) }
     }
     finish_step(move draft, sess.model_spec.provider)
 }

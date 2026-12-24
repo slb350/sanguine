@@ -26,59 +26,57 @@ pub fn build_checkpoint_rows(sess: sanguine.agent.AgentSession) -> Vec<Checkpoin
     rows
 }
 
-/// Rebuilds visible transcript items from `sess.active_branch()`, including user image chips.
+/// Adds the calls that never got a result, with what the model is told about them.
+priv fn push_interrupted(mut out: Vec<TranscriptItem>, mut open: Vec<(str, ToolTitle)>) {
+    for (_, title) in std.mem.take(mut open) {
+        out.push(TranscriptItem { role: "tool", body: sanguine.agent.CALL_INTERRUPTED, tool: .Some(ToolTitle { failed: true, ..title.clone() }) })
+    }
+}
+
+/// The transcript of the branch that is open, as it was shown when it happened.
 pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<TranscriptItem> {
     let out: Vec<TranscriptItem> = []
+    // The calls that have no result yet.
+    let open: Vec<(str, ToolTitle)> = []
     for e in sess.active_branch() {
-        if e.kind is .Message { msg } {
-            let role_s = match msg.role {
-                .User => "user"
-                .Assistant => "assistant"
-                .Tool => "tool"
-                .System => "system"
-            }
-            let txt = msg.first_text()
-            if msg.role == .User {
-                let imgs: Vec<sanguine.core.ContentBlock> = []
-                for b in msg.blocks {
-                    if b is .Image { .. } { imgs.push(b.clone()) }
+        let .Message { msg } = e.kind else { continue }
+        if msg.role != .Tool { push_interrupted(mut out, mut open) }
+        let images: Vec<sanguine.core.ContentBlock> = []
+        let calls: Vec<(str, ToolTitle)> = []
+        for b in msg.blocks {
+            match b {
+                .Image { .. } => images.push(b.clone())
+                .ToolUse { id, name, args_json } => {
+                    let (ran, args) = sanguine.core.resolve_call(name, args_json)
+                    calls.push((id.clone(), ToolTitle { name: ran, detail: tool_detail(ran, args) }))
                 }
-                let shown = format_prompt_transcript(txt, imgs.view_of())
-                if !shown.is_empty() {
-                    out.push(TranscriptItem { role: role_s, body: sanitize_display_text(shown) })
+                .ToolResult { tool_use_id, content, is_error, diff, ran_args } => {
+                    let shown = sanguine.core.tool_display(content.view_of())
+                    let title = ToolTitle { name: "tool" }
+                    for i in 0..open.len() {
+                        if open[i].0 == tool_use_id {
+                            title = open[i].1.clone()
+                            if (try open.remove(i)) is .Err(_) {}
+                            break
+                        }
+                    }
+                    if ran_args is .Some(args) { title.detail = tool_detail(title.name, args) }
+                    title.failed = is_error
+                    title.note = shown.note
+                    out.push(TranscriptItem { role: "tool", body: diff.clone() ?? shown.text, tool: .Some(title) })
                 }
-            } else if !txt.is_empty() {
-                out.push(TranscriptItem { role: role_s, body: sanitize_display_text(txt) })
+                _ => {}
             }
         }
+        let shown = format_prompt_transcript(msg.text(), images.view_of())
+        if !shown.is_empty() { out.push(TranscriptItem { role: msg.role.label(), body: shown }) }
+        open.append_move(move calls)
     }
+    push_interrupted(mut out, mut open)
     out
 }
 
-/// Extracts unique file paths referenced in unified diff headers (`--- a/<p>` / `+++ b/<p>`).
-pub fn extract_diff_paths(diff_text: str) -> Vec<str> {
-    let seen: Set<str> = Set.new()
-    let out: Vec<str> = []
-    for raw_line in diff_text.split("\n") {
-        let line = raw_line.trim()
-        let cand: Option<str> = if line.starts_with("--- a/") {
-            .Some(line[6..line.len()].clone())
-        } else if line.starts_with("+++ b/") {
-            .Some(line[6..line.len()].clone())
-        } else {
-            .None
-        }
-        if cand is .Some(path) && !path.is_empty() && path != "/dev/null" {
-            if seen.insert(path.clone()) {
-                out.push(path)
-            }
-        }
-    }
-    out
-}
-
-/// Returns the first user message's `(text, images)` strictly after `before_id` on `branch` (the
-/// turn's original prompt — stopping even on image-only prompts so a mid-turn steer is never grabbed).
+/// What the user wrote after `before_id` and before the model's next reply, as `(text, images)`. That is all that a turn began with. Later steers and prompts from extensions stay out.
 priv fn find_turn_prompt_after(
     branch: [sanguine.core.SessionEntry],
     before_id: str,
@@ -95,24 +93,21 @@ priv fn find_turn_prompt_after(
         }
         found
     }
+    let texts: Vec<str> = []
+    let imgs: Vec<sanguine.core.ContentBlock> = []
     for i in start_idx..branch.len() {
-        if branch[i].kind is .Message { msg } && msg.role == .User {
-            let txt = msg.first_text()
-            let imgs: Vec<sanguine.core.ContentBlock> = []
-            for b in msg.blocks {
-                if b is .Image { .. } { imgs.push(b.clone()) }
-            }
-            if !txt.is_empty() || !imgs.is_empty() {
-                return .Some((txt, move imgs))
+        let .Message { msg } = branch[i].kind else { continue }
+        if msg.role == .Assistant { break }
+        if msg.role != .User || msg.automatic { continue }
+        for b in msg.blocks {
+            match b {
+                .Text { text } => texts.push(text.clone())
+                .Image { .. } => imgs.push(b.clone())
+                _ => {}
             }
         }
     }
-    .None
-}
-
-priv fn short_oid_label(oid: str) -> str {
-    let cut = oid.floor_char_boundary(12u64)
-    oid[0..cut].clone()
+    if texts.is_empty() && imgs.is_empty() { .None } else { .Some((std.text.join(texts, "\n\n"), move imgs)) }
 }
 
 priv fn scope_label(scope: sanguine.core.RewindScope) -> str {
@@ -258,7 +253,7 @@ pub fn WorkerCtx.execute_rewind(
             }
             let _ = s.replay_mode_from_branch()
         } else {
-            let short = short_oid_label(prep.target_oid)
+            let short = sanguine.core.short_checkpoint_id(prep.target_oid)
             let files_desc = if restored_files.is_empty() {
                 "no files differed from checkpoint"
             } else {
@@ -274,7 +269,7 @@ pub fn WorkerCtx.execute_rewind(
             let undo_id = s.tree.append(s.active_leaf.clone(), ts, .Checkpoint {
                 oid: safety_oid.clone(),
                 before_id: undo_before,
-                note: "pre-rewind safety snapshot (undo ${short_oid_label(prep.target_oid)})",
+                note: "pre-rewind safety snapshot (undo ${sanguine.core.short_checkpoint_id(prep.target_oid)})",
             })
             s.active_leaf = .Some(undo_id)
         }
@@ -287,22 +282,14 @@ pub fn WorkerCtx.execute_rewind(
             return RewindCommitResult.Failed { message: err_warn }
         }
 
-        let (_, bud) = sanguine.agent.build_request(s.active_branch().view_of(), s.model_spec.n_ctx)
-        s.last_budget = bud
-        let snap = sanguine.core.ContextBudgetSnapshot {
-            n_ctx: bud.n_ctx,
-            system_tokens: bud.system_tokens,
-            tools_tokens: bud.tools_tokens,
-            history_tokens: bud.history_tokens,
-            image_tokens: bud.image_tokens,
-        }
+        let budget = s.measure_context()
         RewindCommitResult.Ok {
             leaf_id: s.active_leaf.clone() ?? "",
             mode: s.mode,
             tree_rows: sanguine.agent.build_tree_rows(s),
             ckpt_rows: build_checkpoint_rows(s),
             transcript: build_branch_transcript(s),
-            budget: snap,
+            budget: budget.snapshot(),
             ext_states: s.extension_states_on_branch(),
         }
     }
@@ -345,7 +332,7 @@ pub fn WorkerCtx.execute_rewind(
             w.tell(.AgentEv { ev: .TreeUpdate { rows: move tree_rows } })
             w.tell(.CheckpointRows { rows: move ckpt_rows })
             w.tell(.AgentEv { ev: .BudgetUpdate { budget, replace_total: true } })
-            w.tell(.StatusNotice { text: "rewound (${scope_label(scope)}) to ${short_oid_label(prep.target_oid)}" })
+            w.tell(.StatusNotice { text: "rewound (${scope_label(scope)}) to ${sanguine.core.short_checkpoint_id(prep.target_oid)}" })
         }
     }
 }

@@ -1,139 +1,334 @@
 namespace sanguine.tui
 
-pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
-    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-        // Status HUD bar (with any extension StatusItem badges appended)
-        let pct = s.budget.percent_used()
-        let mode_lbl = s.mode.label()
-        let view_lbl = if s.fullscreen { "full" } else { "inline" }
-        let busy_lbl = if s.busy { " [streaming]" } else { "" }
-        let ext_status = std.bytes.Bytes.new()
-        for w in s.ext_widgets {
-            if w.slot == .StatusItem {
-                if w.node is .Some(n) {
-                    let s_txt = status_widget_summary(n)
-                    if !s_txt.is_empty() {
-                        ext_status.push_byte(' ')
-                        ext_status.push_str(s_txt)
-                    }
-                }
+/// Rows that are always there: a blank one, the prompt, its status line and the footer.
+priv const CHROME_ROWS: u64 = 4
+priv const NOTICE_ROWS: u64 = 3
+priv const WAITING_ROWS: u64 = 3
+/// The rows of the transcript that an extension's widgets leave alone, unless they are a dialog.
+priv const LEAST_TRANSCRIPT_ROWS: u64 = 4
+/// With fewer rows than this above the prompt, an open panel gets all of them.
+priv const NOTICE_NEEDS_ROWS: u64 = 9
+/// The footer of a narrower window has no hint in it.
+priv const HINT_COLS: u64 = 60
+
+priv fn mode_tint(mode: sanguine.core.ExecutionMode) -> Tint {
+    match mode {
+        .Auto => .Accent
+        .Sdd => .Highlight
+        .Manual => .Warning
+    }
+}
+
+/// `839`, `64k`, `1.2M`.
+priv fn short_count(n: u64) -> str {
+    if n < 1_000 {
+        "${n}"
+    } else if n < 1_000_000 {
+        "${n / 1_000}k"
+    } else {
+        let tenths = n % 1_000_000 / 100_000
+        if tenths == 0 { "${n / 1_000_000}M" } else { "${n / 1_000_000}.${tenths}M" }
+    }
+}
+
+priv fn draw_spans(spans: Vec<TextSpan>, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    v.rich { mut v =>
+        for sp in spans { v.span(sp.text, span_style(th, sp)) }
+    }
+}
+
+priv fn draw_line(line: StyledLine, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    match line.block {
+        .Plain => if line.spans.is_empty() { v.spacer(.Fill, .fixed(1)) } else { draw_spans(line.spans, mut v) }
+        .User => {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.raised }) { mut v =>
+                v.text("┃ ", foreground: th.accent.foreground)
+                draw_spans(line.spans, mut v)
             }
         }
-        let ext_s = ext_status.to_str() ?? ""
-        let left = "sanguine | ${s.pinned_model} | mode:${mode_lbl}${busy_lbl}${ext_s}"
-        let right = "ctx ${pct}% (${s.budget.total_tokens}/${s.budget.n_ctx}) | ${view_lbl}"
-        tui.kit.status_bar(mut v, "hdr", left, right)
-
-        // Overlay, extension Modal widget, or manual approval banner when active
-        if s.overlay != .None || (s.approval is .Some(_)) {
-            draw_overlay(s, mut v)
+        .Selected => {
+            v.row(tui.Box { width: .Fill, height: .fixed(1), background: th.selected }) { mut v => draw_spans(line.spans, mut v) }
         }
-        for w in s.ext_widgets {
-            if w.slot == .Modal {
-                if w.node is .Some(n) {
-                    draw_widget_node(n, w.ext, mut v)
-                }
-            }
-        }
+    }
+}
 
-        // Transcript area: fullscreen shows full scrollable VList history; inline shows ONLY
-        // unflushed active-turn lines so already-flushed scrollback turns are never duplicated.
-        let vis_h = if s.viewport_rows > 2i64 { s.viewport_rows } else { 10i64 }
-        v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
-            let has_live = s.live_text.len() > 0 || s.live_thinking.len() > 0 || !s.active_tools.is_empty() || (s.active_tool is .Some(_))
-            if s.fullscreen {
-                let hist_rows = if has_live {
-                    if vis_h > 6i64 { vis_h - 6i64 } else { 2i64 }
-                } else {
-                    vis_h
-                }
-                let vr = s.vlist.visible_range(hist_rows, 0u64)
-                let end = std.num.min<u64>(vr.end, s.display_lines.len())
-                for i in vr.first..end {
-                    v.text_untrusted(s.display_lines[i])
-                }
+/// What the turn in progress shows below the reply so far: that the model is thinking, and the tools that run.
+priv fn running_lines(s: AppState) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    if s.live_thinking.len() > 0 {
+        out.push(StyledLine { spans: [TextSpan { text: "thinking…", tint: .Faint, italic: true }] })
+    }
+    let names: Vec<str> = []
+    let last: u64 = 0
+    for i in 0..s.running.len() {
+        if s.running[i].finished is .None {
+            names.push(s.running[i].name.clone())
+            last = i
+        }
+    }
+    if names.len() == 1 {
+        let tool = s.running[last]
+        push_tool_title(mut out, TextSpan { text: "• ", tint: .Accent }, tool.name, tool.detail, "", false, s.layout)
+    } else if names.len() > 1 {
+        out.push(StyledLine { spans: [
+            TextSpan { text: "• ", tint: .Accent },
+            TextSpan { text: "running ${names.len()} tools: ${std.text.join(names, ", ")}", tint: .Muted },
+        ] })
+    }
+    out
+}
+
+priv fn draw_slot(s: AppState, slot: sanguine.ext.WidgetSlot, mut v: tui.View<UiMsg>) {
+    for w in s.ext_widgets {
+        if w.slot == slot && w.node is .Some(n) { draw_widget_node(n, w.ext, mut v, !s.refocus_prompt) }
+    }
+}
+
+/// The prompts that wait for the model, one row each.
+priv fn waiting_lines(s: AppState) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    let most = if s.queued.len() > WAITING_ROWS { WAITING_ROWS - 1 } else { s.queued.len() }
+    for i in 0..most {
+        let q = s.queued[i]
+        let label = if q.steer { "steer  " } else { "follow-up  " }
+        let room = prose_cols(s.layout).saturating_sub(label.len())
+        out.push(StyledLine { spans: [
+            TextSpan { text: label, tint: .Highlight },
+            TextSpan { text: ui.tokens.fit_with(one_line(q.shown), room, .Right, s.layout.width_method), tint: .Muted },
+        ] })
+    }
+    if most < s.queued.len() { out.push(one_span("… ${s.queued.len() - most} more waiting", .Faint)) }
+    if s.held_submit is .Some((text, _)) {
+        let label = "waits for its image  "
+        let shown = ui.tokens.fit_with(one_line(text), prose_cols(s.layout).saturating_sub(label.len()), .Right, s.layout.width_method)
+        out.push(StyledLine { spans: [TextSpan { text: label, tint: .Highlight }, TextSpan { text: shown, tint: .Muted }] })
+    }
+    out
+}
+
+/// What the user should know right now, above the prompt. A panel needs the room, so while one is open only the notice shows, on one row.
+priv fn notice_lines(s: AppState, panel_open: bool) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    if !s.status_notice.is_empty() {
+        let tint: Tint = match s.notice_level {
+            .Info => .Muted
+            .Warning => .Warning
+            .Error => .Error
+        }
+        let cols = prose_cols(s.layout)
+        let rows = wrapped(s.status_notice, cols, s.layout.width_method)
+        let most = if panel_open { 1 } else { NOTICE_ROWS }
+        for i in 0..std.num.min<u64>(rows.len(), most) {
+            let cut_off = i + 1 == most && rows.len() > most
+            out.push(one_span(if cut_off { ui.tokens.fit_with("${rows[i]}…", cols, .Right, s.layout.width_method) } else { rows[i].clone() }, tint))
+        }
+    }
+    if panel_open { return out }
+    out.append_move(waiting_lines(s))
+    if !s.pending_images.is_empty() {
+        out.push(one_span(format_pending_image_chips(s.pending_images.view_of()), .Highlight))
+    }
+    out
+}
+
+/// The transcript and what the turn in progress adds to it, as one text. Fullscreen scrolls through all of it. Inline shows the end of what is not in the terminal's scrollback yet.
+priv fn draw_transcript(mut s: AppState, rows: u64, mut v: tui.View<UiMsg>) {
+    // What is about to show needs the rows of this layout first.
+    while s.fullscreen && s.old_items > 0 {
+        let last = s.display_lines.len().saturating_sub(rows)
+        if s.item_rows[s.old_items - 1].end <= std.num.min<u64>(s.scroll_top ?? last, last) { break }
+        lay_out_older(mut s)
+    }
+    let total = s.display_lines.len()
+    let recent: Vec<StyledLine> = []
+    if !s.fullscreen {
+        // The scrollback gets long lines in one piece, but here they have to be broken up.
+        for i in std.num.max<u64>(s.flushed_rows(), total.saturating_sub(rows))..total { recent.push(s.display_lines[i].clone()) }
+        recent = fold_lines(move recent, s.layout.cols, s.layout.width_method)
+    }
+    let past = if s.fullscreen { total } else { recent.len() }
+    let running = running_lines(s)
+    let next = if s.live_thinking.len() == 0 && s.live.rows.is_empty() { "tool" } else { "assistant" }
+    // The blank row that will come before it in the transcript.
+    let gap: u64 = if (next == "assistant" || !running.is_empty()) && sets_apart(s, next) { 1 } else { 0 }
+    let reply_at = past + gap
+    let running_at = reply_at + s.live.rows.len()
+    let end = running_at + running.len()
+    let end_top = end.saturating_sub(rows)
+    let top = if s.fullscreen && s.scroll_top is .Some(t) && t < end_top { t } else { end_top }
+    // Inline always shows the end, and leaves the place in fullscreen as it is.
+    if s.fullscreen {
+        if top == end_top { s.scroll_top = .None }
+        s.view = TranscriptView { top, rows, end_top }
+    }
+    // Inline, the prompt follows the text as it would in a shell.
+    let height: tui.Sizing = if s.fullscreen { .Fill } else { .Hug }
+    v.col(tui.Box { width: .Fill, height, clip: true }) { mut v =>
+        for i in top..std.num.min<u64>(top + rows, end) {
+            if i < total && s.fullscreen {
+                draw_line(s.display_lines[i], mut v)
+            } else if i < past {
+                draw_line(recent[i], mut v)
+            } else if i < reply_at {
+                draw_line(StyledLine { spans: [] }, mut v)
+            } else if i < running_at {
+                draw_line(s.live.rows[i - reply_at], mut v)
             } else {
-                let base = std.num.min<u64>(s.flushed_display_line_count, s.display_lines.len())
-                let active_len = s.display_lines.len() - base
-                let max_rows = if has_live {
-                    if vis_h > 6i64 { (vis_h - 6i64).to_u64() } else { 2u64 }
-                } else {
-                    vis_h.to_u64()
-                }
-                let start = if active_len > max_rows { s.display_lines.len() - max_rows } else { base }
-                for i in start..s.display_lines.len() {
-                    v.text_untrusted(s.display_lines[i])
-                }
-            }
-            if has_live {
-                if s.live_thinking.len() > 0 {
-                    v.text("... thinking ...")
-                }
-                if s.active_tools.len() > 1 {
-                    let names = std.bytes.Bytes.new()
-                    for i in 0..s.active_tools.len() {
-                        if i > 0 { names.push_str(", ") }
-                        names.push_str(s.active_tools[i].1)
-                    }
-                    v.text_untrusted("[running ${s.active_tools.len()} tools: ${names.to_str() ?? ""}]")
-                    for w in s.ext_widgets {
-                        if w.slot == .ToolRenderer {
-                            if w.node is .Some(n) {
-                                draw_widget_node(n, w.ext, mut v)
-                            }
-                        }
-                    }
-                } else if s.active_tool is .Some(tname) {
-                    if s.last_tool_args.is_empty() {
-                        v.text_untrusted("[running tool: ${tname}]")
-                    } else {
-                        v.text_untrusted("[running tool: ${tname} ${s.last_tool_args}]")
-                    }
-                    for w in s.ext_widgets {
-                        if w.slot == .ToolRenderer {
-                            if w.node is .Some(n) {
-                                draw_widget_node(n, w.ext, mut v)
-                            }
-                        }
-                    }
-                }
-                if s.live_text.len() > 0 {
-                    let live = s.live_text.to_str() ?? ""
-                    let lines = render_markdown_lines(live, 96)
-                    let start = if lines.len() > 8 { lines.len() - 8 } else { 0 }
-                    for i in start..lines.len() {
-                        v.text_untrusted(lines[i])
-                    }
-                }
+                draw_line(running[i - running_at], mut v)
             }
         }
+    }
+}
 
-        // Declarative extension widgets (BelowTranscript + AboveInput)
-        for w in s.ext_widgets {
-            if w.slot == .BelowTranscript || w.slot == .AboveInput {
-                if w.node is .Some(n) {
-                    draw_widget_node(n, w.ext, mut v)
-                }
-            }
-        }
+/// Whether a question or another panel is in front.
+priv fn panel_open(s: AppState) -> bool { s.shown_overlay() != .None || s.approval is .Some(_) }
 
-        // Queued steer / follow-up badges & status notices
-        if !s.queued_steers.is_empty() || !s.queued_followups.is_empty() {
-            v.text("queued: ${s.queued_steers.len()} steer, ${s.queued_followups.len()} follow-up")
-        }
-        if !s.status_notice.is_empty() {
-            v.text_untrusted(s.status_notice)
-        }
-        if !s.pending_images.is_empty() {
-            v.text_untrusted(format_pending_image_chips(s.pending_images.view_of()))
-        }
+/// Whether a question is in front.
+priv fn question_open(s: AppState) -> bool { s.overlay == .RepoTrust || s.approval is .Some(_) }
 
-        // Prompt input box
-        let placeholder = if s.busy {
-            "Type to steer (Enter) or follow-up (Alt+Enter), Esc to cancel..."
+priv fn prompt_status(s: AppState) -> Vec<TextSpan> {
+    let model = one_line(s.pinned_model)
+    let cut = model.rfind(":") ?? model.len()
+    let name = model[0..cut]
+    let slash = name.find("/") ?? name.len()
+    let out: Vec<TextSpan> = [TextSpan { text: s.mode.label(), tint: mode_tint(s.mode), bold: true }]
+    // A draft hides the placeholder, and a low window the rest of the question.
+    if question_open(s) && !s.question_readable { out.push(TextSpan { text: "  question, esc for no", tint: .Warning }) }
+    out.push(TextSpan { text: " · ", tint: .Faint })
+    if slash < name.len() {
+        out.push(TextSpan { text: name[slash + 1..name.len()].clone() })
+        out.push(TextSpan { text: " ${name[0..slash]}", tint: .Muted })
+    } else {
+        out.push(TextSpan { text: name.clone() })
+    }
+    if cut < model.len() {
+        out.push(TextSpan { text: " · ", tint: .Faint })
+        out.push(TextSpan { text: model[cut + 1..model.len()].clone(), tint: .Highlight })
+    }
+    // `Esc` closes a panel or declines a question first.
+    if s.busy { out.push(TextSpan { text: if panel_open(s) { "  working" } else { "  working, esc to stop" }, tint: .Accent }) }
+    out
+}
+
+priv fn draw_prompt(mut s: AppState, with_status: bool, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let bar = tint_color(th, mode_tint(s.mode))
+    let placeholder = if question_open(s) {
+        if !s.question_readable {
+            "A question is waiting. Enlarge the window, or press Esc for no"
+        } else if s.overlay == .RepoTrust {
+            "Answer with y or n"
         } else {
-            "Ask Sanguine... (/context /tree /model /mode PgUp/PgDn=scroll Ctrl+F=fullscreen)"
+            "Answer with y, a or n"
         }
-        tui.text_input(mut v, "prompt_input", mut s.input, placeholder)
+    } else if s.busy {
+        "Steer with Enter, follow up with Alt+Enter"
+    } else {
+        "Ask Sanguine… (/help for commands)"
+    }
+    let status = prompt_status(s)
+    // The bar and a column on either side are not for text.
+    let cols = v.width().to_u64().saturating_sub(3)
+    s.input.sync_scroll_with(cols.to_u16(), 1, v.width_method)
+    v.col(tui.Box { width: .Fill, background: th.raised, border: .LeftThick, border_color: bar, padding: .x(1) }) { mut v =>
+        // The runtime paints an input in its own theme unless it is told otherwise.
+        tui.text_input(mut v, "prompt_input", mut s.input, placeholder, foreground: th.text.foreground, placeholder_color: th.faint.foreground)
+        if with_status { draw_spans(status, mut v) }
+    }
+}
+
+priv fn draw_footer(s: AppState, mut v: tui.View<UiMsg>) {
+    let th = v.theme()
+    let pct = s.budget.percent_used()
+    let ctx_tint: Tint = if pct >= s.compaction_tier1_pct {
+        .Error
+    } else if pct >= s.compaction_tier0_pct {
+        .Warning
+    } else {
+        .Muted
+    }
+    let cols = v.width().to_u64()
+    let usage = "${pct}% of ${short_count(s.budget.n_ctx)}"
+    let hint = if cols < HINT_COLS { "" } else if s.fullscreen { "  ctrl+f inline" } else { "  ctrl+f fullscreen" }
+    let right: Vec<TextSpan> = []
+    // Extensions get what the padding, the gap, the use of the context and the hint leave, but no more than half.
+    let room = std.num.min<u64>(cols / 2, cols.saturating_sub(4 + usage.len() + hint.len()))
+    for w in s.ext_widgets {
+        if room > 4 && w.slot == .StatusItem && w.node is .Some(n) && status_widget_span(n) is .Some(item) {
+            item.text = ui.tokens.fit_with(item.text, room - 2, .Right, v.width_method)
+            room -= ui.tokens.str_width_with(item.text, v.width_method) + 2
+            right.push(item)
+            right.push(TextSpan { text: "  " })
+        }
+    }
+    right.push(TextSpan { text: usage, tint: ctx_tint })
+    if !hint.is_empty() { right.push(TextSpan { text: hint, tint: .Faint }) }
+    v.row(tui.Box { width: .Fill, height: .fixed(1), gap: 2, padding: .x(1) }) { mut v =>
+        v.text_untrusted(s.cwd_label, foreground: th.quiet.foreground, attributes: th.quiet.attributes, width: .Fill, cut: .Left)
+        draw_spans(right, mut v)
+    }
+}
+
+/// The extensions' widgets between the transcript and the prompt, that of the running tool first.
+priv fn draw_widgets(s: AppState, mut v: tui.View<UiMsg>) {
+    if !s.running.is_empty() { draw_slot(s, .ToolRenderer, mut v) }
+    draw_slot(s, .Modal, mut v)
+    draw_slot(s, .BelowTranscript, mut v)
+    draw_slot(s, .AboveInput, mut v)
+}
+
+/// The rows `draw_widgets` would take with no limit, found by laying it out on its own.
+priv fn widget_rows(s: AppState, mut v: tui.View<UiMsg>) -> u64 {
+    if !s.ext_widgets.any({ w => w.slot != .StatusItem }) { return 0 }
+    let alone = tui.View.new<UiMsg>(64, v.width(), std.u16.MAX, v.theme())
+    alone.width_method = v.width_method
+    alone.col(tui.Box { width: .Fill }) { mut inner => draw_widgets(s, mut inner) }
+    let laid = tui.engine.Laid.new(64)
+    laid.width_method = v.width_method
+    tui.engine.layout(alone.decl, v.width(), std.u16.MAX, mut laid)
+    laid.content_h[0]
+}
+
+/// Shares out the rows above the prompt so that none of them is pushed off the screen. An open panel takes what it needs first, then come the notices and the extensions' widgets, and the transcript has the rest.
+pub fn draw_frame(mut s: AppState, mut v: tui.View<UiMsg>) {
+    // Measured here because the terminal reports only changes in size, and an inline region is smaller than the terminal.
+    note_terminal(mut s, v.theme(), v.width().to_u64(), v.width_method)
+    let th = resolve_theme(s.active_theme(), s.look, !s.fullscreen)
+    let _ = v.swap_theme(th.clone())
+    s.live.lay_out(s.layout)
+    let panel_open = panel_open(s)
+    // An open panel has the keyboard, so Tab doesn't take it to an extension's button.
+    if v.is_focused(prompt_id()) { s.refocus_prompt = false } else if panel_open { s.refocus_prompt = true }
+    let height = v.height().to_u64()
+    let room = height.saturating_sub(CHROME_ROWS)
+    let notices = notice_lines(s, panel_open)
+    let most = if panel_open && room < NOTICE_NEEDS_ROWS { 0 } else { room }
+    notices = if most == 0 { [] } else { within(move notices, most) }
+    room -= notices.len()
+    let panel = open_panel(s, panel_columns(s.layout.cols), room)
+    s.question_readable = panel is .Some(q) && q.question && !q.unreadable
+    if panel is .Some(p) { room -= panel_rows(p) }
+    let wanted = widget_rows(s, mut v)
+    let kept = if s.has_ext_modal() { 0 } else { LEAST_TRANSCRIPT_ROWS }
+    let widgets = std.num.min<u64>(wanted, room.saturating_sub(kept))
+    let painted: tui.Sizing = if s.fullscreen { .Fill } else { .Hug }
+    // Inline, the rows under the footer stay the terminal's own. The outermost box always fills the canvas, so it has no background.
+    v.col(tui.Box { width: .Fill, height: .Fill }) { mut v =>
+        v.col(tui.Box { width: .Fill, height: painted, background: th.base }) { mut v =>
+            draw_transcript(mut s, room - widgets, mut v)
+            if panel is .Some(p) { draw_panel(p, mut v) }
+            if widgets == wanted {
+                draw_widgets(s, mut v)
+            } else if widgets > 0 {
+                v.col(tui.Box { width: .Fill, height: .fixed((widgets - 1).to_u16()), clip: true }) { mut v => draw_widgets(s, mut v) }
+                draw_line(one_span("… ${count_lines(wanted - widgets + 1, " more")}", .Faint), mut v)
+            }
+            for line in notices { draw_line(line, mut v) }
+            if height >= CHROME_ROWS { v.spacer(.Fill, .fixed(1)) }
+            draw_prompt(mut s, height > 1, mut v)
+            if height > 2 { draw_footer(s, mut v) }
+        }
     }
 }

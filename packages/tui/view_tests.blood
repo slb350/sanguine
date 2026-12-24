@@ -1,0 +1,220 @@
+namespace sanguine.tui
+
+priv fn frame_rows(mut st: AppState, cols: u16, rows: u16) -> Vec<str> { [r.trim_end().clone() for r in frame_text(mut st, cols, rows).split("\n")] }
+
+priv fn page_up(mut st: AppState, times: u64, cols: u16, rows: u16) {
+    let _ = frame_text(mut st, cols, rows)
+    for _ in 0..times {
+        let _ = key(mut st, terminal.KEY_PAGE_UP)
+        let _ = frame_text(mut st, cols, rows)
+    }
+}
+
+test "a view inside a streaming reply stays there when output unfolds and when the window changes" {
+    let st = layout_state(true)
+    for i in 0..5u64 { st.push_item(tool_item("bash", "step-${i}-", std.text.join(["out ${i}.${k}" for k in 0..30u64], "\n"))) }
+    st.busy = true
+    for i in 0..100u64 { st.apply_agent_event(.TextDelta { text: "- item-${i}-end\n" }) }
+    page_up(mut st, 4, 80, 30)
+    let before = frame_rows(mut st, 80, 30)[0].clone()
+    assert before.starts_with("• item-")
+    for _ in 0..2u64 {
+        let _ = key(mut st, 'o', terminal.MOD_CTRL)
+        assert frame_rows(mut st, 80, 30)[0] == before
+    }
+    assert frame_rows(mut st, 79, 30)[0] == before
+}
+
+test "a new width keeps the place inside one long reply" {
+    // The code takes as many rows at any width, and the text after it does not.
+    let code = std.text.join(["line ${i}" for i in 0..80u64], "\n")
+    let words = std.text.join(["w${1000 + i}${if i % 40 == 39 { "\n\n" } else { "" }}" for i in 0..1600u64], " ")
+    let reply = "```\n${code}\n```\n\n${words}"
+    for live in [false, true] {
+        let st = layout_state(true)
+        if live { st.apply_agent_event(.TextDelta { text: reply.clone() }) } else { st.push_transcript_line("assistant", reply) }
+        page_up(mut st, 6, 100, 30)
+        let shown = frame_text(mut st, 100, 30).trim_start()
+        assert shown.starts_with("w1") || shown.starts_with("w2")
+        // A window that is dragged goes through every width in between.
+        for cols in [90u16, 80u16, 70u16, 60u16, 50u16, 61u16, 72u16, 83u16, 94u16, 100u16] { assert frame_text(mut st, cols, 30).trim_start().split("\n")[0].contains(shown.split(" ")[0]) }
+        assert frame_text(mut st, 100, 30).trim_start() == shown
+    }
+}
+
+test "Ctrl+F there and back keeps the place" {
+    let st = layout_state(true)
+    for i in 0..100u64 { st.push_transcript_line("system", "row-${i}-end") }
+    page_up(mut st, 3, 80, 30)
+    let before = row_span(frame_text(mut st, 80, 30))
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    assert row_span(frame_text(mut st, 80, 16)).1 == 99
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    assert row_span(frame_text(mut st, 80, 30)) == before
+}
+
+/// Goes inline as the app does it, with a frame in each of the widths, and back.
+priv fn inline_and_back(mut st: AppState, widths: [u16]) {
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    let _ = format_inline_transition_output(mut st, .FullscreenToInline)
+    for cols in widths { let _ = frame_text(mut st, cols, 16) }
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+}
+
+/// How much comes before `row` in a text where every ten letters say where they are.
+priv fn numbered_before(row: str) -> u64 {
+    let at = (row.find("abc") ?? 0) + 4
+    ((row[at..at + 6].parse_u64() ?? 0) - 100_000) * 10 - at
+}
+
+test "Ctrl+F there and back keeps the place inside a long text, whatever rows it has inline" {
+    let numbered = std.text.join(["${100_000 + i}abcd" for i in 0..900u64], "")
+    for text in [std.text.replace(numbered, "d", " "), numbered.clone(), "```\n${numbered}\n```"] {
+        for live in [false, true] {
+            for pages in 1..4u64 {
+                let st = layout_state(true)
+                st.push_transcript_line("user", "before")
+                if live { st.apply_agent_event(.TextDelta { text: text.clone() }) } else { st.push_transcript_line("assistant", text) }
+                page_up(mut st, pages, 80, 30)
+                let before = frame_rows(mut st, 80, 30)
+                let top = numbered_before(before[0].trim())
+                inline_and_back(mut st, [80u16])
+                assert frame_rows(mut st, 80, 30) == before
+                for cols in [61u16, 118u16, 33u16] {
+                    inline_and_back(mut st, [70u16, cols])
+                    let row = frame_rows(mut st, cols, 30)[0].trim().clone()
+                    assert numbered_before(row) <= top && top < numbered_before(row) + row.len()
+                }
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+                st.end_live_reply()
+                let _ = frame_text(mut st, 70, 16)
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+                assert frame_rows(mut st, 80, 30) == before
+            }
+        }
+    }
+}
+
+test "Ctrl+F there and back shows the same rows, blank ones at the top and what is above the first of them too" {
+    let paragraphs = std.text.join(["paragraph ${i}" for i in 0..60u64], "\n\n")
+    let code = "```\n${std.text.repeat("0123456789", 200)}\n```"
+    for rows in [30u16, 31u16] {
+        for pages in 1..12u64 {
+            let st = layout_state(true)
+            for text in [code.clone(), paragraphs.clone(), code.clone(), "short", paragraphs.clone()] { st.push_transcript_line("assistant", text) }
+            page_up(mut st, pages, 80, rows)
+            let before = frame_rows(mut st, 80, rows)
+            inline_and_back(mut st, [80u16])
+            assert (rows, pages, frame_rows(mut st, 80, rows)) == (rows, pages, before)
+        }
+    }
+}
+
+test "inline lays out nothing that the scrollback has, also when fullscreen was scrolled" {
+    let st = many_calls()
+    page_up(mut st, 40, 80, 30)
+    inline_and_back(mut st, [])
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    let rows = plain_rows(st.display_lines)
+    for cols in [70u16, 50u16] {
+        let _ = frame_text(mut st, cols, 16)
+        assert st.old_items == st.transcript.len() && plain_rows(st.display_lines) == rows
+    }
+}
+
+test "a prompt that is sent comes into view" {
+    for busy in [false, true] {
+        let st = layout_state(true)
+        for i in 0..100u64 { st.push_transcript_line("system", "row-${i}-end") }
+        st.busy = busy
+        page_up(mut st, 3, 80, 30)
+        let _ = submit_input(mut st, "second", false)
+        let text = frame_text(mut st, 80, 30)
+        assert text.contains("second") && text.contains("row-99-end")
+    }
+}
+
+test "once Ctrl+F has shown what came before, nothing says to press it" {
+    let st = layout_state(false)
+    st.open_transcript([TranscriptItem { role: "user", body: "one" }, TranscriptItem { role: "user", body: "two" }], [])
+    assert st.status_notice.contains("Ctrl+F")
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    assert st.status_notice.is_empty()
+    st.notify("something else")
+    let _ = key(mut st, 'f', terminal.MOD_CTRL)
+    assert st.status_notice == "something else"
+}
+
+priv fn many_calls() -> AppState {
+    let st = layout_state(true)
+    for i in 0..200u64 {
+        st.push_transcript_line(if i % 7 == 0 { "user" } else { "assistant" }, "say ${i} ${std.text.repeat("words ", i * 7 % 60)}")
+        st.push_item(tool_item("bash", "step ${i}", std.text.join(["${i}.${k} ${std.text.repeat("abcde ", k * 5 % 23)}" for k in 0..i % 23], "\n")))
+    }
+    st
+}
+
+/// The rows that `st` would have if it had never had another layout.
+priv fn laid_out_at_once(st: AppState, cols: u16, unfolded: bool) -> Vec<str> {
+    let fresh = layout_state(true)
+    fresh.layout = TranscriptLayout { fullscreen: true, unfolded, cols: cols.to_u64() }
+    for item in st.transcript { fresh.push_item(item) }
+    [r.trim().clone() for r in plain_rows(fresh.display_lines)]
+}
+
+test "a new layout is made only for what shows, and the rest gets it on the way up" {
+    for (cols, unfolded) in [(50u16, false), (100u16, true), (80u16, true)] {
+        let st = many_calls()
+        let whole = laid_out_at_once(st, cols, unfolded)
+        let _ = frame_text(mut st, 80, 30)
+        if unfolded { let _ = key(mut st, 'o', terminal.MOD_CTRL) }
+        let _ = frame_text(mut st, cols, 30)
+        assert st.old_items > 300
+        let top = whole.len() - st.view.rows
+        loop {
+            let text = frame_rows(mut st, cols, 30)
+            // Only the frame has the bar beside a prompt.
+            for i in 0..st.view.rows { assert std.text.replace(text[i], "┃", "").trim() == whole[top + i] }
+            if top == 0 { break }
+            let _ = key(mut st, terminal.KEY_PAGE_UP)
+            top = top.saturating_sub(st.view.rows / 2 + 1)
+        }
+        assert st.old_items == 0 && st.view.top == 0 && [r.trim().clone() for r in plain_rows(st.display_lines)] == whole
+    }
+}
+
+test "whatever is done to the layout in the middle of a transcript, the rows that show are right" {
+    let st = many_calls()
+    // Part of it is in the scrollback already.
+    st.flushed_transcript_count = 350
+    let _ = frame_text(mut st, 80, 30)
+    let unfolded = false
+    let seed: u64 = 7
+    for step in 0..60u64 {
+        seed = seed * 1_103_515_245 % 2_147_483_648 + 12_345
+        let cols: u16 = [40u16, 57u16, 80u16, 133u16][seed / 64 % 4]
+        match seed / 1_024 % 6 {
+            0 => {
+                let _ = key(mut st, 'o', terminal.MOD_CTRL)
+                unfolded = !unfolded
+            }
+            1 => {
+                // Inline and back, with a turn that ended there.
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+                let _ = frame_text(mut st, cols, 16)
+                if step % 2 == 0 { let _ = take_unflushed_inline_turns(mut st) }
+                let _ = key(mut st, 'f', terminal.MOD_CTRL)
+            }
+            2 => { let _ = key(mut st, terminal.KEY_PAGE_DOWN) }
+            _ => { let _ = key(mut st, terminal.KEY_PAGE_UP) }
+        }
+        let text = frame_rows(mut st, cols, 30)
+        let shown = [std.text.replace(text[i], "┃", "").trim().clone() for i in 0..st.view.rows]
+        let whole = laid_out_at_once(st, cols, unfolded)
+        let found = false
+        for i in 0..whole.len() - st.view.rows + 1 {
+            if !found && whole[i] == shown[0] && whole.view_of()[i..i + st.view.rows].to_vec() == shown { found = true }
+        }
+        assert found && st.flushed_rows() == st.item_rows[st.flushed_transcript_count - 1].end
+    }
+}

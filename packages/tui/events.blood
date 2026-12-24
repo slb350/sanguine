@@ -5,7 +5,6 @@ pub enum EventOutcome {
     None
     Redraw
     Quit
-    ToggleFullscreen
     CancelTurn
     Reload
     Compact { instructions: str }
@@ -39,7 +38,7 @@ priv fn question_key(st: AppState, code: u32, mods: u8) -> Option<u32> {
     if code == terminal.KEY_ESCAPE {
         return .Some('n')
     }
-    if (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) != 0 || !st.question_takes_letters() {
+    if (mods & ~terminal.MOD_SHIFT) != 0 || !st.question_takes_letters() {
         return .None
     }
     match code {
@@ -50,6 +49,16 @@ priv fn question_key(st: AppState, code: u32, mods: u8) -> Option<u32> {
     }
 }
 
+/// The key that a shortcut goes by: on a layout without Latin letters, what a US keyboard has in its place.
+priv fn shortcut_code(code: u32, own: u32, us_key: Option<u32>, mods: u8) -> u32 {
+    if (mods & terminal.MOD_CTRL) != 0 && (own > 127 || (own == 0 && code > 127)) { us_key ?? code } else { code }
+}
+
+/// Whether a key press is Ctrl and `letter` with no other modifier. Caps Lock makes no difference.
+priv fn is_ctrl(code: u32, mods: u8, letter: u32) -> bool {
+    (mods & tui.engine.KEY_MOD_MASK) == terminal.MOD_CTRL && (code == letter || code == letter - 32)
+}
+
 pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
     match move msg {
         .AgentEv { ev } => {
@@ -57,7 +66,7 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             .Redraw
         }
         .RequestApproval { id, tool_name, args_json } => {
-            s.ask_approval(ApprovalQuestion { id, tool: sanitize_display_text(tool_name), args: sanitize_display_text(args_json) })
+            s.ask_approval(ApprovalQuestion { id, tool: spell_out_line(tool_name), args: spell_out(squeeze_json(args_json)) })
             .Redraw
         }
         .WithdrawApproval { id } => {
@@ -68,14 +77,14 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.busy = true
             .Redraw
         }
-        .WorkerIdle => {
+        .WorkerIdle { upto } => {
+            // Something was sent since, and the worker will say so again once it has dealt with that.
+            if upto < s.asked { return .None }
             s.busy = false
-            s.queued_steers.clear()
-            s.queued_followups.clear()
-            .Redraw
-        }
-        .ReturnPrompt { text, images } => {
-            s.take_back_with_images(text, images.view_of())
+            s.queued.clear()
+            if s.status_notice == CANCELLING { s.notify("cancelled") }
+            s.end_live_reply()
+            s.turn_ended = true
             .Redraw
         }
         .ImageAttached { block } => {
@@ -85,14 +94,16 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.attach_pending_image(move block)
             .Redraw
         }
-        .PasteDone { block, notice } => {
+        .PasteDone { block, notice, level } => {
             if s.pastes_in_flight > 0u64 {
                 s.pastes_in_flight -= 1u64
             }
             match move block {
                 .Some(b) => s.attach_pending_image(move b)
                 .None => if !notice.is_empty() {
-                    s.status_notice = sanitize_display_text(notice)
+                    // Without its image, the prompt that waits is not what the user meant to send.
+                    if std.mem.replace(mut s.held_submit, .None) is .Some((text, _)) { s.take_back_with_images(text, []) }
+                    s.notify(notice, level)
                 }
             }
             .Redraw
@@ -101,8 +112,8 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.apply_widget_update(move update)
             .Redraw
         }
-        .ExtToast { ext, text } => {
-            s.status_notice = "[ext:${sanitize_display_text(ext)}] ${sanitize_display_text(text)}"
+        .ExtToast { ext, text, level } => {
+            s.notify("[ext:${ext}] ${text}", level)
             .Redraw
         }
         .ExtCommands { cmds } => {
@@ -113,12 +124,17 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.interop_report = report
             .Redraw
         }
-        .SystemLine { text } => {
-            s.push_transcript_line("system", text)
+        .SystemLine { text, level } => {
+            let role = match level {
+                .Info => "system"
+                .Warning => "warning"
+                .Error => "error"
+            }
+            s.push_transcript_line(role, text)
             .Redraw
         }
-        .StatusNotice { text } => {
-            s.status_notice = sanitize_display_text(text)
+        .StatusNotice { text, level } => {
+            s.notify(text, level)
             .Redraw
         }
         .ModelUpdated { selector, n_ctx, supports_images } => {
@@ -152,20 +168,21 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         }
         .RewindApplied { scope, transcript, prompt, prompt_images, .. } => {
             s.rewind_saved_prompt = ""
-            s.rewind_saved_images.clear()
             if scope != .FilesOnly {
                 s.replace_transcript(move transcript)
             }
+            let images = prompt_images.clone()
+            images.append_move(std.mem.take(mut s.rewind_saved_images))
             let p_txt = prompt ?? ""
-            if !p_txt.is_empty() || !prompt_images.is_empty() {
-                s.take_back_with_images(p_txt, prompt_images.view_of())
+            if !p_txt.is_empty() || !images.is_empty() {
+                s.take_back_with_images(p_txt, images.view_of())
             }
             .Redraw
         }
         .RewindFailed { message, restore_prompt, restore_images } => {
             s.rewind_saved_prompt = ""
             s.rewind_saved_images.clear()
-            s.status_notice = "rewind failed: ${sanitize_display_text(message)}"
+            s.notify("rewind failed: ${message}", .Error)
             if !restore_prompt.is_empty() || !restore_images.is_empty() {
                 s.take_back_with_images(restore_prompt, restore_images.view_of())
             }
@@ -175,14 +192,15 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.trust_repo_hash = hash
             s.trust_repo_reason = reason
             s.overlay = .RepoTrust
-            s.question_since_ms = s.now_ms
+            s.question_since_ms = .None
             .Redraw
         }
         .ExtWidgetEvent { .. } => {
+            s.refocus_prompt = true
             .Redraw
         }
         .ToggleFullscreen => {
-            s.fullscreen = !s.fullscreen
+            s.switch_screen()
             .Redraw
         }
         .Quit => .Quit
@@ -198,33 +216,38 @@ pub fn handle_terminal_event(
     raw_rx: [u8],
 ) -> EventOutcome {
     match ev {
-        .Resize { rows, .. } => {
-            let r = rows.to_i64()
-            st.viewport_rows = if r > 5i64 { r - 4i64 } else { 4i64 }
-            if rows > 0u32 {
-                let r16 = if rows > 65535u32 { 65535u16 } else { rows.to_u16() }
-                st.last_inline_rows = std.num.max<u16>(1u16, std.num.min<u16>(st.configured_inline_rows, r16))
-            }
-            .Redraw
+        .Resize { .. } => .Redraw
+        .Background { .. } => {
+            // The library draws again only if that changes its theme.
+            let first = !st.look_reported
+            st.look_reported = true
+            if first { .Redraw } else { .None }
         }
         .Paste { span } => {
             let off = span.off.to_u64()
             let end = off + span.len.to_u64()
             if end <= raw_rx.len {
-                let raw_txt = std.text.from_utf8_lossy(raw_rx[off..end])
-                let clean = sanitize_display_text(raw_txt)
-                let _ = st.input.paste(clean)
+                put_in_prompt(mut st, std.text.from_utf8_lossy(raw_rx[off..end]))
+                st.refocus_prompt = true
+                note_typing(mut st)
             }
             .Redraw
         }
-        .Key { code, mods, kind, .. } => {
+        .Unknown { span } => {
+            let off = span.off.to_u64()
+            let end = off + span.len.to_u64()
+            // The library drops a paste that is too long or has a Ctrl+C in it, and only the marker at its end says that there was one.
+            if end > raw_rx.len || !std.bytes.ends_with(raw_rx[off..end], b"\x1b[201~") { return .None }
+            st.notify("the paste was dropped: it can have at most 1 MiB, and no Ctrl+C character", .Warning)
+            .Redraw
+        }
+        .Key { code: typed, mods, kind, key, us_key } => {
             // Filter Kitty keyboard protocol key-release events so letters/shortcuts never fire twice.
             if kind == terminal.KEY_RELEASE {
                 return .None
             }
-            if code == 'c' && (mods & 4u8) != 0 {
-                return .Quit
-            }
+            let code = shortcut_code(typed, key, us_key, mods)
+            if is_ctrl(code, mods, 'c') { return .Quit }
             let answer = question_key(st, code, mods)
             // Only one question shows at a time, and the one about the repository goes first.
             if st.overlay != .RepoTrust && st.approval is .Some(q) && answer is .Some(key) {
@@ -235,25 +258,25 @@ pub fn handle_terminal_event(
                     'a' => .AllowSession
                     _ => .Deny { reason: "denied by user in manual mode" }
                 }
-                st.status_notice = match key {
+                st.notify(match key {
                     'y' => "approved once"
                     'a' => "approved for session"
                     _ => "tool denied by user"
-                }
+                })
                 return .Approval { id, decision }
             }
-            // Interactive overlay navigation (/tree, /model, /context, /interop, RepoTrust)
-            match st.overlay {
+            // The overlay in front gets the navigation keys.
+            match st.shown_overlay() {
                 .RepoTrust => {
                     if answer == .Some('y') || answer == .Some('n') {
                         st.overlay = .None
                         // A question that was waiting behind this one appears now.
-                        st.question_since_ms = st.now_ms
+                        st.question_since_ms = .None
                         if answer == .Some('n') {
-                            st.status_notice = "repo-local executables skipped (untrusted)"
+                            st.notify("repo-local executables skipped (untrusted)", .Warning)
                             return .Redraw
                         }
-                        st.status_notice = "checking the repository against what was shown..."
+                        st.notify("checking the repository against what was shown...")
                         return .TrustRepo
                     }
                     // Typing goes to the prompt, but nothing is sent before the question is answered.
@@ -336,7 +359,7 @@ pub fn handle_terminal_event(
                             let (saved_p, saved_imgs): (str, Vec<sanguine.core.ContentBlock>) = if scope == .FilesOnly {
                                 ("", [])
                             } else {
-                                let draft_txt = st.input.text()
+                                let draft_txt = with_pastes(st, st.input.text())
                                 st.input.clear()
                                 let draft_imgs = std.mem.take(mut st.pending_images)
                                 st.rewind_saved_prompt = draft_txt.clone()
@@ -379,7 +402,7 @@ pub fn handle_terminal_event(
                     }
                     return .None
                 }
-                .ContextHud => {
+                .ContextHud | .Help => {
                     if code == terminal.KEY_ESCAPE || code == terminal.KEY_ENTER {
                         st.overlay = .None
                         return .Redraw
@@ -389,29 +412,32 @@ pub fn handle_terminal_event(
                 .None => {}
             }
 
-            if code == 'f' && (mods & 4u8) != 0 {
-                st.fullscreen = !st.fullscreen
-                return .ToggleFullscreen
-            }
-            if code == 'v' && (mods & 4u8) != 0 {
-                st.pastes_in_flight += 1u64
-                st.status_notice = "reading clipboard image..."
-                return .PasteImage
-            }
-            if code == terminal.KEY_PAGE_UP {
-                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
-                st.vlist.scroll_by(0i64 - step, st.viewport_rows)
+            if is_ctrl(code, mods, 'f') {
+                st.switch_screen()
                 return .Redraw
             }
-            if code == terminal.KEY_PAGE_DOWN {
-                let step = if st.viewport_rows > 2i64 { st.viewport_rows / 2 + 1 } else { 4i64 }
-                st.vlist.scroll_by(step, st.viewport_rows)
+            if is_ctrl(code, mods, 'o') {
+                let unfolded = !st.layout.unfolded
+                st.set_layout(TranscriptLayout { unfolded, ..st.layout })
+                let scope = if st.fullscreen { "" } else { " from here on; Ctrl+F shows the whole transcript" }
+                st.notify("tool output ${if unfolded { "unfolded" } else { "folded" }}${scope}")
+                return .Redraw
+            }
+            if is_ctrl(code, mods, 'v') {
+                st.pastes_in_flight += 1u64
+                st.notify("reading clipboard image...")
+                return .PasteImage
+            }
+            if code == terminal.KEY_PAGE_UP || code == terminal.KEY_PAGE_DOWN {
+                // Inline, the terminal has the history and scrolls it.
+                if !st.fullscreen { return .None }
+                st.page(code == terminal.KEY_PAGE_UP)
                 return .Redraw
             }
             if code == terminal.KEY_ESCAPE {
                 if st.overlay == .None && st.has_ext_modal() {
                     let exts = st.clear_ext_modals()
-                    st.status_notice = "dismissed extension modal"
+                    st.notify("dismissed extension modal")
                     return .DismissExtModal { exts }
                 }
                 let act = handle_escape(mut st)
@@ -422,14 +448,19 @@ pub fn handle_terminal_event(
             }
             if code == terminal.KEY_ENTER {
                 let txt = st.input.text()
-                st.input.clear()
                 let was_fs = st.fullscreen
                 let as_followup = (mods & 2u8) != 0
+                note_typing(mut st)
                 if st.pastes_in_flight > 0u64 && !is_slash_command_candidate(txt.trim()) {
-                    st.held_submit = .Some((txt, as_followup))
-                    st.status_notice = "waiting for clipboard image before sending..."
+                    // One prompt waits for the image. The next stays in the input line.
+                    if st.held_submit is .None {
+                        st.held_submit = .Some((with_pastes(st, txt.trim()), as_followup))
+                        st.input.clear()
+                    }
+                    st.notify("waiting for clipboard image before sending...")
                     return .Redraw
                 }
+                st.input.clear()
                 let act = submit_input(mut st, txt, as_followup)
                 if st.pending_unknown_slash {
                     st.pending_unknown_slash = false
@@ -467,9 +498,7 @@ pub fn handle_terminal_event(
                     st.pending_ext_command = .None
                     return .ExtCommand { cmd: c, args: a }
                 }
-                if st.fullscreen != was_fs {
-                    return .ToggleFullscreen
-                }
+                if st.fullscreen != was_fs { return .Redraw }
                 if st.pending_mode_switch is .Some(nm) {
                     st.pending_mode_switch = .None
                     return .SwitchMode { mode: nm }
@@ -482,7 +511,14 @@ pub fn handle_terminal_event(
                     _ => .Redraw
                 }
             }
+            // The library has moved the focus already.
+            if code == terminal.KEY_TAB { return .Redraw }
+            // Copying the prompt for every key adds up in a long one, and only a question needs to know.
+            let asked = st.question_since_ms is .Some(_)
+            let before = if asked { st.input.text() } else { "" }
             let _ = st.input.handle_key(tui.KeyEvent { code, mods })
+            st.refocus_prompt = true
+            if asked && st.input.text() != before { note_typing(mut st) }
             .Redraw
         }
         _ => .None

@@ -77,8 +77,10 @@ test "rewind on image-only turn does not grab mid-turn steer, records safety und
         let u1 = sess.tree.append(sess.active_leaf.clone(), 5u64, .Message {
             msg: sanguine.core.Message { role: .User, blocks: [img.clone()] },
         })
-        let ck = sess.tree.append(.Some(u1), 6u64, .Checkpoint { oid: "oid-mm", before_id: a0.clone(), note: "[image prompt]" })
-        let steer = sess.tree.append(.Some(ck.clone()), 7u64, .Message { msg: sanguine.core.Message.user_text("DO_NOT_GRAB_STEER") })
+        let a1 = sess.tree.append(.Some(u1), 6u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "e1", name: "edit", args_json: "{\"path\":\"x.txt\"}" }] } })
+        let ck = sess.tree.append(.Some(a1), 6u64, .Checkpoint { oid: "oid-mm", before_id: a0.clone(), note: "[image prompt]" })
+        let t1 = sess.tree.append(.Some(ck.clone()), 7u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "e1", content: [.Text { text: "edited" }] }] } })
+        let steer = sess.tree.append(.Some(t1), 7u64, .Message { msg: sanguine.core.Message.user_text("DO_NOT_GRAB_STEER") })
         let big = sess.tree.append(.Some(steer), 8u64, .Message { msg: sanguine.core.Message.assistant_text(std.text.repeat("X", 20_000)) })
         sess.active_leaf = .Some(big)
         let _ = sess.persist()

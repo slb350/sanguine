@@ -1,0 +1,131 @@
+namespace sanguine.cli
+
+/// One step of a reply: pieces of text, then why it ended. `call` is the tool that it calls, if any.
+priv fn step(pieces: [str], finish: str, call: str = "") -> sanguine.llm.StubResponse {
+    let out = std.bytes.Bytes.new()
+    for p in pieces { out.push_str("data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(p)}}}]}\n\n") }
+    if !call.is_empty() { out.push_str("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"${call}\",\"arguments\":\"{}\"}}]}}]}\n\n") }
+    out.push_str("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"${finish}\"}]}\n\ndata: [DONE]\n\n")
+    sanguine.llm.StubResponse { chunks: [out.view_of().to_vec()] }
+}
+
+/// A call works, unless it is one to `broken`.
+priv layer NoTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { false }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(name: str, _args: str, _cwd: str, _sid: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        if name == "broken" { sanguine.core.ToolOutput.error("it broke") } else { sanguine.core.ToolOutput.text("done") }
+    }
+}
+
+/// What `-p go` prints, its exit code, and what it writes to stderr.
+priv fn printed() -> (u8, str, str) needs {
+    std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.tasks.Tasks, sanguine.core.ArtifactStore, sanguine.core.HookBus,
+    sanguine.core.ApprovalGate, sanguine.core.CheckpointStore, sanguine.core.ToolRunner, sanguine.llm.LlmTransport,
+} {
+    let spec = sanguine.llm.ModelSpec {
+        provider: "lan", id: "m", kind: .LocalOpenAi, base_url: "http://192.168.0.9/v1", n_ctx: 32768,
+        max_output_tokens: 8192, supports_images: false, thinking_levels: [.Off], api_key_env: "",
+    }
+    let sess = sanguine.agent.AgentSession.new("p", "/w", "/sessions/p.jsonl", move spec, .Off, .Auto, "")
+    let (code, text) = run_print_session_existing(move sess, "go")
+    (code, text, std.text.from_utf8_lossy(std.sys.Stdio.CaptureControl.stderr_bytes().view_of()))
+}
+
+/// Runs `-p go` once for each case: the replies, the exit code, the text it has to print, and what stderr has to say.
+priv struct PrintCase {
+    pub replies: Vec<sanguine.llm.StubResponse>
+    pub code: u8
+    pub text: str
+    pub said: str = ""
+}
+
+test "-p prints what the model wrote without control characters, one blank line between replies, and says when there is none" {
+    let cases: Vec<PrintCase> = [
+        PrintCase {
+            replies: [step(["all:\n\tcc -o x x.c\n", "\u{1b}", "[31mred \u{202b}\u{200f}rtl\u{202c} HauptstraÃ\u{9f}e 5\r\n", "end\u{7}"], "stop")],
+            code: 0, text: "all:\n\tcc -o x x.c\n[31mred \u{202b}\u{200f}rtl\u{202c} HauptstraÃe 5\nend",
+        },
+        PrintCase { replies: [step(["\n"], "tool_calls", "read"), step(["\n", "\n", "Done", "."], "stop")], code: 0, text: "Done." },
+        PrintCase { replies: [step(["Looking.\n\n\n"], "tool_calls", "read"), step(["  \n\n", "    indented\n", "next"], "stop")], code: 0, text: "Looking.\n\n    indented\nnext" },
+        PrintCase { replies: [step(["I can"], "content_filter")], code: 1, text: "I can\n\n[stopped] the model refused to go on\n" },
+        PrintCase { replies: [step(["half an ans"], "length")], code: 1, text: "half an ans\n\n[stopped] the reply hit the model's output limit and is incomplete\n" },
+        PrintCase { replies: [step([], "stop")], code: 1, text: "[stopped] the model sent an empty reply\n" },
+        // The blank start of a reply that says nothing more isn't part of the next one.
+        PrintCase { replies: [step([" "], "tool_calls", "read"), step(["{\"a\":1}"], "stop")], code: 0, text: "{\"a\":1}" },
+        PrintCase { replies: [step(["Looking."], "tool_calls", "read"), step(["\n  "], "tool_calls", "read"), step(["a:\n  b: 1"], "stop")], code: 0, text: "Looking.\n\na:\n  b: 1" },
+        // One that did its work without a word is done, but one that got nothing done is not.
+        PrintCase { replies: [step([], "tool_calls", "read"), step([], "stop")], code: 0, text: "", said: "without a reply" },
+        PrintCase { replies: [step(["Let me look."], "tool_calls", "read"), step(["\n"], "stop")], code: 0, text: "Let me look.", said: "without a reply" },
+        PrintCase { replies: [step([], "tool_calls", "broken"), step([], "tool_calls", "read"), step([], "stop")], code: 0, text: "", said: "without a reply" },
+        PrintCase { replies: [step([], "tool_calls", "broken"), step([], "stop")], code: 1, text: "[stopped] the model sent an empty reply\n" },
+        PrintCase { replies: [step(["Let me look."], "tool_calls", "broken"), step([], "stop")], code: 1, text: "Let me look.\n\n[stopped] the model sent an empty reply\n" },
+    ]
+    for case in cases {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(case.replies.clone()))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, sanguine.core.ArtifactStore.Fs("/sessions"),
+            sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, NoTools, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let (code, text, said) = printed()
+            assert text == case.text && code == case.code && said.contains(case.said) && said.is_empty() == case.said.is_empty()
+        }
+    }
+}
+
+test "-p sets the reply after a context overflow apart from what came before it" {
+    let over = sanguine.llm.StubResponse { chunks: [std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"I will start\"}}]}\n\ndata: {\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}\n\n")] }
+    let small = step(["{\"cut_after_entry_id\":\"\",\"goal\":\"g\",\"narrative_summary\":\"s\"}"], "stop")
+    // The first step gives the compaction something to leave out.
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([step([], "tool_calls", "read"), move over, move small, step(["Done."], "stop")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, NoTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (code, text, _) = printed()
+        assert code == 0 && text == "I will start\n\nDone."
+    }
+}
+
+test "-p writes warnings to stderr and leaves them out of the reply" {
+    let busy = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 503u16, body: "busy", error_code: .None }) }
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([move busy, step(["fine"], "stop")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, NoTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (code, text, said) = printed()
+        assert code == 0 && text == "fine" && said.contains("sanguine: retrying (1/")
+    }
+}
+
+test "-p gives a warning that comes again and again only once" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([step([], "tool_calls", "read"), step([], "tool_calls", "read"), step(["fine"], "stop")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, sanguine.core.ArtifactStore.Fs("/artifacts"),
+        sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, NoTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        // With a file in the place of its folder the session can't be saved, and every step tries to.
+        std.sys.write_text("/sessions", "x")?
+        let (code, text, said) = printed()
+        assert code == 0 && text == "fine" && said.contains("session") && said.trim().split("\n").len() == 1
+    }
+}
+
+test "a prompt without a word in it is refused" {
+    for argv in [["-p", ""], ["-p", " \n"], ["--", " "], ["", ""]] {
+        assert (try parse_args(argv)) is .Err(e) && e.message.contains("empty")
+    }
+    assert parse_args(["-p", "", "go"])? is .Print
+}
+
+test "without a terminal, the interactive mode says what works instead" {
+    provide { std.sys.Stdio.Capture } {
+        assert !has_terminal() && std.sys.Stdio.CaptureControl.stderr_text()?.contains("sanguine -p")
+    }
+}

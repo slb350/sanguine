@@ -12,13 +12,8 @@ priv fn single_line_preview(raw: str, max_bytes: u64) -> str {
 }
 
 priv fn candidate_label(msg: sanguine.core.Message) -> str {
-    let role = match msg.role {
-        .User => "user"
-        .Assistant => "assistant"
-        .Tool => "tool"
-        .System => "system"
-    }
-    let first = msg.first_text()
+    let role = msg.role.label()
+    let first = msg.text()
     if !first.is_empty() {
         return "${role}: ${single_line_preview(first, 80u64)}"
     }
@@ -70,22 +65,18 @@ pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate>
     out
 }
 
-/// Like `cut_candidates`, but for automatic and overflow triggers excludes a trailing unanswered
-/// `.User` prompt or just-executed `.Tool` result when an earlier clean cut exists, so the active
-/// step is never compacted away before the model answers it.
+/// Like `cut_candidates`, but automatic and overflow compactions leave alone everything after the model's last message, which it has not answered yet.
 pub fn cut_candidates_for_trigger(
     branch: [sanguine.core.SessionEntry],
     trigger: str,
 ) -> Vec<CutCandidate> {
     let out = cut_candidates(branch)
-    if trigger == "manual" || out.len() <= 1u64 || branch.is_empty() {
-        return out
-    }
-    let last_entry = branch[branch.len() - 1u64]
-    if last_entry.kind is .Message { msg } && (msg.role == .User || msg.role == .Tool) {
-        if out[out.len() - 1u64].entry_id == last_entry.id {
-            if (try out.pop()) is .Err(_) {}
-        }
+    if trigger == "manual" { return out }
+    let i = branch.len()
+    while i > 0 && !out.is_empty() {
+        i -= 1
+        if branch[i].kind is .Message { msg } && msg.role == .Assistant { break }
+        if out[out.len() - 1].entry_id == branch[i].id { let _ = out.try_pop() }
     }
     out
 }
@@ -191,7 +182,7 @@ priv fn serialize_branch_for_standalone(branch: [sanguine.core.SessionEntry], ma
         let e = branch[i]
         match e.kind {
             .Message { msg } => {
-                out.push_str("[${e.id}] ${std.text.show(msg.role)}:\n")
+                out.push_str("[${e.id}] ${msg.role.label()}:\n")
                 for b in msg.blocks {
                     match b {
                         .Text { text } => {
@@ -319,7 +310,7 @@ priv fn run_guarded_extraction_stream(
     chat_req: sanguine.llm.ChatRequest,
     images: Map<str, Vec<u8>>,
     cancel: std.tasks.CancelToken,
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
 ) -> (sanguine.llm.StreamOutcome, str) needs {
     sanguine.llm.LlmTransport,
     sanguine.core.HookBus,
@@ -353,7 +344,7 @@ priv fn run_guarded_extraction_stream(
         sreq,
         target.spec.kind,
         cancel,
-        on_notice,
+        { notice => on_notice(notice, .Warning) },
         { ev => if ev is .TextDelta { text } { raw_out.push_str(text) } },
     )
     (move outcome, raw_out.to_str() ?? "")
@@ -384,7 +375,7 @@ pub fn run_tier1_extract_with_notice(
     total_tokens: u64,
     instructions: str,
     cancel: std.tasks.CancelToken,
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
 ) -> Tier1Outcome needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -395,9 +386,7 @@ pub fn run_tier1_extract_with_notice(
 } {
     let effective = apply_masks(branch.to_vec())
     let cands = cut_candidates_for_trigger(effective.view_of(), trigger)
-    if cands.is_empty() {
-        return .Failed { message: "no clean compaction cut point available on branch" }
-    }
+    if cands.is_empty() { return .NothingToCut }
 
     let last_cand_id = cands[cands.len() - 1u64].entry_id.clone()
     let pre_payload = "{\"trigger\":${std.json.encode(trigger)},\"tokens_before\":${total_tokens},\"n_ctx\":${session.spec.n_ctx},\"instructions\":${std.json.encode(instructions)},\"candidate_count\":${cands.len()},\"latest_cut_id\":${std.json.encode(last_cand_id)}}"
@@ -459,7 +448,7 @@ pub fn run_tier1_extract_with_notice(
 
     let (outcome, raw_text) = run_guarded_extraction_stream(target, chat_req, images, cancel, on_notice)
     if used_cache_reuse && stream_outcome_is_overflow(outcome) && !cancel.is_cancelled() {
-        on_notice("compaction request exceeded context; retrying with compact standalone transcript...")
+        on_notice("compaction request exceeded context; retrying with compact standalone transcript...", .Warning)
         let transcript = serialize_branch_for_standalone(effective.view_of(), TIER0_PREVIEW_BYTES)
         let lean_inst = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), false)
         let lean_req = sanguine.llm.ChatRequest {
@@ -540,6 +529,6 @@ pub fn run_tier1_extract(
 } {
     run_tier1_extract_with_notice(
         session_id, trigger, branch, request, session, decision, total_tokens, instructions, cancel,
-        { _ => {} },
+        { _, _ => {} },
     )
 }

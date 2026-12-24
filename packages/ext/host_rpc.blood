@@ -11,7 +11,7 @@ pub struct UiEventPayload {
 @derive(Eq, Show)
 pub enum HostCallback {
     SetWidget { update: WidgetUpdate }
-    Toast { ext: str, text: str }
+    Toast { ext: str, text: str, level: sanguine.core.NoticeLevel = .Info }
 }
 
 /// Everything extensions send the host outside a direct reply. UI callbacks go straight to `ui`
@@ -102,7 +102,7 @@ priv fn drop_prompts(mut out: HostOutbox, ext: str, only_unsure: bool) {
     let before = out.signals.len()
     out.signals.retain({ s => s.ext != ext || s.sig is .AppendState { .. } || (only_unsure && !s.unsure) })
     if out.signals.len() < before {
-        push_ui(mut out, .Toast { ext: ext.clone(), text: "dropped a prompt that came out of cancelled work" })
+        push_ui(mut out, .Toast { ext: ext.clone(), text: "dropped a prompt that came out of cancelled work", level: .Warning })
     }
 }
 
@@ -130,7 +130,7 @@ priv fn hear_proc(
     // An extension that never answers a cancelled call has had its time.
     if !proc.cancel_pending(now) { outbox_settle_prompts(outbox, ext_name, true) }
     if proc.take_dropped() {
-        outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "dropped a message over the ${EXT_MAX_FRAME_BYTES}-byte limit" })
+        outbox_push_ui(outbox, .Toast { ext: ext_name.clone(), text: "dropped a message over the ${EXT_MAX_FRAME_BYTES}-byte limit", level: .Warning })
     }
     got.moved
 }

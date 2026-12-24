@@ -1,0 +1,152 @@
+namespace sanguine.agent
+
+/// A reply that the provider breaks off after `text` because the context is full.
+priv fn runs_over(text: str) -> sanguine.llm.StubResponse {
+    chunk("${said(text)}data: {\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}\n\n")
+}
+
+/// `text` as the start of a reply, or nothing.
+priv fn said(text: str) -> str {
+    if text.is_empty() { "" } else { "data: {\"choices\":[{\"delta\":{\"content\":\"${text}\"}}]}\n\n" }
+}
+
+/// Gives the session a finished turn that fills most of a window of 4,000 tokens.
+priv fn add_history(mut sess: AgentSession) {
+    append_entry(mut sess, 1, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("earlier words ", 1_200)) })
+    append_entry(mut sess, 2, .Message { msg: sanguine.core.Message.assistant_text("an earlier reply") })
+}
+
+/// The trace without its notices.
+priv fn without_notices(run: TurnRun) -> Vec<str> {
+    [l.clone() for l in run.trace if !l.starts_with("Info: ") && !l.starts_with("Warning: ")]
+}
+
+test "a first prompt goes to the model whole, however full it makes the window" {
+    let too_long = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 400u16, body: "too long", error_code: .Some("context_length_exceeded") }) }
+    for fits in [true, false] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([if fits { says("a1") } else { too_long.clone() }, shrunk(), says("a2")]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox => sess.model_spec.n_ctx = 4_000 }, "${std.text.repeat("a line of the log\n", 700)}the question")?
+            let bodies = std.sync.Shared.with_mutex(stub) { s => [r.body.clone() for r in s.seen_requests] }
+            assert bodies.len() == 1 && bodies[0].contains("the question")
+            assert if fits { run.outcome == .Completed && !run.trace.any({ l => l.contains("compact") }) } else { run.outcome is .Failed { message } && message.contains("too long") }
+        }
+    }
+}
+
+test "a steer from a hook that runs before a request is part of that request" {
+    // Whether the window is full before the request or the provider says so.
+    for fills_up in [true, false] {
+        for point in [sanguine.core.HookPoint.PreCompact, sanguine.core.HookPoint.PostCompact, sanguine.core.HookPoint.PreRequest] {
+            let replies: Vec<sanguine.llm.StubResponse> = if fills_up { [shrunk()] } else { [runs_over(""), shrunk()] }
+            replies.append_move([says("a1"), says("a2"), says("a3")])
+            let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))
+            defer std.sync.Shared.release_mutex(move stub)
+            let fired = std.sync.Shared.new_atomic<u64>(0)
+            defer std.sync.Shared.release_atomic(move fired)
+            provide {
+                std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+                sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(point, [.Steer { text: "rules" }], 0, 1, fired),
+                sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+            } {
+                let run = run_go({ mut sess, _inbox =>
+                    add_history(mut sess)
+                    if fills_up { sess.model_spec.n_ctx = 4_000 }
+                })?
+                assert run.outcome == .Completed && without_notices(run) == ["> go", "> rules", "a1"]
+            }
+        }
+    }
+}
+
+test "an extension that steers before every request doesn't keep the session going" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls_edit(), says("a1"), says("a2"), says("a3")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let fired = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move fired)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(.PreRequest, [.Steer { text: "rules" }], 0, 100, fired),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut _sess, _inbox => {} })?
+        assert run.outcome == .Completed
+        assert run.trace == ["> go", "> rules", "start c1", "done c1", "> rules", "a1"]
+    }
+}
+
+test "what the user saw before the context ran over stays in the session when the second try fails" {
+    // The second try can say something of its own before it fails, or nothing.
+    for (again, wanted) in [("", "The first half"), ("and more", "The first half\n\nand more")] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([runs_over("The first half"), shrunk(), if again.is_empty() { http_error(401) } else { chunk(said(again)) }]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox => add_history(mut sess) })?
+            assert run.outcome is .Failed
+            let (req, _) = build_request(run.sess.active_branch().view_of(), 100_000)
+            let last = req.messages[req.messages.len() - 1]
+            assert last.role == .Assistant && last.text() == wanted
+        }
+    }
+}
+
+/// Reads files of 60,000 bytes.
+priv layer LongFiles: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(_name: str, _args: str, _cwd: str, _sid: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text(std.text.repeat("a line of code\n", 4_000))
+    }
+}
+
+test "results that are too long for the window go to the model as artifacts" {
+    let too_long = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 400u16, body: "too long", error_code: .Some("context_length_exceeded") }) }
+    let reads = calls("read", ["{\"path\":\"a\"}", "{\"path\":\"b\"}"])
+    let cases: Vec<(bool, Vec<sanguine.llm.StubResponse>)> = [
+        // The prompt before them is all that can be cut, and that is done before the request.
+        (false, [reads.clone(), shrunk(), too_long.clone(), says("a1")]),
+        // Without the turn before them, they are too long still.
+        (true, [reads.clone(), too_long.clone(), shrunk(), too_long.clone(), says("a1")]),
+        // The turn before them can't be summed up.
+        (true, [reads.clone(), too_long.clone(), http_error(401), says("a1")]),
+    ]
+    for (history, replies) in move cases {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move replies))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, LongFiles, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox =>
+                sess.model_spec.n_ctx = if history { 100_000 } else { 25_000 }
+                if history { add_history(mut sess) }
+            })?
+            assert run.outcome == .Completed && run.trace[run.trace.len() - 1] == "a1"
+            let sizes = std.sync.Shared.with_mutex(stub) { s => [r.body.len() for r in s.seen_requests] }
+            let first: u64 = if history { 1 } else { 2 }
+            assert sizes[first] > 120_000 && sizes[sizes.len() - 1] < 25_000
+            // They are all there still.
+            let offloaded: Vec<str> = []
+            for m in build_request(run.sess.active_branch().view_of(), 100_000).0.messages {
+                for b in m.blocks {
+                    if b is .ToolResult { content, .. } && content[0] is .ArtifactRef { artifact_id, byte_len, .. } {
+                        assert byte_len == 60_000 && sanguine.core.ArtifactStore.get_bytes("s1", artifact_id)?.len() == 60_000
+                        offloaded.push(artifact_id.clone())
+                    }
+                }
+            }
+            assert offloaded.len() == 2
+        }
+    }
+}

@@ -23,6 +23,11 @@ python3 scripts/bundle_docs.py   # after editing docs/architecture.md, docs/exte
 - Declare a service `shareable` if anything calls it inside `fork` or a `run_job` closure.
 - `std.sys.Fs.stat` describes a symlink itself. Use `sanguine.core.real_kind`, or `resolve` first, to follow it.
 - Never change `system`, `tools`, or an earlier message once a session has sent them. Append through `AgentSession.sync_context` instead (`docs/architecture.md`, Model Context).
+- Color TUI text with a `Tint`, never a literal color; only `packages/tui/theme.blood` holds colors. Text in a `StyledLine` must already be through a function in `packages/tui/sanitize.blood`, because `push_ansi_line` writes it to the terminal as is: `output_text` for what a command printed, `spell_out` or one of its variants where nothing may be missing (tool titles, diffs, approval questions), and `sanitize_display_text` for the rest.
+- Set the notice line with `AppState.notify` and a `NoticeLevel`; its color comes from the level.
+- While a screen is open, only `show_frame` in `packages/tui/screen_loop.blood` writes to the terminal. Don't close the terminal to print something: that loses keys and splits pastes.
+- Put text into `AppState.input` with `put_in_prompt`, and read what the user wrote with `with_pastes` (both in `packages/tui/pastes.blood`). A paste of several lines is only a mark there.
+- `ToolResult.diff` and `ToolResult.ran_args` are for display. Never send them to a model.
 - `blood check` doesn't lower code; run `blood test` before calling a change done.
 - Never set artificial per-request `max_tokens` caps; never log or `Show` raw API keys.
-- Run both `google/gemini-4-carbon:xhigh` and `anthropic/claude-opus-5-6:xhigh` reviews before committing and pushing any milestone.
+- Run both a `gemini-4-neon-xhigh` review (through the `agy` CLI) and an `anthropic/claude-opus-5-6:xhigh` review before committing and pushing any milestone.

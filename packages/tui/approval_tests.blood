@@ -4,27 +4,37 @@ priv fn press_with(mut st: sanguine.tui.AppState, code: u32, mods: u8) -> sangui
     sanguine.tui.handle_terminal_event(mut st, terminal.Event.Key { code, mods, kind: terminal.KEY_PRESS }, b"")
 }
 
-priv fn ask(mut st: sanguine.tui.AppState, id: u64, args_json: str) {
-    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id, tool_name: "bash", args_json: args_json.clone() })
+/// Shows the open question for five seconds.
+priv fn show_question(mut st: sanguine.tui.AppState) {
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 30u16)
+    let _ = app.draw { mut v => sanguine.tui.draw_frame(mut st, mut v) }
+    st.frame_written(st.now_ms)
     st.now_ms += 5_000
 }
 
-test "Ctrl, Alt, and Super shortcuts don't answer a question" {
+priv fn ask(mut st: sanguine.tui.AppState, id: u64, args_json: str) {
+    let _ = sanguine.tui.handle_msg(mut st, .RequestApproval { id, tool_name: "bash", args_json: args_json.clone() })
+    show_question(mut st)
+}
+
+test "keys held together with Ctrl, Alt, Super, Hyper or Meta don't answer a question" {
     let st = sample_state()
     ask(mut st, 1, "{}")
-    for mods in [terminal.MOD_CTRL, terminal.MOD_ALT, terminal.MOD_SUPER] {
+    for mods in [terminal.MOD_CTRL, terminal.MOD_ALT, terminal.MOD_SUPER, 16u8, 32u8] {
         let codes: Vec<u32> = ['a', 'y']
         for code in codes {
             assert !(press_with(mut st, code, mods) is .Approval { .. })
             st.input = sample_state().input
+            show_question(mut st)
         }
     }
     assert st.approval is .Some(_)
     st.approval = .None
     let _ = sanguine.tui.handle_msg(mut st, .OpenTrustModal { hash: "h", reason: "r" })
-    st.now_ms += 5_000
+    show_question(mut st)
     assert press_with(mut st, 'y', terminal.MOD_CTRL) != .TrustRepo && st.overlay == .RepoTrust
     st.input = sample_state().input
+    show_question(mut st)
     assert press_with(mut st, 'Y', terminal.MOD_SHIFT) == .TrustRepo
 }
 

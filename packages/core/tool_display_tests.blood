@@ -1,0 +1,24 @@
+namespace sanguine.core
+
+test "tool_display keeps all of a result's text, so the reason a command failed follows its output" {
+    let long = std.text.repeat("line of output\n", 2_000)
+    let failed = tool_display([.Text { text: long.clone() }, .Text { text: "\n[bash failed: exit 1]" }])
+    assert failed.text == "${long}[bash failed: exit 1]" && failed.note.is_empty()
+    assert tool_display([.Text { text: "" }, .Text { text: "\n[bash failed: exit 2]" }]).text == "[bash failed: exit 2]"
+    assert tool_display([.Text { text: "a" }, .Text { text: "b" }]).text == "a\nb"
+    // A blank first line is part of the text; only later blocks bring their own line break.
+    assert tool_display([.Text { text: "\nhello\nworld\n" }]).text == "\nhello\nworld\n" && tool_display([.Text { text: "\n" }]).text == "\n"
+    assert tool_display([.Text { text: NO_OUTPUT }]) == ToolDisplay { text: "", note: "" }
+}
+
+test "a message's text is all of its text blocks" {
+    let m = Message { role: .Assistant, blocks: [.Text { text: "" }, .Text { text: "one" }, .ToolUse { id: "t", name: "x", args_json: "{}" }, .Text { text: "two" }] }
+    assert m.text() == "one\n\ntwo" && Message.user_text("hi").text() == "hi" && Message { role: .Tool, blocks: [] }.text() == ""
+}
+
+test "tool_display notes offloaded output and images, and keeps the offloaded text's preview" {
+    let spilled = tool_display([.ArtifactRef { artifact_id: "a1", preview: "the end", byte_len: 900_000 }, .Text { text: "\n[bash failed: exit 1]" }])
+    assert spilled == ToolDisplay { text: "the end\n[bash failed: exit 1]", note: "900000 bytes offloaded" }
+    let image = tool_display([.Image { media_type: .Png, artifact_id: "i1", width: 16, height: 9 }])
+    assert image == ToolDisplay { text: "", note: "image/png 16x9" }
+}

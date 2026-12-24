@@ -1,0 +1,449 @@
+namespace sanguine.tui
+
+/// Tool output rows shown before the rest folds away. A command's result is at the end of its output, so that keeps its last rows.
+priv const FOLDED_ROWS: u64 = 5
+priv const FOLDED_DIFF_ROWS: u64 = 40
+priv const MAX_TEXT_COLS: u64 = 100
+
+/// How a transcript is laid out.
+@derive(Copy, Eq, Show)
+pub struct TranscriptLayout {
+    pub cols: u64 = 100
+    /// Whether long tool output shows in full.
+    pub unfolded: bool = false
+    /// Whether rows that are too long are broken up. A terminal does that itself in its scrollback, where they can then be copied whole.
+    pub fullscreen: bool = false
+    /// How the terminal counts the columns of a character.
+    pub width_method: ui.tokens.WidthMethod = .Unicode
+}
+
+/// The part of the transcript that a frame shows, from its row `top` on. From `end_top` on it would show the end.
+@derive(Copy, Eq, Show)
+pub struct TranscriptView {
+    pub top: u64 = 0
+    pub rows: u64 = 12
+    pub end_top: u64 = 0
+}
+
+/// Where the rows of an item start and end.
+@derive(Copy, Eq, Show)
+pub struct ItemRows {
+    pub start: u64
+    pub end: u64
+}
+
+/// A place in the transcript that can be found again when a layout has given it other rows.
+@derive(Copy, Eq, Show)
+pub struct Place {
+    /// An item by its index, or the reply in progress, which comes after the last one.
+    pub item: u64 = 0
+    /// How much of its text is above the place.
+    pub text: u64 = 0
+    /// How many rows the place is below the one that has the text after that, or above it when negative.
+    pub rows: i64 = 0
+}
+
+/// What the title of a tool call says.
+@derive(Eq, Show)
+pub struct ToolTitle {
+    pub name: str
+    pub detail: str = ""
+    pub failed: bool = false
+    /// The size of an image or of offloaded output.
+    pub note: str = ""
+}
+
+/// `body` is a tool's output when `tool` is set.
+@derive(Eq, Show)
+pub struct TranscriptItem {
+    pub role: str
+    pub body: str
+    pub tool: Option<ToolTitle> = .None
+}
+
+/// Columns for text that is as wide as the window.
+priv fn full_cols(layout: TranscriptLayout) -> u64 { std.num.max<u64>(layout.cols, 3) - 2 }
+
+/// Columns for prose, which stops at a readable width.
+priv fn prose_cols(layout: TranscriptLayout) -> u64 { std.num.min<u64>(full_cols(layout), MAX_TEXT_COLS) }
+
+/// A line in one color, or a blank one.
+priv fn one_span(text: str, tint: Tint) -> StyledLine {
+    StyledLine { spans: if text.is_empty() { [] } else { [TextSpan { text: text.clone(), tint }] } }
+}
+
+priv fn wrapped(text: str, cols: u64, method: ui.tokens.WidthMethod) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at <= text.len() {
+        let row = ui.tokens.next_wrapped_line_with(text, cols, mut at, method)
+        out.push(text[row.start..row.end].clone())
+    }
+    out
+}
+
+priv fn wrap_tinted(text: str, cols: u64, method: ui.tokens.WidthMethod, tint: Tint, block: LineBlock = .Plain) -> Vec<StyledLine> {
+    let out: Vec<StyledLine> = []
+    for row in move wrapped(text, cols, method) { out.push(StyledLine { spans: [TextSpan { text: row, tint }], block }) }
+    out
+}
+
+priv fn count_lines(n: u64, more: str) -> str {
+    if n == 1 { "1${more} line" } else { "${n}${more} lines" }
+}
+
+/// Where the first `rows` lines of `text` end.
+priv fn first_rows_end(text: str, rows: u64) -> u64 {
+    let left = rows
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            left -= 1
+            if left == 0 { return i }
+        }
+    }
+    text.len()
+}
+
+/// Where the last `rows` lines of `text` start.
+priv fn last_rows_start(text: str, rows: u64) -> u64 {
+    let left = rows
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text.byte(i) == '\n' {
+            left -= 1
+            if left == 0 { return i + 1 }
+        }
+    }
+    0
+}
+
+/// Whether `text` is a unified diff. The report of a failed test can start with `--- ` too, but only a diff has hunks.
+priv fn is_diff(text: str) -> bool {
+    let headed = text.starts_with("--- ") || text.starts_with("diff --git ")
+    text.starts_with("@@ -") || (headed && text.contains("\n@@ -"))
+}
+
+/// `text` without the blank lines at either end.
+priv fn trim_blank_lines(text: str) -> str {
+    let blank = text[0..text.len() - text.trim_start().len()]
+    let start = match (try blank.rfind("\n")) {
+        .Ok(at) => at + 1
+        .Err(_) => 0
+    }
+    text[start..text.len()].trim_end()
+}
+
+priv fn push_tool_output(mut out: Vec<StyledLine>, name: str, output: str, layout: TranscriptLayout) {
+    let text = trim_blank_lines(output)
+    let diff = is_diff(text)
+    let limit = if diff { FOLDED_DIFF_ROWS } else { FOLDED_ROWS }
+    let hidden = if layout.unfolded { 0 } else { (std.bytes.count_byte(text, '\n') + 1).saturating_sub(limit) }
+    let from_end = name == "bash"
+    let start = if hidden > 0 && from_end { last_rows_start(text, limit) } else { 0 }
+    let end = if hidden > 0 && !from_end { first_rows_end(text, limit) } else { text.len() }
+    let more = one_span("  … ${count_lines(hidden, " more")} (ctrl+o)", .Faint)
+    if hidden > 0 && from_end { out.push(more.clone()) }
+    // Folded, a row is cut to fit. Unfolded, all of it shows, and the scrollback has whole lines to copy.
+    let cols = full_cols(layout)
+    let shown = text[start..end].clone()
+    let reader = DiffReader {}
+    if diff && start > 0 {
+        // What a line is depends on the hunk it is in, which may start among the lines above.
+        let above = text[0..start - 1].clone()
+        for line in above.split("\n") { let _ = diff_tint(mut reader, line) }
+    }
+    for line in shown.split("\n") {
+        let tint: Tint = if diff { diff_tint(mut reader, line) } else { .Muted }
+        let rows: Vec<str> = if !layout.unfolded {
+            [ui.tokens.fit_with(line, cols, .Right, layout.width_method)]
+        } else if layout.fullscreen {
+            wrapped(line, cols, layout.width_method)
+        } else {
+            [line.clone()]
+        }
+        for row in move rows { out.push(StyledLine { spans: [TextSpan { text: "  " }, TextSpan { text: row, tint }] }) }
+    }
+    if hidden > 0 && !from_end { out.push(more) }
+}
+
+/// Adds the title of a tool call after its `mark`. It is cut to one row, or shows every line of the call when `whole`. The size at its end stays in view.
+priv fn push_tool_title(mut out: Vec<StyledLine>, mark: TextSpan, name: str, detail: str, size: str, whole: bool, layout: TranscriptLayout) {
+    let method = layout.width_method
+    let cols = full_cols(layout)
+    let shown = if name == "bash" { "$" } else { name.clone() }
+    let title: Vec<TextSpan> = [mark.clone()]
+    if whole {
+        title.push(TextSpan { text: shown, tint: .Highlight, bold: true })
+        let lines = detail.split("\n")
+        for i in 0..lines.len() {
+            if !lines[i].is_empty() { title.push(TextSpan { text: if i == 0 { " ${lines[i]}" } else { lines[i].clone() } }) }
+            if i + 1 == lines.len() && !size.is_empty() { title.push(TextSpan { text: "  ${size}", tint: .Faint }) }
+            let line = StyledLine { spans: std.mem.replace(mut title, [TextSpan { text: "  " }]) }
+            if layout.fullscreen { push_folded(mut out, move line, if i == 0 { mark.text.len() } else { 2 }, [TextSpan { text: "  " }], cols + 2, method) } else { out.push(move line) }
+        }
+        return
+    }
+    // A line break is not a blank: what follows it may be a command of its own.
+    let row = if detail.contains("\n") { std.text.replace(detail, "\n", " ↵ ") } else { detail.clone() }
+    let used = ui.tokens.str_width_with(shown, method) + if size.is_empty() { 0 } else { ui.tokens.str_width_with(size, method) + 2 }
+    title.push(TextSpan { text: ui.tokens.fit_with(shown, cols, .Right, method), tint: .Highlight, bold: true })
+    if !row.is_empty() && used + 1 < cols { title.push(TextSpan { text: " ${ui.tokens.fit_with(row, cols - used - 1, .Right, method)}" }) }
+    if !size.is_empty() && used <= cols { title.push(TextSpan { text: "  ${size}", tint: .Faint }) }
+    out.push(StyledLine { spans: move title })
+}
+
+priv fn tool_lines(tool: ToolTitle, output: str, layout: TranscriptLayout) -> Vec<StyledLine> {
+    // What was read is in the file; how much of it was read is the useful part. A single line may be the reason that nothing was read.
+    let cut_off = output.ends_with(sanguine.core.READ_CUT_OFF)
+    let body = output[0..output.len() - if cut_off { sanguine.core.READ_CUT_OFF.len() } else { 0 }]
+    let read = std.bytes.count_byte(body, '\n') + if body.ends_with("\n") { 0 } else { 1 }
+    let folded_read = (tool.name == "read" || tool.name == "read_artifact") && read > 1 && !tool.failed && !layout.unfolded
+    let size = if !tool.note.is_empty() {
+        tool.note.clone()
+    } else if folded_read {
+        "${count_lines(read, "")}${if cut_off { ", truncated" } else { "" }}"
+    } else {
+        ""
+    }
+    let mark = if tool.failed { TextSpan { text: "✗ ", tint: .Error, bold: true } } else { TextSpan { text: "✓ ", tint: .Success } }
+    let out: Vec<StyledLine> = []
+    push_tool_title(mut out, mark, tool.name, tool.detail, size, layout.unfolded, layout)
+    if !folded_read && !output.trim().is_empty() { push_tool_output(mut out, tool.name, output, layout) }
+    out
+}
+
+/// A model's reply. Its text stops at a readable width, and its tables and code can take the whole window.
+priv fn reply_lines(source: str, layout: TranscriptLayout) -> Vec<StyledLine> {
+    let lines = markdown_lines(source, prose_cols(layout), full_cols(layout), layout.width_method)
+    if layout.fullscreen { fold_lines(move lines, full_cols(layout), layout.width_method) } else { lines }
+}
+
+priv fn transcript_lines(item: TranscriptItem, layout: TranscriptLayout) -> Vec<StyledLine> {
+    if item.tool is .Some(tool) { return tool_lines(tool, item.body, layout) }
+    let cols = prose_cols(layout)
+    let method = layout.width_method
+    match item.role {
+        "user" => wrap_tinted(item.body, cols, method, .Text, .User)
+        "assistant" => reply_lines(item.body, layout)
+        "error" => wrap_tinted("✗ ${item.body}", cols, method, .Error)
+        "warning" => wrap_tinted("warning: ${item.body}", cols, method, .Warning)
+        _ => wrap_tinted(item.body, cols, method, .Muted)
+    }
+}
+
+/// Tool calls and notes run together in a list; anything else is set apart by a blank row.
+priv fn listed(role: str) -> bool { role == "tool" || role == "system" || role == "warning" }
+
+/// Whether a blank row goes between what is on display and an item of `role` after it.
+priv fn sets_apart(s: AppState, role: str) -> bool {
+    !s.display_lines.is_empty() && !(listed(role) && s.last_shown_role == role)
+}
+
+/// Adds the rows of item `i`, which must follow those of the item before it.
+priv fn AppState.push_rows(mut s: AppState, i: u64) {
+    let lines = transcript_lines(s.transcript[i], s.layout)
+    let role = s.transcript[i].role.clone()
+    if !lines.is_empty() && sets_apart(s, role) { s.display_lines.push(StyledLine { spans: [] }) }
+    let start = s.display_lines.len()
+    s.item_rows.push(ItemRows { start, end: start + lines.len() })
+    if lines.is_empty() { return }
+    s.display_lines.append_move(move lines)
+    s.last_shown_role = role
+}
+
+/// Every text that reaches the transcript is sanitized here.
+pub fn AppState.push_item(mut s: AppState, item: TranscriptItem) {
+    let tool: Option<ToolTitle> = match item.tool {
+        .Some(t) => .Some(ToolTitle {
+            name: one_line(t.name),
+            detail: spell_out_lines(t.detail),
+            failed: t.failed,
+            note: one_line(t.note),
+        })
+        .None => .None
+    }
+    let body = match tool {
+        .None => sanitize_display_text(item.body).trim_end().clone()
+        // Only a command writes for a terminal.
+        .Some(t) if t.name == "bash" => output_text(item.body)
+        // A diff says what was written to a file, so it shows what a terminal would hide.
+        .Some(_) => if is_diff(item.body.trim_start()) { spell_out_lines(item.body) } else { sanitize_display_text(item.body) }
+    }
+    s.transcript.push(TranscriptItem { role: item.role.clone(), body, tool })
+    s.push_rows(s.transcript.len() - 1)
+}
+
+pub fn AppState.push_transcript_line(mut s: AppState, role: str, body: str) {
+    s.push_item(TranscriptItem { role: role.clone(), body: body.clone() })
+}
+
+/// Marks everything so far as written to scrollback.
+pub fn AppState.mark_flushed(mut s: AppState) { s.flushed_transcript_count = s.transcript.len() }
+
+/// How many of the rows are of items that the scrollback has.
+pub fn AppState.flushed_rows(s: AppState) -> u64 { if s.flushed_transcript_count > 0 { s.item_rows[s.flushed_transcript_count - 1].end } else { 0 } }
+
+priv const RESUMED: str = "resumed a session; Ctrl+F shows what came before"
+
+/// What there is to see at the start: the session that is resumed, and then every startup warning.
+pub fn AppState.open_transcript(mut s: AppState, move items: Vec<TranscriptItem>, warnings: [str]) {
+    s.replace_transcript(move items)
+    if s.flushed_transcript_count > 0 && !s.fullscreen { s.notify(RESUMED) }
+    for w in warnings { s.push_transcript_line("warning", w) }
+    // Inline, all of that goes to the scrollback with the first frame.
+    s.turn_ended = true
+}
+
+/// Goes from inline to fullscreen or back.
+pub fn AppState.switch_screen(mut s: AppState) {
+    s.fullscreen = !s.fullscreen
+    if s.status_notice == RESUMED { s.status_notice = "" }
+}
+
+/// Shows another conversation. Inline it starts with its last exchange, which says where the user is now.
+pub fn AppState.replace_transcript(mut s: AppState, move items: Vec<TranscriptItem>) {
+    s.transcript.clear()
+    s.display_lines.clear()
+    s.item_rows.clear()
+    s.old_items = 0
+    s.scroll_top = .None
+    let last: u64 = 0
+    for i in 0..items.len() {
+        if items[i].role == "user" { last = i }
+    }
+    s.mark_flushed()
+    for i in 0..items.len() {
+        if i == last { s.mark_flushed() }
+        s.push_item(items[i])
+    }
+}
+
+/// Lays the transcript out again when its width or folding changes. What was already written to scrollback stays written.
+pub fn AppState.set_layout(mut s: AppState, layout: TranscriptLayout) {
+    if s.layout == layout { return }
+    s.layout = layout
+    s.lay_out_again()
+}
+
+/// How much text is in `lines`, without blanks and rules, which depend on the width.
+priv fn text_in(lines: [StyledLine]) -> u64 {
+    let n: u64 = 0
+    for line in lines {
+        for span in line.spans {
+            if span.tint != .Faint { n += span.text.len() - std.bytes.count_byte(span.text, ' ') }
+        }
+    }
+    n
+}
+
+/// The row of `lines` with the text that comes after the first `passed` bytes of it, or else the last one.
+priv fn row_after(lines: [StyledLine], passed: u64) -> u64 {
+    let left = passed
+    for i in 0..lines.len {
+        let here = text_in(lines[i..i + 1])
+        if left < here { return i }
+        left -= here
+    }
+    lines.len.saturating_sub(1)
+}
+
+/// Lays out the items from `first` up to `end`, after the rows of those before them. Later items lose their rows.
+priv fn AppState.lay_out_items(mut s: AppState, first: u64, end: u64) {
+    s.display_lines.truncate(if first > 0 { s.item_rows[first - 1].end } else { 0 })
+    s.item_rows.truncate(first)
+    let shown = first
+    while shown > 0 && s.item_rows[shown - 1].start == s.item_rows[shown - 1].end { shown -= 1 }
+    if shown > 0 { s.last_shown_role = s.transcript[shown - 1].role.clone() }
+    for i in first..end { s.push_rows(i) }
+}
+
+/// Lays out the last of the items that have the rows of another layout. What is below it stays where it is in the view.
+priv fn lay_out_older(mut s: AppState) {
+    let i = s.old_items - 1
+    let was = s.item_rows[i]
+    let below: Vec<StyledLine> = []
+    while s.display_lines.len() > was.end {
+        if s.display_lines.try_pop() is .Some(line) { below.push(move line) }
+    }
+    below.reverse()
+    let later = s.item_rows.view_of()[i + 1..s.item_rows.len()].to_vec()
+    let role = s.last_shown_role.clone()
+    s.lay_out_items(i, i + 1)
+    if !below.is_empty() { s.last_shown_role = role }
+    let now = s.display_lines.len()
+    s.display_lines.append_move(move below)
+    for r in later { s.item_rows.push(ItemRows { start: r.start + now - was.end, end: r.end + now - was.end }) }
+    if s.scroll_top is .Some(top) && top > was.start { s.scroll_top = .Some((top + now).saturating_sub(was.end)) }
+    if s.view.top > was.start { s.view.top = (s.view.top + now).saturating_sub(was.end) }
+    s.view.end_top = (s.view.end_top + now).saturating_sub(was.end)
+    s.old_items = i
+}
+
+/// The row where item `i` starts. The reply in progress is behind the blank row that sets it apart.
+priv fn item_start(s: AppState, i: u64) -> u64 {
+    if i < s.item_rows.len() { s.item_rows[i].start } else { s.display_lines.len() + if sets_apart(s, "assistant") { 1 } else { 0 } }
+}
+
+priv fn item_lines(s: AppState, i: u64) -> [StyledLine] from { s } {
+    if i < s.item_rows.len() { s.display_lines.view_of()[s.item_rows[i].start..s.item_rows[i].end] } else { s.live.rows.view_of() }
+}
+
+/// The row that `p` is in now. It is negative when there are too few rows above.
+priv fn place_row(s: AppState, p: Place) -> i64 { (item_start(s, p.item) + row_after(item_lines(s, p.item), p.text)).to_i64() + p.rows }
+
+/// The place of a view with the row `top` at its top. The first item that starts in the view stays where it is, or else the text at the top does.
+priv fn place_at(s: AppState, top: u64) -> Place {
+    let item = s.transcript.len()
+    while item > 0 && item_start(s, item - 1) >= top { item -= 1 }
+    if item > 0 && item_start(s, item) >= top + s.view.rows { item -= 1 }
+    let lines = item_lines(s, item)
+    let text = text_in(lines[0..std.num.min<u64>(top.saturating_sub(item_start(s, item)), lines.len)])
+    Place { item, text, rows: top.to_i64() - place_row(s, Place { item, text }) }
+}
+
+/// Lays out what is below the top of the view, or what the scrollback does not have yet. The rest keeps its rows until it is about to show: a long session takes too long to lay out for every width of a window that is dragged.
+priv fn AppState.lay_out_again(mut s: AppState) {
+    let all = s.transcript.len()
+    let scrolled = s.layout.fullscreen && s.scroll_top is .Some(_)
+    let first = if scrolled { std.num.min<u64>(s.place.item, all) } else if s.layout.fullscreen { all } else { s.flushed_transcript_count }
+    s.lay_out_items(first, all)
+    s.old_items = first
+    if !scrolled { return }
+    s.live.lay_out(s.layout)
+    // The view also shows rows above it, which need this layout too.
+    while s.old_items > 0 && s.item_rows[s.old_items - 1].end.to_i64() > place_row(s, s.place) { lay_out_older(mut s) }
+    s.scroll_top = .Some(std.num.max<i64>(place_row(s, s.place), 0).to_u64())
+}
+
+/// Scrolls by half a view. At the end, the view follows what comes.
+pub fn AppState.page(mut s: AppState, up: bool) {
+    let step = s.view.rows / 2 + 1
+    // What comes into view needs the rows of this layout first.
+    while up && s.old_items > 0 && s.item_rows[s.old_items - 1].end + step > s.view.top { lay_out_older(mut s) }
+    s.view.top = std.num.min<u64>(if up { s.view.top.saturating_sub(step) } else { s.view.top + step }, s.view.end_top)
+    s.scroll_top = if s.view.top == s.view.end_top { .None } else { .Some(s.view.top) }
+    s.place = place_at(s, s.view.top)
+}
+
+/// Which item is the prompt that no turn has taken yet.
+pub fn AppState.unread_prompt(s: AppState) -> Option<u64> {
+    if s.sent is .None { return .None }
+    let i = s.transcript.len()
+    while i > s.flushed_transcript_count {
+        i -= 1
+        if s.transcript[i].role == "user" { return .Some(i) }
+    }
+    .None
+}
+
+/// Takes that prompt out of the transcript again, and returns what it said there.
+pub fn AppState.drop_unread_prompt(mut s: AppState) -> Option<str> {
+    let at = s.unread_prompt()
+    s.sent = .None
+    let .Some(i) = at else { return .None }
+    let item = s.transcript.try_remove(i)
+    s.lay_out_items(i, s.transcript.len())
+    s.old_items = std.num.min<u64>(s.old_items, i)
+    if item is .Some(prompt) { .Some(prompt.body) } else { .None }
+}

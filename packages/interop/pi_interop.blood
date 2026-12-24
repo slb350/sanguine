@@ -1,43 +1,12 @@
 namespace sanguine.interop
 
-priv fn looks_like_env_var_name(s: str, has_dollar: bool) -> bool {
-    let t = s.trim()
-    if t.is_empty() {
-        return false
-    }
-    let b0 = t.byte(0)
-    if !(b0 >= 'A' && b0 <= 'Z') {
-        return false
-    }
-    let has_underscore = false
-    for i in 0..t.len() {
-        let b = t.byte(i)
-        if b == '_' {
-            has_underscore = true
-        }
-        let ok = (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-        if !ok {
-            return false
-        }
-    }
-    // Without leading `$`, require an underscore (e.g. `OPENAI_API_KEY`) so opaque uppercase+digit
-    // literal tokens are never misclassified as env var names and leaked in reports!
-    has_dollar || has_underscore
-}
-
 priv fn extract_pi_api_key_env(raw: str) -> str {
     let t = raw.trim()
     if t.starts_with("$") {
-        let stripped = t[1..t.len()]
-        if looks_like_env_var_name(stripped, true) {
-            return stripped.clone()
-        }
-        return ""
+        let name = if t.starts_with("$${") && t.ends_with("}") { t[2..t.len() - 1].trim() } else { t[1..t.len()].trim() }
+        return if sanguine.core.is_env_name(name, true) { name.clone() } else { "" }
     }
-    if looks_like_env_var_name(t, false) {
-        return t
-    }
-    ""
+    if sanguine.core.is_env_name(t) { t.clone() } else { "" }
 }
 
 priv fn parse_pi_models_json(

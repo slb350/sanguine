@@ -1,0 +1,197 @@
+namespace sanguine.tui
+
+/// A prompt with a paste between its words: what the prompt line shows, and what the model gets.
+priv const PROMPT_SHOWN: str = "explain [paste #1, 2 lines] please"
+priv const PROMPT_SENT: str = "explain one\n\ttwo\n please"
+
+/// Pastes `text`, which a terminal puts between two markers.
+priv fn paste_in(mut st: AppState, text: str) {
+    let raw = "\u{1b}[200~${text}\u{1b}[201~"
+    let _ = handle_terminal_event(mut st, .Paste { span: std.bytes.Span { off: 6, len: text.len().to_u32() } }, raw)
+}
+
+priv fn write_prompt(mut st: AppState) {
+    let _ = st.input.insert("explain ")
+    paste_in(mut st, "one\r\ttwo\r")
+    let _ = st.input.insert(" please")
+}
+
+test "a paste of several lines is a mark in the prompt and whole in what is sent" {
+    let code = "def f(x):\n\tif x:\n\n\t\treturn 1\n"
+    for line_end in ["\r", "\r\n", "\n"] {
+        let st = layout_state(true)
+        let _ = st.input.insert("explain ")
+        paste_in(mut st, std.text.replace(code, "\n", line_end))
+        let _ = st.input.insert(" please")
+        assert st.input.text() == "explain [paste #1, 4 lines] please"
+        assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: "explain ${code} please" }
+        assert plain_rows(st.display_lines) == ["explain def f(x):", "    if x:", "", "        return 1", " please"]
+    }
+}
+
+test "a pasted line is ordinary text, without the line break at its end" {
+    for (pasted, shown) in [("make test\r", "make test"), ("make test\r\n", "make test"), ("a\tb", "a    b"), ("\u{1b}[31mred\u{1b}[0m", "red"), ("\r", "")] {
+        let st = layout_state(false)
+        paste_in(mut st, pasted)
+        assert st.input.text() == shown
+    }
+    // Providers refuse a prompt that is blank.
+    let blank = layout_state(false)
+    paste_in(mut blank, "\r \r\r")
+    assert !blank.input.text().contains("paste") && key(mut blank, terminal.KEY_ENTER) == .Redraw
+}
+
+test "a mark that the user has changed is what it looks like, and the others are still pastes" {
+    let st = layout_state(false)
+    paste_in(mut st, "one\rtwo")
+    let _ = key(mut st, terminal.KEY_BACKSPACE)
+    paste_in(mut st, "three\rfour")
+    assert st.input.text() == "[paste #1, 2 lines[paste #2, 2 lines]"
+    assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: "[paste #1, 2 linesthree\nfour" }
+}
+
+test "a paste stays as it is when it has the mark of another in it" {
+    let st = layout_state(false)
+    paste_in(mut st, "[paste #2, 2 lines]\rone")
+    paste_in(mut st, "[paste #1, 2 lines]\rtwo")
+    assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: "[paste #2, 2 lines]\none[paste #1, 2 lines]\ntwo" }
+}
+
+test "a prompt that comes back has its marks again and is sent as it was" {
+    let ways: Vec<UiMsg> = [
+        .AgentEv { ev: .PromptUnsent { text: PROMPT_SENT } },
+        .RewindApplied { leaf_id: "n", scope: .Both, transcript: [], prompt: .Some(PROMPT_SENT) },
+        .RewindFailed { message: "no such file", restore_prompt: PROMPT_SENT },
+    ]
+    for way in ways {
+        let st = layout_state(true)
+        write_prompt(mut st)
+        assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: PROMPT_SENT }
+        let _ = handle_msg(mut st, way.clone())
+        assert st.input.text() == PROMPT_SHOWN && key(mut st, terminal.KEY_ENTER) == .StartTurn { text: PROMPT_SENT }
+    }
+}
+
+test "a prompt that waits for an image comes back with its marks too" {
+    for cancelled in [true, false] {
+        let st = layout_state(true)
+        let _ = key(mut st, 'v', terminal.MOD_CTRL)
+        let _ = st.input.insert("  ")
+        write_prompt(mut st)
+        let _ = key(mut st, terminal.KEY_ENTER)
+        assert st.held_submit == .Some((PROMPT_SENT, false)) && st.input.is_empty()
+        if cancelled { let _ = key(mut st, terminal.KEY_ESCAPE) } else { let _ = handle_msg(mut st, .PasteDone { block: .None, notice: "there is no image" }) }
+        assert st.input.text() == PROMPT_SHOWN
+    }
+}
+
+test "a draft goes through a rewind with its pastes" {
+    let st = layout_state(true)
+    st.checkpoint_rows = [CheckpointRow { entry_id: "e1", before_id: "e0", oid: "o1", note: "n" }]
+    st.overlay = .Rewind
+    st.rewind_diff_loaded = true
+    write_prompt(mut st)
+    assert key(mut st, terminal.KEY_ENTER) == .ConfirmRewind { entry_id: "e1", oid: "o1", scope: .Both, saved_prompt: PROMPT_SENT }
+}
+
+test "a prompt with line breaks from outside its pastes comes back as one mark" {
+    let st = layout_state(false)
+    paste_in(mut st, "a\rb")
+    st.input.clear()
+    // After `--continue`, prompts come back that no paste of this run is in.
+    for (text, shown) in [("first\n\tsecond", "[paste #2, 2 lines]"), ("x\na\nb\ny", "[paste #3, 4 lines]"), ("see a\nb", "see [paste #1, 2 lines]"), ("one line", "one line")] {
+        let _ = handle_msg(mut st, .AgentEv { ev: .PromptUnsent { text: text.clone() } })
+        assert st.input.text() == shown && key(mut st, terminal.KEY_ENTER) == .StartTurn { text: text.clone() }
+    }
+}
+
+test "the same paste has the same mark, and one that begins like another keeps its own" {
+    let st = layout_state(false)
+    for text in ["a\rb", "a\rb\rc", "a\rb"] { paste_in(mut st, text) }
+    let shown = "[paste #1, 2 lines][paste #2, 3 lines][paste #1, 2 lines]"
+    let sent = "a\nba\nb\nca\nb"
+    assert st.input.text() == shown && key(mut st, terminal.KEY_ENTER) == .StartTurn { text: sent.clone() }
+    let _ = handle_msg(mut st, .AgentEv { ev: .PromptUnsent { text: sent } })
+    assert st.input.text() == shown
+}
+
+test "a command gets the text of the pastes behind it" {
+    for (cmd, pasted, wanted) in [
+        ("/deploy ", "  one\r\ttwo", EventOutcome.ExtCommand { cmd: "/deploy", args: "  one\n\ttwo" }),
+        ("/compact keep ", "a\rb", EventOutcome.Compact { instructions: "keep a\nb" }),
+        // A name that was copied together with a blank line.
+        ("/skill:", "review\r\r", EventOutcome.LoadSkill { name: "review" }),
+        ("/skill ", "review\r\r", EventOutcome.LoadSkill { name: "review" }),
+        ("/mode ", "manual\r\r", EventOutcome.SwitchMode { mode: .Manual }),
+        ("/rewind ", "o1\r\r", EventOutcome.PreviewRewind { entry_id: "e1", oid: "o1" }),
+    ] {
+        let st = layout_state(false)
+        st.ext_commands = ["/deploy"]
+        st.checkpoint_rows = [CheckpointRow { entry_id: "e1", before_id: "e0", oid: "o1", note: "n" }]
+        let _ = st.input.insert(cmd)
+        paste_in(mut st, pasted)
+        assert key(mut st, terminal.KEY_ENTER) == wanted
+    }
+}
+
+test "a command that nobody knows stays in the prompt with its marks" {
+    let st = layout_state(false)
+    let _ = st.input.insert("/deplyo ")
+    paste_in(mut st, "x\ry")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    assert st.input.text() == "/deplyo [paste #1, 2 lines]" && st.status_notice.contains("/deplyo [paste #1, 2 lines]")
+}
+
+test "what is in a paste is never a command" {
+    let st = layout_state(false)
+    paste_in(mut st, "/quit\rnow")
+    assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: "/quit\nnow" }
+    let image: sanguine.core.ContentBlock = .Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }
+    let _ = key(mut st, 'v', terminal.MOD_CTRL)
+    paste_in(mut st, "/quit\rnow")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    let _ = handle_msg(mut st, .PasteDone { block: .Some(image.clone()), notice: "" })
+    assert drain_held_submit(mut st) == .StartTurn { text: "/quit\nnow", images: [image] } && st.status_notice.is_empty()
+}
+
+test "the list of waiting prompts and the text on the way out have the text of a paste" {
+    let st = busy_state()
+    write_prompt(mut st)
+    assert key(mut st, terminal.KEY_ENTER) == .QueueSteer { text: PROMPT_SENT }
+    assert plain_rows(notice_lines(st, false)) == ["steer  explain one     two  please"]
+    let _ = key(mut st, 'v', terminal.MOD_CTRL)
+    paste_in(mut st, "three\rfour")
+    let _ = key(mut st, terminal.KEY_ENTER)
+    let out = sanitize_display_text(format_inline_transition_output(mut st, .ExitFromInline { erase_rows: 0 }))
+    assert out.contains("not sent: explain one\n    two\n please\n") && out.contains("not sent: three\nfour\n")
+}
+
+test "text behind a character that starts an escape sequence in some terminals reaches the model" {
+    for rest in ["", "\nand the second line"] {
+        let st = layout_state(false)
+        paste_in(mut st, "the street is HauptstraÃ\u{9f}e 5; do not delete the other rows${rest}")
+        assert key(mut st, terminal.KEY_ENTER) == .StartTurn { text: "the street is HauptstraÃ\u{fffd}e 5; do not delete the other rows${rest}" }
+    }
+}
+
+test "a paste that the library drops leaves a warning with the limit" {
+    for (body, dropped) in [(std.text.repeat("x", 1_048_577), true), (std.text.repeat("x", 1_048_576), false), ("a\u{3}b", true)] {
+        let st = layout_state(false)
+        let raw = std.bytes.of_str("\u{1b}[200~${body}\u{1b}[201~")
+        let keys = terminal.input_stream()
+        let rx = std.bytes.Bytes.new()
+        // It arrives in pieces, as it does in the app.
+        for piece in 0..raw.len() / 4096 + 1 {
+            rx.push_bytes(raw.view_of()[piece * 4096..std.num.min<u64>((piece + 1) * 4096, raw.len())])
+            let ev = terminal.decode(mut keys, rx.view_of(), 1)
+            let _ = handle_terminal_event(mut st, ev, rx.view_of())
+            terminal.compact_input(mut keys, mut rx)
+        }
+        assert st.input.is_empty() == dropped
+        assert (st.notice_level == .Warning && st.status_notice.contains("dropped") && st.status_notice.contains("1 MiB")) == dropped
+    }
+    let st = layout_state(false)
+    for raw in ["\u{1b}[99~", ""] {
+        assert handle_terminal_event(mut st, .Unknown { span: std.bytes.Span { off: 0, len: 5 } }, raw) == .None && st.status_notice.is_empty()
+    }
+}

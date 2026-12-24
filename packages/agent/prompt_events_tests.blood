@@ -1,0 +1,127 @@
+namespace sanguine.agent
+
+/// An extension that steers while the second model step runs.
+priv layer LateSteer(steps: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(point: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .PostRequest { let _ = std.sync.Shared.with(steps) { a => a.fetch_add(1, .SeqCst) } }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        let done = std.sync.Shared.with(steps) { a => a.load(.SeqCst) }
+        if done != 2 { return [] }
+        let _ = std.sync.Shared.with(steps) { a => a.fetch_add(100, .SeqCst) }
+        [.Steer { text: "late" }]
+    }
+}
+
+priv layer DiffTool: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { false }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(_name: str, _args: str, _cwd: str, _sid: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput { blocks: [.Text { text: "edited a.py" }], diff_preview: .Some("@@ -1 +1 @@\n-x\n+y\n") }
+    }
+}
+
+priv fn chunk(text: str) -> sanguine.llm.StubResponse { sanguine.llm.StubResponse { chunks: [std.bytes.of_str(text)] } }
+
+priv fn says(text: str) -> sanguine.llm.StubResponse {
+    chunk("data: {\"choices\":[{\"delta\":{\"content\":\"${text}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+}
+
+test "each prompt is announced when the model gets it, a steer before the follow-ups that already wait" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let call = chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([move call, says("a1"), says("a2"), says("a3"), says("a4")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let steps = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move steps)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), LateSteer(steps), sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = AgentSession.new("s1", "/w", "/sessions/s1.jsonl", move spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let sink = ev_ch.sink()
+        defer std.sync.Sink.release(move sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let _ = inbox.send(.UserFollowUp { text: "later", typed: true })
+        let _ = inbox.send(.UserSteer { text: "now", typed: true })
+        let _ = inbox.send(.UserFollowUp { text: "last", typed: true })
+        assert run_turn(mut sess, "go", inbox, sink, cs.token()) == .Completed
+
+        let trace: Vec<str> = []
+        while ev_ch.try_recv() is .Ok(ev) {
+            match move ev {
+                .PromptTaken { text, .. } => trace.push("> ${text}")
+                .TextDelta { text } => trace.push(text)
+                .ToolCallEnd { name, .. } => trace.push(name)
+                _ => {}
+            }
+        }
+        assert trace == ["> go", "> now", "edit", "a1", "> late", "a2", "> later", "a3", "> last", "a4"]
+
+        let sent: Vec<str> = []
+        for e in sess.active_branch() {
+            let .Message { msg } = e.kind else { continue }
+            if msg.role == .User { sent.push(msg.text()) }
+            // The change an edit made is kept for the user, and never sent.
+            for b in msg.blocks {
+                if b is .ToolResult { diff, .. } { assert diff == .Some("@@ -1 +1 @@\n-x\n+y\n") }
+            }
+        }
+        assert sent == ["go", "now", "late", "later", "last"]
+        let (req, _) = build_request(sess.active_branch().view_of(), 100_000)
+        for m in req.messages {
+            for b in m.blocks { assert !(b is .ToolResult { diff: .Some(_), .. }) }
+        }
+    }
+}
+
+test "the text blocks of one reply are set apart as they stream, as they are when the session is resumed" {
+    let ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move ch)
+    let sink = ch.sink()
+    defer std.sync.Sink.release(move sink)
+    let d = StepDraft { blocks: [], open: false, stop_reason: .EndTurn, saw_done: false, err_msg: .None }
+    let events: Vec<sanguine.llm.StreamEvent> = [
+        .TextDelta { text: "" }, .BlockEnd, .TextDelta { text: "one" }, .TextDelta { text: " more" }, .BlockEnd,
+        .ThinkingDelta { text: "hm" }, .BlockEnd, .TextDelta { text: "" }, .TextDelta { text: "two" }, .BlockEnd,
+    ]
+    for ev in move events { apply_stream_event(mut d, move ev, sink) }
+    let shown = std.bytes.Bytes.new()
+    while ch.try_recv() is .Ok(ev) {
+        if ev is .TextDelta { text } { shown.push_str(text) }
+    }
+    assert (shown.to_str() ?? "") == "one more\n\ntwo"
+    let stored = match finish_step(move d, "anthropic") {
+        .Finished { blocks, .. } => sanguine.core.Message { role: .Assistant, blocks }.text()
+        _ => ""
+    }
+    assert stored == "one more\n\ntwo"
+}
+
+test "the diff kept of an edit ends at a line end and says how much is left out" {
+    let long = "@@ -0,0 +1,900 @@\n${std.text.repeat("+${std.text.repeat("✓", 20)}\n", 900)}"
+    let kept = bounded_diff(long)
+    let end = kept.rfind("\n") ?? 0
+    assert kept.len() < 33_000 && end > 32_000 && long.starts_with(kept[0..end + 1])
+    assert kept[end + 1..kept.len()] == "… ${long.len() - end} more bytes"
+    assert bounded_diff("@@ -1 +1 @@\n-x\n+y\n") == "@@ -1 +1 @@\n-x\n+y\n"
+}
+
+test "a session that is opened again knows how full its context is" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = AgentSession.new("s", "/w", "", spec.clone(), lvl, .Auto, "")
+    assert sess.measure_context().percent_used() == 0
+    sess.active_leaf = .Some(sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("word ", spec.n_ctx / 2)) }))
+    let budget = sess.measure_context()
+    assert budget.percent_used() > 30 && budget.history_tokens > 0 && budget.n_ctx == spec.n_ctx && sess.last_budget == budget
+    assert budget.snapshot() == sanguine.core.ContextBudgetSnapshot { n_ctx: spec.n_ctx, history_tokens: budget.history_tokens }
+}

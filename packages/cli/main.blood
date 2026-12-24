@@ -61,24 +61,8 @@ pub fn main() -> u8 {
                     write_stdout(sanguine.interop.format_inspect_report(inv))
                     0u8
                 }
-                .InteropImport { src_path, dest_path } => {
-                    let dest = dest_path ?? std.path.join(cwd, "AGENTS.md")
-                    let res = try sanguine.interop.import_rule_snippet(src_path, dest)
-                    match move res {
-                        .Ok(_) => {
-                            write_stdout("Imported snippet from `${src_path}` into `${dest}` (source untouched).\n")
-                            0u8
-                        }
-                        .Err(_) => {
-                            write_stderr("sanguine interop import: refused or failed copying `${src_path}` to `${dest}`")
-                            1u8
-                        }
-                    }
-                }
-                .Doctor => {
-                    write_stdout(build_doctor_report())
-                    0u8
-                }
+                .InteropImport { src_path, dest_path } => run_interop_import(src_path, dest_path ?? std.path.join(cwd, "AGENTS.md"))
+                .Doctor => run_doctor(cwd)
                 .ModelsList => run_models_list(cwd)
                 .ModelsRefresh => run_models_refresh()
                 .Print { prompt, model, mode, session_id, continue_last, flags } => {

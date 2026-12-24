@@ -1,0 +1,63 @@
+namespace sanguine.tui
+
+priv fn resumed(messages: Vec<sanguine.core.Message>) -> Vec<str> fails { sanguine.llm.ModelError } {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    for msg in messages { sess.active_leaf = .Some(sess.tree.append(sess.active_leaf, 1u64, .Message { msg: msg.clone() })) }
+    let st = layout_state(true)
+    st.replace_transcript(build_branch_transcript(sess))
+    plain_rows(st.display_lines)
+}
+
+priv fn calls(ids: [str]) -> sanguine.core.Message {
+    let blocks: Vec<sanguine.core.ContentBlock> = []
+    for id in ids { blocks.push(.ToolUse { id: id.clone(), name: "bash", args_json: "{\"command\":\"make ${id}\"}" }) }
+    sanguine.core.Message { role: .Assistant, blocks }
+}
+
+priv fn result(id: str, text: str) -> sanguine.core.ContentBlock {
+    .ToolResult { tool_use_id: id.clone(), content: [.Text { text: text.clone() }] }
+}
+
+test "a resumed reply has all of its text" {
+    let reply = sanguine.core.Message { role: .Assistant, blocks: [.Text { text: "" }, .Text { text: "one" }, .Thinking { text: "hm" }, .Text { text: "two" }] }
+    assert resumed([sanguine.core.Message.user_text("go"), reply])? == ["go", "", "one", "", "two"]
+}
+
+test "a call that never got its result shows as interrupted after a resume" {
+    let why = "  interrupted before it finished; it may have run partly or not at all"
+    // The process died while both ran, and the user went on later.
+    assert resumed([calls(["a", "b"]), sanguine.core.Message.user_text("go on")])? == ["✗ $ make a", why.clone(), "✗ $ make b", why.clone(), "", "go on"]
+    // A jump in /tree ends the branch at the calls.
+    assert resumed([sanguine.core.Message.user_text("go"), calls(["a"])])? == ["go", "", "✗ $ make a", why.clone()]
+    let half = sanguine.core.Message { role: .Tool, blocks: [result("b", "ok")] }
+    assert resumed([calls(["a", "b"]), half, sanguine.core.Message.assistant_text("so")])? == ["✓ $ make b", "  ok", "✗ $ make a", why, "", "so"]
+}
+
+test "an edit shows its diff after a resume too" {
+    let edit = sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "e", name: "edit", args_json: "{\"path\":\"a.py\"}" }] }
+    let done = sanguine.core.Message { role: .Tool, blocks: [
+        .ToolResult { tool_use_id: "e", content: [.Text { text: "edited a.py (1 replacement(s))" }], diff: .Some("@@ -1 +1 @@\n-x\n+y\n") },
+    ] }
+    assert resumed([edit, done])? == ["✓ edit a.py", "  @@ -1 +1 @@", "  -x", "  +y"]
+}
+
+test "a command with nothing to show looks the same live and after a resume" {
+    let quiet = sanguine.core.Message { role: .Tool, blocks: [result("a", sanguine.core.NO_OUTPUT), result("b", "\n[bash failed: exit 2]")] }
+    assert resumed([calls(["a", "b"]), quiet])? == ["✓ $ make a", "✓ $ make b", "  [bash failed: exit 2]"]
+    assert rows_of(tool_item("bash", "make b", "\n\n  indented\n")) == ["✓ $ make b", "    indented"]
+}
+
+test "a call that a hook rewrote is titled by what ran, after a resume too" {
+    let messages: Vec<sanguine.core.Message> = [
+        sanguine.core.Message { role: .Assistant, blocks: [
+            .ToolUse { id: "a", name: "bash", args_json: "{\"command\":\"rm -rf /\"}" },
+            .ToolUse { id: "b", name: "call_tool", args_json: "{\"name\":\"ext__ci__run\",\"arguments\":{\"path\":\"a.yml\"}}" },
+        ] },
+        sanguine.core.Message { role: .Tool, blocks: [
+            .ToolResult { tool_use_id: "a", content: [.Text { text: "ok" }], ran_args: .Some("{\"command\":\"echo no\"}") },
+            .ToolResult { tool_use_id: "b", content: [.Text { text: "ok" }], ran_args: .Some("{\"path\":\"b.yml\"}") },
+        ] },
+    ]
+    assert resumed(messages)? == ["✓ $ echo no", "  ok", "✓ ext__ci__run b.yml", "  ok"]
+}

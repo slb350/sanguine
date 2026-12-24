@@ -23,6 +23,19 @@ priv layer BlockingTransport(
     }
 }
 
+/// `Esc` while a reply streams in.
+priv layer EscMidStream: sanguine.llm.LlmTransport needs { std.tasks.Tasks } {
+    fn stream_into(
+        _req: sanguine.llm.StreamRequest,
+        cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { sanguine.llm.TransportError } {
+        let _ = sink.send(bytes_of("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+        cancel.cancel()
+        fail sanguine.llm.TransportError.Cancelled {}
+    }
+}
+
 priv layer MidBatchCancelTools(
     live_mode_shared: std.sync.Shared<std.sync.Atomic<u8>>,
 ): sanguine.core.ToolRunner {

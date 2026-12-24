@@ -1,0 +1,48 @@
+namespace sanguine.agent.tests
+
+test "a tree row names the role, and the tools called or what they returned when there is no text" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    let messages: Vec<sanguine.core.Message> = [
+        sanguine.core.Message.user_text("fix it\nplease"),
+        sanguine.core.Message { role: .Assistant, blocks: [
+            .ToolUse { id: "t1", name: "read", args_json: "{}" },
+            .ToolUse { id: "t2", name: "grep", args_json: "{}" },
+        ] },
+        sanguine.core.Message { role: .Tool, blocks: [
+            .ToolResult { tool_use_id: "t1", content: [.Text { text: "\nfirst\tline\nsecond" }] },
+            .ToolResult { tool_use_id: "t2", content: [.Text { text: "hit" }] },
+        ] },
+        sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "t3", content: [.Image { media_type: .Png, artifact_id: "i", width: 4, height: 3 }] }] },
+        sanguine.core.Message { role: .Assistant, blocks: [.Text { text: std.text.repeat("x", 70) }] },
+    ]
+    let hidden = "\u{1b}[0m\n\u{1b}[1;32m \n\u{1b}[31mreal\u{1b}[0m\nmore"
+    messages.push(sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "t4", content: [.ArtifactRef { artifact_id: "a", preview: " \n", byte_len: 9 }, .Text { text: hidden }] }] })
+    messages.push(sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "t5", content: [.Text { text: " \n" }] }] })
+    for msg in messages { let _ = sess.tree.append(.None, 1u64, .Message { msg: msg.clone() }) }
+    let labels: Vec<str> = []
+    for row in sanguine.agent.build_tree_rows(sess) { labels.push(row.label.clone()) }
+    assert labels == ["user: fix it...", "assistant: read, grep", "tool: first line...", "tool: image", "assistant: ${std.text.repeat("x", 60)}...", "tool: real...", "tool: (no output)"]
+}
+
+test "a tree row is cut between characters, and shows a checkpoint and a summary on one line" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s", "/w", "", spec, lvl, .Auto, "")
+    let kinds: Vec<sanguine.core.EntryKind> = [
+        .Message { msg: sanguine.core.Message.user_text("a${std.text.repeat("✓", 30)}") },
+        .Message { msg: sanguine.core.Message.user_text("${std.text.repeat("x", 60)} \n") },
+        .Message { msg: sanguine.core.Message.user_text("hello${std.text.repeat(" ", 80)}\u{1b}P1$$r0m\u{1b}\\") },
+        .Message { msg: sanguine.core.Message.user_text("\u{1b}]0;a title\u{7}\n\u{1b}]8;;https://a.b\u{1b}\\link\u{1b}]8;;\u{1b}\\ \n\n") },
+        .Message { msg: sanguine.core.Message.user_text("\u{1b}(B\u{1b}[m \u{1b}7plain\u{1b}$$(C text\n") },
+        .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.Thinking { text: "hm" }] } },
+        .Checkpoint { oid: "0123456789abcdef0123456789abcdef01234567", note: "\nfix\nit" },
+        .CompactionCheckpoint { compacted_up_to_id: "1", summary: "Goal: x\nState: y", state_json: "{}" },
+    ]
+    for kind in move kinds { let _ = sess.tree.append(.None, 1u64, move kind) }
+    let labels: Vec<str> = []
+    for row in sanguine.agent.build_tree_rows(sess) { labels.push(row.label.clone()) }
+    assert labels == [
+        "user: a${std.text.repeat("✓", 19)}...", "user: ${std.text.repeat("x", 60)}", "user: hello", "user: link", "user: plain text", "assistant: (no text)",
+        "checkpoint 0123456789ab: fix...", "compact: Goal: x...",
+    ]
+}

@@ -92,6 +92,27 @@ test "shadow git snapshot records worktree without modifying real .git and skips
     }
 }
 
+test "a snapshot stays out of ignored folders, and finds the repositories in the others" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ignored-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = tmp.join("repo")?
+        init_test_git_repo(repo)?
+        for dir in ["node_modules/pkg", "vendor/lib", "vendor/target/deep"] { init_test_git_repo(std.path.join(repo, dir))? }
+        std.sys.write_text(std.path.join(repo, ".gitignore"), "node_modules/\n")?
+        std.sys.write_text(std.path.join(repo, "vendor/.gitignore"), "target\n")?
+        let kept = tmp.join("checkpoints")?
+        provide { sanguine.tools.LiveCheckpoints(kept.clone()) } {
+            // The second snapshot finds what the first one has written.
+            for turn in ["one.txt", "two.txt"] {
+                assert preview_of(repo, turn, b"before\n", b"after\n")?.contains("-after")
+                let excluded = std.text.join([(try std.sys.Fs.read_text(std.path.join(std.path.join(kept, e.name), "info/exclude"))).ok() ?? "" for e in std.sys.Fs.list(kept)?], "")
+                assert excluded.contains("/vendor/lib/\n") && !excluded.contains("node_modules/pkg") && !excluded.contains("target/deep")
+            }
+        }
+    }
+}
+
 test "a snapshot is byte-exact whatever .gitattributes says" {
     provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-")?

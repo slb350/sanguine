@@ -1,0 +1,201 @@
+namespace sanguine.cli
+
+test "doctor prints what the config says without its escape codes" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        for toml in ["default_model = \"lab/x\\u001b]52;c;ZXZpbA==\\u0007y\"\n", "\"mo\\u001b[31mde\" = 1\n"] {
+            std.sys.write_text("/home/tester/.sanguine/config.toml", toml)?
+            let report = build_doctor_report("/w")
+            assert !report.contains("\u{1b}") && !report.contains("\u{7}")
+            assert report.contains("lab/x") || report.contains("INVALID")
+        }
+    }
+}
+
+test "models refresh and models list stop at a config they cannot read" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Process.Test, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc,
+        sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Captured([]),
+    } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        std.sys.write_text("/home/tester/.sanguine/config.toml", "mod = \"manual\"\n")?
+        assert run_models_list("/w") == 2 && run_models_refresh() == 2
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("`mod`") && std.sys.Stdio.CaptureControl.stdout_bytes().is_empty()
+    }
+}
+
+test "a config that can't be looked up is an error, and not the defaults" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.TestControl.set("HOME", "/${std.text.repeat("x", 300)}")
+        assert (try read_config()) is .Err(e) && e.message.contains("config.toml")
+        assert build_doctor_report("/w").contains("INVALID")
+    }
+}
+
+test "a config that can't be read says why, and doctor then exits with 1" {
+    provide { std.sys.Env.Test, std.sys.SystemFs, std.sys.Random.Live, std.sys.Clock.Live, std.sys.Stdio.Capture } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-config-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        std.sys.Env.TestControl.set("HOME", tmp.path())
+        assert run_doctor("/w") == 0
+        let path = tmp.join(".sanguine/config.toml")?
+        // A folder of that name.
+        std.sys.Fs.make_dir_all(path)?
+        assert (try read_config()) is .Err(e) && !e.message.contains("UTF-8") && e.message.contains("config.toml")
+        assert run_doctor("/w") == 1
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.write(path, b"mode = \"\xff\"\n".to_vec())?
+        assert (try read_config()) is .Err(e) && e.message.contains("UTF-8")
+        std.sys.write_text(path, "mode = \"manual\"\n")?
+        assert run_doctor("/w") == 0
+    }
+}
+
+test "auth login names the config file when it is wrong" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Net.Live, std.sys.Random.Fixed, std.sys.Clock.Fixed, std.sys.Stdio.Capture,
+        std.tasks.PoolTasks, std.os.Libc, sanguine.curl.CurlSys,
+    } {
+        std.sys.Env.TestControl.set("HOME", "/home/tester")
+        std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+        std.sys.write_text("/home/tester/.sanguine/config.toml", "mod = \"manual\"\n")?
+        assert run_auth_login("work") == 2
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("config.toml: ")
+    }
+}
+
+test "what goes to the terminal has no escape codes in it, wherever it came from" {
+    provide { std.sys.Stdio.Capture } {
+        write_stdout("  - work\u{1b}]0;title\u{7}: logged in\n")
+        let out = std.text.from_utf8_lossy(std.sys.Stdio.CaptureControl.stdout_bytes().view_of())
+        assert !out.contains("\u{1b}") && !out.contains("\u{7}") && out.ends_with(": logged in\n")
+    }
+}
+
+test "a key pasted where a variable's name belongs is not shown" {
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc,
+        sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Live, std.sys.Process.Test,
+    } {
+        for (value, shown) in [("sk-SECRET789", false), ("AIzaSySECRET789", false), ("LAN_KEY", true)] {
+            let cfg = sanguine.llm.SanguineConfig.parse_toml("[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_env = \"${value}\"\n")?
+            let _ = refresh_local_providers("/cache", cfg)
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            assert said.contains("no credentials for local provider `lan`") && said.contains(value) == shown
+        }
+    }
+}
+
+/// Runs `doctor` with a config that says `toml`. Returns the exit code and the report.
+priv fn doctor_for(toml: str) -> (u8, str) needs { std.sys.Env, std.sys.Env.TestControl, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Env.TestControl.set("HOME", "/home/tester")
+    std.sys.Fs.make_dir_all("/home/tester/.sanguine")?
+    std.sys.write_text("/home/tester/.sanguine/config.toml", toml)?
+    (run_doctor("/w"), build_doctor_report("/w"))
+}
+
+test "doctor says when a model that the config names does not exist" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        for toml in [
+            "", "default_model = \"zai/glm-5.4:high\"\ndecision_model = \" zai/glm-5.3-flash \"\n", "default_model = \"lan/m\"\n[models.\"lan/m\"]\nn_ctx = 5\n",
+        ] {
+            let (code, report) = doctor_for(toml)?
+            assert code == 0 && !report.contains("INVALID")
+        }
+        for (setting, model) in [
+            ("default_model", "qwen"), ("default_model", "nope/none"), ("default_model", "zai/glm-5.4:bogus"), ("default_model", ""),
+            ("decision_model", "qwen"), ("decision_model", "nope/x"),
+        ] {
+            let (code, report) = doctor_for("${setting} = \"${model}\"\n")?
+            assert code == 1 && report.contains("INVALID: ${setting}") && report.contains("`${model}`")
+        }
+        // A repository can add models, but only once the user trusts it.
+        std.sys.Fs.make_dir_all("/w/.codex")?
+        std.sys.write_text("/w/.codex/config.toml", "model = \"m\"\n[model_providers.box]\nbase_url = \"http://box/v1\"\n")?
+        let with_codex = "default_model = \"box/m\"\n[interop]\ncodex = true\n"
+        assert doctor_for(with_codex)?.0 == 1
+        let _ = check_headless_repo_trust(trust_store_path(), "/w", true)?
+        assert doctor_for(with_codex)?.0 == 0
+    }
+}
+
+test "an escape string that a name leaves open hides nothing but the rest of its line" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let (_, plain) = doctor_for("mode = \"yolo\"\n")?
+        for mode in ["yolo\\u001b]0;", "stra\\u00c3\\u009fe"] {
+            let (_, report) = doctor_for("mode = \"${mode}\"\n")?
+            assert report.split("\n").len() == plain.split("\n").len() && report.contains("MINIMAX_API_KEY")
+            assert !report.contains("\u{1b}") && !report.contains("\u{9f}")
+        }
+    }
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.Stdio.Capture } {
+        let _ = doctor_for("[models.\"s/evil\\u001b]0;\"]\nn_ctx = 5\n[models.\"s/z\"]\nn_ctx = 5\n")?
+        assert run_models_list("/w") == 0
+        let out = std.text.from_utf8_lossy(std.sys.Stdio.CaptureControl.stdout_bytes().view_of())
+        assert !out.contains("\u{1b}") && out.contains("\ns/evil\n") && out.contains("\ns/z\n")
+        write_stderr("a\u{1b}]0;\nb")
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == "a\nb\n"
+    }
+}
+
+test "a missing key has a reason, and it doesn't show what the config has in the place of the key" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.sys.Stdio.Capture, std.tasks.PoolTasks, std.os.Libc, pty.PtySys,
+        sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Live, sanguine.llm.LlmTransport.Stub(stub), sanguine.core.ArtifactStore.Fs("/sessions"),
+    } {
+        for (cmd, why) in [
+            ("[\"sk-SECRET789\", \"x\"]", "api_key_cmd could not be run"), ("[\"sh\", \"-c\", \"exit 3\", \"sk-SECRET789\"]", "api_key_cmd ended with code 3"),
+            ("[\"sh\", \"-c\", \"kill -9 $$$$\"]", "api_key_cmd was stopped"), ("[\"true\", \"sk-SECRET789\"]", "the key is empty"),
+        ] {
+            let lan = "[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\napi_key_cmd = ${cmd}\n"
+            let _ = refresh_local_providers("/cache", sanguine.llm.SanguineConfig.parse_toml(lan)?)
+            let _ = doctor_for("default_model = \"lan/m\"\n${lan}[models.\"lan/m\"]\nn_ctx = 9000\n")?
+            let opts = RunOptions { model: .None, mode: .None, session_id: .None, continue_last: false, flags: RuntimeFlags {} }
+            assert run_print("hi", opts, RunPlace { cwd: "/w", home: "/home/tester", sessions_dir: "/sessions", clean_env: [] }) == 2
+            let said = std.sys.Stdio.CaptureControl.stderr_text()?
+            for start in ["sanguine: warning: no credentials for local provider `lan`", "sanguine: missing credentials for `lan`"] {
+                assert said.split("\n").view_of().any({ l => l.starts_with(start) && l.contains(why) })
+            }
+            assert !said.contains("SECRET789")
+        }
+        let _ = doctor_for("default_model = \"lan/m\"\ndecision_model = \"zai/glm-5.4:high\"\n[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/v1\"\n[providers.zai]\napi_key_cmd = [\"sh\", \"-c\", \"exit 3\", \"sk-SECRET789\"]\n[models.\"lan/m\"]\nn_ctx = 9000\n")?
+        let opts = RunOptions { model: .None, mode: .None, session_id: .None, continue_last: false, flags: RuntimeFlags {} }
+        let _ = run_print("hi", opts, RunPlace { cwd: "/w", home: "/home/tester", sessions_dir: "/sessions", clean_env: [] })
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("decision_model `zai/glm-5.4:high`: api_key_cmd ended with code 3") && !said.contains("SECRET789")
+        let _ = doctor_for("default_model = \"openai-codex/gpt-6.2-sol:high\"\n")?
+        let _ = run_print("hi", opts, RunPlace { cwd: "/w", home: "/home/tester", sessions_dir: "/sessions", clean_env: [] })
+        assert std.sys.Stdio.CaptureControl.stderr_text()?.contains("missing credentials for `openai-codex`: no stored OAuth token for `openai-codex` (run `sanguine auth login openai-codex`)")
+    }
+}
+
+test "interop import says what was in the way" {
+    provide { std.sys.MemFs, std.sys.Stdio.Capture } {
+        std.sys.Fs.make_dir_all("/w/.codex")?
+        std.sys.write_text("/w/rules.md", "be brief\n")?
+        std.sys.Fs.write("/w/latin.md", b"caf\xe9".to_vec())?
+        for (src, dest, why) in [
+            ("/w/nope.md", "/w/AGENTS.md", "`/w/nope.md`: No such file"), ("/w/rules.md", "/w/.codex/AGENTS.md", "`/w/.codex/AGENTS.md` belongs to another tool"),
+            ("/w/rules.md", "/w/rules.md", "`/w/rules.md` is the source itself"), ("/w/rules.md", "/w/latin.md", "`/w/latin.md` is not UTF-8 text"),
+        ] {
+            assert run_interop_import(src, dest) == 1
+            assert std.sys.Stdio.CaptureControl.stderr_text()?.contains(why)
+        }
+        assert run_interop_import("/w/rules.md", "/w/AGENTS.md") == 0
+        assert std.sys.Fs.read_text("/w/AGENTS.md")?.contains("be brief")
+    }
+}
+
+test "a server that can't be probed is named without its path, which can hold a key" {
+    provide { std.sys.Env.Test, std.sys.MemFs, std.sys.SystemProcess, std.sys.Stdio.Capture, std.tasks.PoolTasks, sanguine.curl.CurlSys, sanguine.auth.AuthResolver.Live } {
+        let lan = "[providers.lan]\nkind = \"local_openai\"\nbase_url = \"http://127.0.0.1:1/SECRET789/v1\"\n"
+        let _ = refresh_local_providers("/cache", sanguine.llm.SanguineConfig.parse_toml(lan)?)
+        let said = std.sys.Stdio.CaptureControl.stderr_text()?
+        assert said.contains("`lan` (http://127.0.0.1:1)") && !said.contains("SECRET789")
+    }
+}

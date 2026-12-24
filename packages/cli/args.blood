@@ -214,7 +214,9 @@ pub fn parse_args(argv: [str]) -> CliCommand fails { ArgError } {
     }
 
     if !prompt_parts.is_empty() {
-        return .Print { prompt: std.text.join(prompt_parts, " "), model, mode, session_id, continue_last, flags }
+        let prompt = std.text.join(prompt_parts, " ")
+        if prompt.trim().is_empty() { fail ArgError { message: "the prompt is empty" } }
+        return .Print { prompt, model, mode, session_id, continue_last, flags }
     }
     .Interactive { model, mode, fullscreen, session_id, continue_last, flags }
 }

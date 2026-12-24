@@ -63,7 +63,8 @@ priv fn run_secret_command(argv: [str]) -> ResolvedSecret needs { std.sys.Proces
     }
     let out = try std.sys.Process.run_status(cmd)
     match move out {
-        .Err(e) => fail AuthError.Io { message: "credential command failed for ${e.path}" }
+        // The error has the name of the program in it, which is a key if somebody took `api_key_cmd` for the key itself.
+        .Err(e) => fail AuthError.Io { message: if e.kind is .TimedOut { "api_key_cmd took longer than 10 seconds" } else { "api_key_cmd could not be run" } }
         .Ok(res) => {
             match res.status {
                 .Code(code) => {

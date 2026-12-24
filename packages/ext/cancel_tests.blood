@@ -345,3 +345,49 @@ test "a stdio MCP server that has died between calls can be enabled again" {
         assert mgr.enable("frail", never.token())?.len() == 1
     }
 }
+
+/// Fails `/fail`, answers `/say`, and leaves everything else without an answer once it has said that it started.
+priv const MOODY_PY: str = "import sys, json\ndef send(o):\n    print(json.dumps(o), flush=True)\nfor line in sys.stdin:\n    m = json.loads(line)\n    if 'id' not in m:\n        continue\n    k = m['params'].get('command') or m['method']\n    if k == 'initialize':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'tools': [{'name': 'wait'}], 'commands': ['/fail', '/say', '/wait']}})\n    elif k == '/fail':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'error': {'code': 1, 'message': 'it broke'}})\n    elif k == '/say':\n        send({'jsonrpc': '2.0', 'id': m['id'], 'result': {'text': 'said'}})\n    else:\n        send({'jsonrpc': '2.0', 'method': 'ui.toast', 'params': {'text': 'started'}})\n"
+
+test "a failed extension command is an error, and one that the user cancelled is not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ext-moody-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let exts = tmp.join("exts")?
+        write_ext(exts, "moody", "timeout_ms = 8000\n", MOODY_PY)?
+        let (host, _) = ExtensionHost.load([exts.clone()], true)
+        defer ExtensionHost.shutdown(move host)
+        let fresh = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move fresh)
+        assert host.handle_command("/say", "", fresh.token()) == .Some(CommandReply { text: "said", level: .Info })
+        assert host.handle_command("/fail", "", fresh.token()) is .Some(r) && r.level == .Error && r.text.contains("it broke")
+        assert host.handle_command("/other", "", fresh.token()) is .None
+
+        // `Esc` while it runs, once for each way to call an extension.
+        for what in ["command", "event", "tool"] {
+            let cs = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move cs)
+            let ui = std.sync.Channel.unbounded<HostCallback>()
+            defer std.sync.Channel.release(move ui)
+            host.attach_ui_sink(ui.sink())
+            scope {
+                let canceller = fork {
+                    let _ = ui.recv_timeout(5_000_000_000u64)
+                    cs.cancel()
+                }
+                if what == "command" {
+                    assert host.handle_command("/wait", "", cs.token()) is .Some(r) && r.level == .Info && r.text.contains("cancelled")
+                } else if what == "event" {
+                    host.send_ui_event(UiEventPayload { ext_name: "moody", id: "b", kind: "click", value: "" }, cs.token())
+                } else {
+                    assert host.call_tool("ext__moody__wait", "{}", cs.token()).first_text().contains("cancelled")
+                }
+                let _ = std.tasks.Task.join(move canceller)
+            }
+            while ui.try_recv() is .Ok(cb) {
+                if cb is .Toast { level, text, .. } { assert level == .Info && (text == "started" || text.contains("cancelled")) }
+            }
+            host.detach_ui_sink()
+        }
+    }
+}

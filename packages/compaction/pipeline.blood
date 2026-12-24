@@ -92,7 +92,7 @@ pub fn run_auto_compaction_with_notice(
     move req: sanguine.llm.ChatRequest,
     total_tokens: u64,
     apply_tier0: |Vec<sanguine.core.MaskedPart>, str, u64| -> (Vec<sanguine.core.SessionEntry>, sanguine.llm.ChatRequest, u64),
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
     cancel: std.tasks.CancelToken,
 ) -> CompactionRunOutcome needs {
     sanguine.llm.LlmTransport,
@@ -131,43 +131,16 @@ pub fn run_auto_compaction_with_notice(
         .NoOp => {}
     }
 
-    if pct < cfg.tier1_pct {
+    // With nothing answered yet there is nothing to leave out, and the request may still fit.
+    if pct < cfg.tier1_pct || cut_candidates_for_trigger(branch.view_of(), "auto").is_empty() {
         return .NotNeeded
     }
     if decision_error is .Some(err_msg) {
         return .Failed { message: err_msg.clone() }
     }
 
-    on_notice("compacting context (${pct}% of ${n_ctx} tokens)...")
-    match run_tier1_extract_with_notice(
-        session_id,
-        "auto",
-        branch.view_of(),
-        req,
-        session,
-        decision,
-        cur_tokens,
-        "",
-        cancel,
-        on_notice,
-    ) {
-        .Vetoed { reason } => .Vetoed { reason }
-        .Cancelled => .Cancelled
-        .Failed { message } => .Failed { message }
-        .Extracted { cut_after_entry_id, state } => {
-            let summary = compact_summary_line(state.extraction)
-            let tb = state.tokens_before
-            let ta = state.tokens_after
-            let state_json = std.json.encode(state)
-            .Tier2Applied {
-                compacted_up_to_id: cut_after_entry_id,
-                summary,
-                state_json,
-                tokens_before: tb,
-                tokens_after: ta,
-            }
-        }
-    }
+    on_notice("compacting context (${pct}% of ${n_ctx} tokens)...", .Info)
+    run_manual_compaction_with_notice(session_id, "auto", branch.view_of(), req, session, decision, cur_tokens, "", cancel, on_notice)
 }
 
 /// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline with silent notices.
@@ -192,7 +165,7 @@ pub fn run_auto_compaction(
 } {
     run_auto_compaction_with_notice(
         session_id, cfg, in_tool_loop, session, decision, .None,
-        move branch, move req, total_tokens, apply_tier0, { _ => {} }, cancel,
+        move branch, move req, total_tokens, apply_tier0, { _, _ => {} }, cancel,
     )
 }
 
@@ -207,7 +180,7 @@ pub fn run_manual_compaction_with_notice(
     total_tokens: u64,
     instructions: str,
     cancel: std.tasks.CancelToken,
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
 ) -> CompactionRunOutcome needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -228,6 +201,7 @@ pub fn run_manual_compaction_with_notice(
         cancel,
         on_notice,
     ) {
+        .NothingToCut => .NotNeeded
         .Vetoed { reason } => .Vetoed { reason }
         .Cancelled => .Cancelled
         .Failed { message } => .Failed { message }
@@ -268,6 +242,6 @@ pub fn run_manual_compaction(
 } {
     run_manual_compaction_with_notice(
         session_id, trigger, branch, request, session, decision, total_tokens, instructions, cancel,
-        { _ => {} },
+        { _, _ => {} },
     )
 }

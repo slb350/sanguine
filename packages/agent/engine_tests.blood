@@ -185,12 +185,11 @@ test "mid-turn UserSteer injects between tool steps and mid-stream cancel always
         let req2 = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[1].body.clone() }
         assert req2.contains("pivot to plan B")
 
-        // Now test pre-cancelled / cancelled stream still balances PreRequest and PostRequest
-        cs.cancel()
-        let out_cancel = sanguine.agent.run_turn(mut sess, "abort me", inbox, ev_sink, cs.token())
-        assert out_cancel is .Cancelled
+        provide { EscMidStream } {
+            assert sanguine.agent.run_turn(mut sess, "abort me", inbox, ev_sink, cs.token()) is .Cancelled
+        }
         let (pre_n, post_n) = std.sync.Shared.with_mutex(spy) { s => (s.pre_req, s.post_req) }
-        assert pre_n == post_n && pre_n >= 3
+        assert pre_n == 3 && post_n == 3
     }
 }
 
@@ -262,7 +261,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
         assert req2.contains("\"signature\":\"sig_real_999\"")
         assert req2.contains("\"type\":\"image\"") && req2.contains("iVBORw==")
 
-        // Verify BudgetUpdate, TreeUpdate, real ToolCallStart args, and ToolOutputDelta emitted
+        // Verify BudgetUpdate, TreeUpdate, real ToolCallStart args, and the image named when the call ends
         let saw_budget = false
         let saw_tree = false
         let saw_real_args = false
@@ -272,7 +271,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
                 .BudgetUpdate { budget } => if budget.n_ctx > 0 { saw_budget = true }
                 .TreeUpdate { rows } => if !rows.is_empty() { saw_tree = true }
                 .ToolCallStart { args_json, .. } => if args_json.contains("s.png") { saw_real_args = true }
-                .ToolOutputDelta { chunk, .. } => if !chunk.is_empty() { saw_tool_out = true }
+                .ToolCallEnd { note, .. } => if note == "image/png 2x2" { saw_tool_out = true }
                 _ => {}
             }
         }
@@ -474,7 +473,7 @@ test "model step never retries after any output delta has streamed" {
         defer std.tasks.CancelSource.close(move cs)
 
         let outcome = sanguine.agent.run_turn(mut sess, "stream once", inbox, ev_sink, cs.token())
-        assert outcome is .Failed { .. }
+        assert outcome == .Failed { message: "network error: connection reset mid-stream" }
         let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert reqs == 1
     }

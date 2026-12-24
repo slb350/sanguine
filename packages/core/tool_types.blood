@@ -215,6 +215,97 @@ pub struct SkillDir {
     pub repo_root: Option<str> = .None
 }
 
+/// Stands for the output of a tool that had none, because providers refuse an empty result.
+pub const NO_OUTPUT: str = "(no output)"
+
+/// Ends the text of a file that is longer than a tool reads at once.
+pub const READ_CUT_OFF: str = "... [truncated at 256 KiB; pass offset/limit]\n"
+
+/// What a person is shown of a tool's result.
+@derive(Eq, Show)
+pub struct ToolDisplay {
+    pub text: str
+    /// Names images and says how much was offloaded, since neither is in `text`.
+    pub note: str
+}
+
+/// All of a result's text in order, with the kept part of what was offloaded.
+pub fn tool_display(blocks: [ContentBlock]) -> ToolDisplay {
+    let text = std.bytes.Bytes.new()
+    let notes: Vec<str> = []
+    for i in 0..blocks.len {
+        match blocks[i] {
+            .Text { text: t } => if t != NO_OUTPUT { push_piece(mut text, t, i > 0) }
+            .ArtifactRef { preview, byte_len, .. } => {
+                push_piece(mut text, preview, i > 0)
+                notes.push("${byte_len} bytes offloaded")
+            }
+            .Image { media_type, width, height, .. } => notes.push("${media_type.mime()} ${width}x${height}")
+            _ => {}
+        }
+    }
+    ToolDisplay { text: text.to_str() ?? "", note: std.text.join(notes, ", ") }
+}
+
+/// Adds `piece`, on a new line when it is a `later` one. Some of those bring the line break along.
+priv fn push_piece(mut out: std.bytes.Bytes, piece: str, later: bool) {
+    let at_start = out.is_empty() || out.view_of()[out.len() - 1] == '\n'
+    if later && at_start && piece.starts_with("\n") {
+        out.push_str(piece[1..piece.len()])
+        return
+    }
+    if !at_start && !piece.is_empty() && !piece.starts_with("\n") { out.push_byte('\n') }
+    out.push_str(piece)
+}
+
+/// Stable tool through which the model calls anything enabled after the tool list was frozen.
+pub const DISPATCH_TOOL: str = "call_tool"
+
+/// The name and arguments of the tool that a call runs. That is the call itself, except for a `DISPATCH_TOOL` call that names another tool.
+pub fn resolve_call(name: str, args_json: str) -> (str, str) {
+    if name != DISPATCH_TOOL { return (name.clone(), args_json.clone()) }
+    let cur = std.json.Cursor.new(args_json)
+    let inner = (try { cur.field("name")?.as_str()? }).ok() ?? ""
+    if inner.trim().is_empty() || inner == DISPATCH_TOOL { return (name.clone(), args_json.clone()) }
+    // Models sometimes send the nested arguments as a string of JSON.
+    let nested = match (try { cur.field("arguments")?.as_str()? }) {
+        .Ok(s) => s
+        .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
+    }
+    (inner, nested)
+}
+
+/// The first key that the arguments of a call give twice. Capitals make no difference in the parameters themselves, because some JSON readers take `Command` for `command`. Deeper down a key can be data, such as `Path` and `PATH` in an environment.
+pub fn repeated_key(args: std.json.Value) -> Option<str> {
+    if args is .Object { keys, .. } {
+        let seen: Set<str> = Set.new()
+        for i in 0..keys.len() {
+            let folded = ""
+            for c in keys[i].chars() { std.text.push_char(mut folded, std.text.fold_char(c)) }
+            if !seen.insert(folded) { return .Some(keys[i].clone()) }
+        }
+    }
+    same_key_twice(args)
+}
+
+/// The first key that one object in `v` has twice.
+priv fn same_key_twice(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { return .Some(keys[i].clone()) }
+                if same_key_twice(values[i]) is .Some(k) { return .Some(k.clone()) }
+            }
+        }
+        .List { items } => for i in 0..items.len() {
+            if same_key_twice(items[i]) is .Some(k) { return .Some(k.clone()) }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// String field `key` of a JSON object.
 pub fn json_str(v: std.json.Value, key: str) -> Option<str> {
     match v.get_view(key) {

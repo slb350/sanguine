@@ -275,24 +275,98 @@ priv fn part_names(parts: [sanguine.core.ContextPart]) -> str {
     out.to_str() ?? ""
 }
 
+priv const MAX_LABEL_BYTES: u64 = 60
+
+/// The next byte of `text` that is not part of an escape sequence.
+priv fn next_shown(text: str, mut at: u64) -> Option<u8> {
+    while at < text.len() {
+        let b = text.byte(at)
+        at += 1
+        if b != 0x1b { return .Some(b) }
+        let kind = if at < text.len() { text.byte(at) } else { b }
+        at += 1
+        if kind == '[' {
+            // The first letter ends a control sequence such as a color.
+            while at < text.len() && (text.byte(at) < 0x40 || text.byte(at) > 0x7e) { at += 1 }
+            at += 1
+        } else if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+            // A title, a link or a message to the terminal goes on to a bell, or to an escape and a backslash.
+            while at < text.len() && text.byte(at) != 0x07 && text.byte(at) != 0x1b { at += 1 }
+            if at < text.len() && text.byte(at) == 0x07 { at += 1 }
+        } else if kind >= 0x20 && kind <= 0x2f {
+            // Others, such as a choice of character set, go on to the first byte that is no space or sign.
+            while at < text.len() && text.byte(at) >= 0x20 && text.byte(at) <= 0x2f { at += 1 }
+            at += 1
+        }
+    }
+    .None
+}
+
+/// The first line of `text` that has something to see, without escape sequences and cut to a label's length, with `...` when there is more. Blanks in a row are one space.
+priv fn first_line(text: str) -> str {
+    let line = std.bytes.Bytes.new()
+    let at: u64 = 0
+    let blank = false
+    while line.len() <= MAX_LABEL_BYTES && next_shown(text, mut at) is .Some(b) {
+        if b == '\n' && !line.is_empty() { break }
+        if b > ' ' {
+            if blank && !line.is_empty() { line.push_byte(' ') }
+            line.push_byte(b)
+        }
+        blank = b <= ' '
+    }
+    let more = line.len() > MAX_LABEL_BYTES
+    while !more && next_shown(text, mut at) is .Some(b) { more = b > ' ' }
+    // The last character may have been cut in two.
+    let shown = std.text.from_utf8_lossy(line.view_of())
+    let kept = shown[0..shown.floor_char_boundary(MAX_LABEL_BYTES)].trim_end()
+    if more { "${kept}..." } else { kept }
+}
+
+/// What a message says, or else the tools it calls or what the first of them returned.
+priv fn message_preview(msg: sanguine.core.Message) -> str {
+    let calls: Vec<str> = []
+    for b in msg.blocks {
+        let said = match b {
+            .Text { text } => first_line(text)
+            .Image { .. } => "image"
+            .ToolUse { name, .. } => {
+                calls.push(name.clone())
+                ""
+            }
+            .ToolResult { content, .. } => result_preview(content.view_of())
+            _ => ""
+        }
+        if !said.is_empty() { return said }
+    }
+    if !calls.is_empty() { return first_line(std.text.join(calls, ", ")) }
+    if msg.role == .Tool { sanguine.core.NO_OUTPUT } else { "(no text)" }
+}
+
+priv fn result_preview(content: [sanguine.core.ContentBlock]) -> str {
+    for c in content {
+        let said = match c {
+            .Text { text } => first_line(text)
+            .ArtifactRef { preview, .. } => first_line(preview)
+            .Image { .. } => "image"
+            _ => ""
+        }
+        if !said.is_empty() { return said }
+    }
+    ""
+}
+
 pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot> {
     let rows: Vec<sanguine.core.TreeRowSnapshot> = []
     for e in sess.tree.entries {
         let lbl = match e.kind {
             .Message { msg } => {
-                let first = msg.first_text()
-                let preview = if first.len() > 60 {
-                    let cut = first.floor_char_boundary(60)
-                    "${first[0..cut]}..."
-                } else {
-                    first
-                }
-                "${std.text.show(msg.role)}: ${preview}"
+                "${msg.role.label()}: ${message_preview(msg)}"
             }
             .ModelSwitch { selector } => "model -> ${selector}"
             .ModeSwitch { mode } => "mode -> ${mode.label()}"
-            .Checkpoint { oid, note, .. } => "checkpoint ${oid}: ${note}"
-            .CompactionCheckpoint { summary, .. } => "compact: ${summary}"
+            .Checkpoint { oid, note, .. } => "checkpoint ${sanguine.core.short_checkpoint_id(oid)}: ${first_line(note)}"
+            .CompactionCheckpoint { summary, .. } => "compact: ${first_line(summary)}"
             .ObservationMask { masks, tokens_freed, .. } => "mask: ${masks.len()} parts (~${tokens_freed} tok)"
             .ToolEvent { name, status, .. } => "tool ${name}: ${status}"
             .ExtensionState { ext, .. } => "ext ${ext}"

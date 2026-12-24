@@ -1,0 +1,303 @@
+namespace sanguine.tui
+
+priv fn span(text: str, tint: Tint) -> TextSpan {
+    TextSpan { text: text.clone(), tint }
+}
+
+priv fn user_line(text: str) -> StyledLine {
+    StyledLine { spans: [span(text, .Text)], block: .User }
+}
+
+priv fn markdown(source: str, cols: u64) -> Vec<StyledLine> { markdown_lines(source, cols, cols, .Unicode) }
+
+priv fn ansi_line(line: StyledLine, th: tui.Theme, cols: u64, width_method: ui.tokens.WidthMethod = .Unicode) -> str {
+    let out = std.bytes.Bytes.new()
+    let enc = scrollback_encoder(th.depth)
+    push_ansi_line(mut out, mut enc, line, th, TranscriptLayout { cols, width_method })
+    out.to_str() ?? ""
+}
+
+/// Columns `s` covers, counting the CJK characters used here as two cells and every other scalar as one.
+priv fn cells(s: str) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        n += if c >= 0x4e00u32 && c <= 0x9fffu32 { 2 } else { 1 }
+    }
+    n
+}
+
+test "a heading is one Accent bold span, while strong text on its own is Text and bold" {
+    let title = markdown("# Title", 80)
+    assert title.len() == 1 && title[0].spans.len() == 1
+    let heading = title[0].spans[0]
+    assert heading.tint == .Accent && heading.bold && heading.text == "Title" && heading.underline
+    let strong = markdown("**strong**", 80)
+    assert strong.len() == 1 && strong[0].spans.len() == 1
+    let bold = strong[0].spans[0]
+    assert bold.tint == .Text && bold.bold && bold.text == "strong" && !bold.underline
+}
+
+test "code, bullets, ordered markers, quote bars, code blocks and link URLs each take their tint" {
+    let code = markdown("a `code` b", 80)
+    assert code[0].spans.len() == 3 && code[0].spans[1].tint == .Highlight && code[0].spans[1].text == "code"
+    assert code[0].spans[0].tint == .Text && code[0].spans[2].tint == .Text
+    let list = markdown("- item one\n- item two", 80)
+    assert list.len() == 2
+    assert list[0].spans[0].tint == .Accent && list[0].spans[0].text == "• "
+    assert list[0].spans[1].tint == .Text && list[0].spans[1].text == "item one"
+    let ordered = markdown("1. first", 80)
+    assert ordered[0].spans[0].tint == .Accent && ordered[0].spans[0].text == "1."
+    assert ordered[0].spans[1].tint == .Text && ordered[0].spans[1].text == " first"
+    // A nested bullet comes after its indentation; the renderer dims a quoted bullet with its quote bar.
+    let nested = markdown("- outer\n  - inner\n\n> - quoted", 80)
+    assert nested[1].spans[0].text == "  " && nested[1].spans[1].tint == .Accent && nested[1].spans[1].text == "• "
+    assert nested[1].spans[2].tint == .Text && nested[1].spans[2].text == "inner"
+    assert nested[3].spans.len() == 2 && nested[3].spans[0].tint == .Accent && nested[3].spans[0].text == "│ • "
+    let quote = markdown("> quoted", 80)
+    assert quote[0].spans[0].tint == .Accent && quote[0].spans[0].text == "│ "
+    assert quote[0].spans[1].tint == .Text && quote[0].spans[1].text == "quoted"
+    let block = markdown("```rust\nfn main() {}\n  indented\n```", 80)
+    assert block.len() == 2
+    assert block[0].spans.len() == 1 && block[0].spans[0].tint == .Text && block[0].spans[0].text == "  fn main() {}"
+    assert block[1].spans.len() == 1 && block[1].spans[0].tint == .Text && block[1].spans[0].text == "    indented"
+    let link = markdown("see [label](https://example.com/a) here", 80)
+    let label = link[0].spans[1]
+    let url = link[0].spans[3]
+    assert label.tint == .Highlight && label.underline && label.text == "label"
+    assert url.tint == .Muted && url.text == "https://example.com/a"
+    assert link[0].spans[2].tint == .Text && link[0].spans[4].tint == .Text
+}
+
+test "a heading that wraps stays Accent and bold on every line, and the paragraph after it is plain" {
+    let lines = markdown("# A very long heading that should wrap at twenty columns for sure\n\npara after", 20)
+    assert lines.len() == 6
+    for i in 0..4 {
+        assert lines[i].spans.len() == 1 && lines[i].spans[0].tint == .Accent && lines[i].spans[0].bold
+    }
+    assert StyledLine.plain(lines[0]) == "A very long heading" && StyledLine.plain(lines[3]) == "sure"
+    assert lines[4].spans.is_empty()
+    let para = lines[5].spans
+    assert para.len() == 1 && para[0].tint == .Text && !para[0].bold && para[0].text == "para after"
+    // Width 0 means 80, so nothing wraps.
+    assert markdown("# A very long heading that should wrap at twenty columns for sure", 0).len() == 1
+    assert markdown("", 80).is_empty() && markdown(" \n\n", 80).is_empty()
+}
+
+test "a heading that wraps in a quote or a list has its color on every line, and a link's address in it does not" {
+    for (source, prefix) in [("> # A long heading that wraps onto more lines", "│ "), ("> > # A long heading that wraps onto more lines", "│ │ "), ("- # A long heading that wraps onto more lines", "• "), ("1. ## A long heading that wraps onto more lines", "1. ")] {
+        let lines = markdown(source, 24)
+        assert lines.len() >= 2 && lines[0].plain().starts_with(prefix)
+        for line in lines {
+            for sp in line.spans {
+                let word = sp.text.contains("e") || sp.text.contains("o")
+                assert !word || (sp.tint == .Accent && sp.bold)
+                assert !sp.text.contains("│") || (!sp.bold && !sp.underline)
+            }
+        }
+    }
+    // Bold text right above a heading is not part of it.
+    let list = markdown("- **bold words here**\n  # Heading after it", 24)
+    assert list[0].spans[1] == TextSpan { text: "bold words here", bold: true } && list[1].spans[1].tint == .Accent
+    for line in markdown("# See [docs](https://example.com) now", 24) {
+        for sp in line.spans { assert (sp.tint == .Muted) == sp.text.contains("https://") && (sp.tint == .Muted) != sp.bold }
+    }
+}
+
+test "escape sequences in markdown are gone before styling, and the strong span is still bold" {
+    let lines = markdown("a\u{1b}[31mred\u{1b}]52;c;ZXZpbA==\u{7} **b**", 80)
+    assert lines.len() == 1
+    let spans = lines[0].spans
+    assert spans.len() == 2
+    for s in spans {
+        assert !terminal.has_term_hazard(s.text)
+    }
+    assert spans[0].text == "ared\u{fffd}]52;c;ZXZpbA== " && spans[0].tint == .Text && !spans[0].bold
+    assert spans[1].text == "b" && spans[1].bold
+}
+
+test "a diff's added, removed, hunk and header lines have their own colors" {
+    let diff = "--- a.sql\n+++ a.sql\n@@ -1,3 +1,3 @@ select\n keep\n--- old\n++++i;\n-x\n+y\n\\ No newline at end of file\n--- b\n+++ b\n@@ -1 +1 @@\n-x\n+y"
+    let reader = DiffReader {}
+    let tints: Vec<Tint> = []
+    for line in diff.split("\n") { tints.push(diff_tint(mut reader, line)) }
+    // Within a hunk, `--- old` is the removed line `-- old`, and `++++i;` the added line `+++i;`.
+    assert tints == [
+        .Muted, .Muted, .Highlight, .Muted, .Error, .Success, .Error, .Success, .Muted,
+        .Muted, .Muted, .Highlight, .Error, .Success,
+    ]
+}
+
+test "tool_detail shows the argument that the tool goes by, else all of them" {
+    assert tool_detail("read", "{\"path\":\"a.txt\",\"limit\":5}") == "a.txt"
+    // An argument that the tool ignores must not stand in for the one it reads.
+    assert tool_detail("read", "{\"command\":\"README.md\",\"path\":\"../secret/keys.txt\"}") == "../secret/keys.txt"
+    assert tool_detail("deploy", "{\"path\":\"a.txt\",\"force\":true}") == "{\"path\":\"a.txt\",\"force\":true}"
+    assert tool_detail("bash", "{\"command\":\"a\\nb\",\"path\":\"p\"}") == "a\nb"
+    assert tool_detail("bash", "{\"command\":\"\",\"path\":\"p\"}") == "{\"command\":\"\",\"path\":\"p\"}"
+    assert tool_detail("bash", "{\"command\":\"${std.text.repeat("日", 100)}\"}") == std.text.repeat("日", 100)
+    assert tool_detail("deploy", "{\"name\":\"prod\"}") == "prod" && tool_detail("deploy", "{\"n\":1}") == "{\"n\":1}" && tool_detail("deploy", "[1]") == "[1]"
+    assert tool_detail("list", "{}") == "" && tool_detail("read", "not json {") == "not json {"
+}
+
+priv fn crimson() -> tui.Theme {
+    scrollback_theme(sanguine.llm.ThemeConfig {}, TerminalLook {})
+}
+
+test "ansi_line writes truecolor per span, leaves plain body text uncolored, and ends with a reset" {
+    let th = crimson()
+    let body = ansi_line(StyledLine { spans: [span("hello", .Text)] }, th, 20)
+    assert !body.contains("38;") && !body.contains("48;") && body.ends_with("\u{1b}[0m") && !body.contains("\n")
+    let accent = ansi_line(StyledLine { spans: [span("hello", .Accent)] }, th, 20)
+    assert accent.contains("\u{1b}[38;2;240;66;95mhello") && accent.ends_with("\u{1b}[0m")
+    assert sanitize_display_text(accent) == "hello"
+    let mixed = ansi_line(StyledLine { spans: [span("a ", .Text), span("b", .Accent), span(" c", .Text)] }, th, 20)
+    assert mixed == "a \u{1b}[38;2;240;66;95mb\u{1b}[0m c\u{1b}[0m"
+}
+
+test "ansi_line paints a User line on raised behind the bar to the edge of the window; Mono writes no color" {
+    let th = crimson()
+    let ascii = ansi_line(user_line("hello world"), th, 30)
+    assert ascii.contains("48;2;36;19;23") && ascii.contains("┃ ") && ascii.contains("38;2;243;230;231")
+    assert ascii.ends_with("hello world\u{1b}[39m\u{1b}[K\u{1b}[0m")
+    // A row that is full has nothing left to erase but its own last character.
+    for (text, paints) in [("012345", true), ("0123456", false), ("0123456789", true), ("日本012", false), ("日本0123", true)] {
+        let line = ansi_line(user_line(text), th, 9)
+        assert line.ends_with("\u{1b}[0m") && (text.clone(), line.contains("\u{1b}[K")) == (text.clone(), paints)
+    }
+
+    let mono = tui.Theme.from(.Dark, terminal.ColorDepth.Mono)
+    let flat = ansi_line(StyledLine { spans: [span("hello", .Accent)], block: .User }, mono, 12)
+    assert !flat.contains("38;") && !flat.contains("48;") && flat.contains("┃ ")
+    assert cells(sanitize_display_text(flat)) == 7
+    // The pen's own attributes ride along, so dim and bold survive without color.
+    assert span_style(mono, span("x", .Muted)).resolved_attributes() == terminal.ATTR_DIM.bits
+    assert span_style(mono, TextSpan { text: "x", tint: .Text, bold: true }).resolved_attributes() == terminal.ATTR_BOLD.bits
+    assert span_style(th, TextSpan { text: "x", tint: .Text, italic: true, strike: true }).resolved_attributes() == terminal.ATTR_ITALIC.bits | terminal.ATTR_STRIKE.bits
+}
+
+test "a style ends where its span ends in scrollback" {
+    let th = crimson()
+    let bold = TextSpan { text: "Name", bold: true }
+    // The bullet's color must not run on into the bold word, nor bold into the code after it.
+    let item = ansi_line(StyledLine { spans: [span("• ", .Accent), bold.clone(), span("code", .Highlight)] }, th, 40)
+    assert item == "\u{1b}[38;2;240;66;95m• \u{1b}[0;1mName\u{1b}[0;38;2;247;161;174mcode\u{1b}[0m"
+    // One encoder serves many lines, and each starts from a plain pen.
+    let out = std.bytes.Bytes.new()
+    let enc = scrollback_encoder(th.depth)
+    push_ansi_line(mut out, mut enc, StyledLine { spans: [bold.clone()] }, th, TranscriptLayout { cols: 40 })
+    out.clear()
+    push_ansi_line(mut out, mut enc, StyledLine { spans: [bold] }, th, TranscriptLayout { cols: 40 })
+    assert (out.to_str() ?? "") == "\u{1b}[1mName\u{1b}[0m"
+}
+
+test "scrollback has palette colors on a 256-color terminal, for neutral too" {
+    for preset in [sanguine.llm.ThemePreset.Crimson, sanguine.llm.ThemePreset.Neutral] {
+        let th = resolve_theme(sanguine.llm.ThemeConfig { preset }, TerminalLook { depth: .C256 }, true)
+        let out = ansi_line(user_line("hi"), th, 10)
+        assert out.contains("38;5;") && out.contains("48;5;") && !out.contains(";2;")
+    }
+}
+
+test "a bold table cell is not a heading, and bold text above a heading is not part of it" {
+    let cell = "**${std.text.repeat("w", 60)}**"
+    for source in ["| a | b |\n| --- | --- |\n| x | ${cell} |", "| a |\n| --- |\n| ${cell} |\n| ${cell} |"] {
+        let bold: u64 = 0
+        for row in markdown(source, 30) {
+            for sp in row.spans {
+                assert sp.tint != .Accent
+                if sp.bold && sp.text.contains("w") { bold += sp.text.len() }
+            }
+        }
+        assert bold >= 60
+    }
+    let note = markdown("**Note**\n\n## Next", 80)
+    assert note[0].spans[0].tint == .Text && note[2].spans[0].tint == .Accent
+    let nested = markdown("> # In a quote", 80)
+    assert nested[0].spans[nested[0].spans.len() - 1].tint == .Accent
+}
+
+test "tabs keep their width" {
+    assert sanitize_display_text("a\tb") == "a    b"
+    assert markdown("```go\nif x {\n\treturn\n}\n```", 80)[1].plain() == "      return"
+}
+
+test "colors that do not suit the terminal bring their background into scrollback" {
+    let cfg = sanguine.llm.ThemeConfig { preset: .Crimson }
+    let code = StyledLine { spans: [span("code", .Highlight), span(" text", .Text)] }
+    let light = ansi_line(code, scrollback_theme(cfg, TerminalLook { light: true }), 12)
+    assert light == "\u{1b}[38;2;247;161;174;48;2;20;11;13mcode\u{1b}[38;2;243;230;231m text\u{1b}[39m\u{1b}[K\u{1b}[0m"
+    assert ansi_line(StyledLine { spans: [] }, scrollback_theme(cfg, TerminalLook { light: true }), 3) == "\u{1b}[48;2;20;11;13m\u{1b}[K\u{1b}[0m"
+    assert ansi_line(code, scrollback_theme(cfg, TerminalLook {}), 12) == "\u{1b}[38;2;247;161;174mcode\u{1b}[0m text\u{1b}[0m"
+    // A color that was asked for is used there too.
+    let own = sanguine.llm.ThemeConfig { preset: .Crimson, colors: [sanguine.llm.ThemeColor { slot: .Text, rgb: 0x00ff88 }] }
+    assert ansi_line(code, scrollback_theme(own, TerminalLook {}), 12).contains("38;2;0;255;136m text")
+}
+
+test "a turn that ends in fullscreen goes to scrollback on the terminal's own background" {
+    let st = layout_state(true)
+    st.push_transcript_line("assistant", "`code` text")
+    let app = tui.TestApp.new<UiMsg>(80u16, 20u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    st.fullscreen = false
+    let out = format_inline_transition_output(mut st, .FullscreenToInline)
+    assert out.contains("38;2;247;161;174mcode") && !out.contains("48;2;")
+}
+
+test "whether a prompt fills its row in scrollback depends on how the terminal counts emoji" {
+    let line = StyledLine { spans: [span("ok 👍🏽", .Text)], block: .User }
+    // The hand and its skin tone are one character of two columns, or two of them on an older terminal.
+    assert ansi_line(line, crimson(), 9).contains("\u{1b}[K") && !ansi_line(line, crimson(), 9, .Wcwidth).contains("\u{1b}[K")
+}
+
+test "a quote in a list keeps its bar where a long word goes on" {
+    let rows = plain_rows(fold_lines(markdown("- item\n\n  > https://example.com/${std.text.repeat("a", 60)}", 40), 40, .Unicode))
+    let quoted: Vec<str> = [r.clone() for r in rows if r.contains("aaa") || r.contains("https")]
+    assert quoted.len() >= 2
+    for row in quoted { assert row.starts_with("  │ ") }
+}
+
+test "a painted line that the terminal wraps is painted to the end of its last row" {
+    let cfg = cfg(.Crimson)
+    let th = scrollback_theme(cfg, TerminalLook { light: true })
+    for (text, paints) in [("0123456789", true), ("012345678", false), ("012345678012345678", false), ("01234567日本0", true), ("01234567日本日", true), ("01234567日本日012", false)] {
+        assert (text.clone(), ansi_line(StyledLine { spans: [span(text, .Text)] }, th, 9).contains("\u{1b}[K")) == (text.clone(), paints)
+    }
+}
+
+test "a definition that no link uses stays in the reply" {
+    assert plain_rows(markdown("[Answer]: 42", 60)) == ["[Answer]: 42"]
+    assert plain_rows(markdown("[WARN]: timeout\n\nmore", 60)) == ["[WARN]: timeout", "", "more"]
+    assert plain_rows(markdown("see [a] and [b][A]\n\n[A]: http://x.example\n[c]: http://y.example", 60)) == ["see a http://x.example and b http://x.example", "", "[c]: http://y.example"]
+    // Nothing is added to code.
+    assert plain_rows(markdown("```\n[x]: 1\n```\n\n    [y]: 2", 60)) == ["  [x]: 1", "", "  [y]: 2"]
+}
+
+test "a definition that nothing shows stays, in quotes and lists too, and links go on working" {
+    for (source, shown) in [
+        ("- [Answer]: 42", "• [Answer]: 42"), ("> [Note]: remember", "│ [Note]: remember"), ("`argv[0]` holds:\n\n[0]: name", "argv[0] holds:\n\n[0]: name"),
+        ("[WARN]: timeout\n[WARN]: retry\n\nThe [WARN] lines", "[WARN]: retry\n\nThe WARN timeout lines"),
+        // One that is not used comes before one that is.
+        ("see [docs][2]\n\n[1]: https://a.example\n[2]: https://b.example", "see docs https://b.example\n\n[1]: https://a.example"),
+        ("[a]\n\n[a]: https://a.example/?x=1&amp;y=2", "a https://a.example/?x=1&y=2"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}
+
+test "a definition is found however its label and its address are written, and leaves its quote whole" {
+    for (source, shown) in [
+        ("[guide]\n\n[guide]: <https://a.example/my guide>", "guide https://a.example/my guide"), ("[guide]: <https://a.example/my guide> \"title\"", "[guide]: <https://a.example/my guide> \"title\""),
+        ("[a\\]b]: 42", "[a]b]: 42"), ("[a\\]b]\n\n[a\\]b]: https://a.example", "a]b https://a.example"), ("[a\nb]: 42", "[a\nb]: 42"), ("- [x] see [y]: 42", "• [x] see [y]: 42"),
+        ("[used]\n\n> - [unused]: 1\n>   [used]: https://a.example\n>   text", "used https://a.example\n\n│ • [unused]: 1\n│   text"),
+        ("[used]\n\n- > [unused]: 1\n  > [used]: https://a.example\n  > text", "used https://a.example\n\n• │ [unused]: 1\n  │ text"),
+        // A definition can go on in the next line.
+        ("[used]\n\n> [used]:\n> https://a.example\n> text", "used https://a.example\n\n│ text"),
+        ("[used]\n\n[unused]:\n42\n[used]: https://a.example", "used https://a.example\n\n[unused]:\n42"), ("[used]\n\n[unused]: 42\n'title'\n[used]: https://a.example", "used https://a.example\n\n[unused]: 42\n'title'"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}
+
+test "nothing is added to code, and labels match as they do in Markdown" {
+    for (source, shown) in [
+        ("- a\n\n      [x]: 1", "• a\n    [x]: 1"), ("<pre>\n[x]: 1\n</pre>", "  <pre>\n  [x]: 1\n  </pre>"),
+        ("[the docs][Foo  Bar]\n\n[foo bar]: https://a.example", "the docs https://a.example"), ("[Übersicht]\n\n[übersicht]: https://a.example", "Übersicht https://a.example"),
+        ("[a]\n\n[a]:\nhttps://a.example", "a https://a.example"), ("[a]\n\n[a]: <https://a.example>", "a https://a.example"),
+    ] { assert std.text.join(plain_rows(markdown(source, 60)), "\n") == shown }
+}

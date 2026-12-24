@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+### 2026-12-24: crimson theme
+
+Look:
+
+- Sanguine is crimson: `crimson` on a dark terminal, `crimson-light` on a light one, and `neutral` for the colors it had before. `[theme]` in `config.toml` sets the preset and any of 12 colors, and `/theme` switches for the run.
+- Prompts are tinted blocks. Replies keep their Markdown styling, and tables fit the window. Each tool call is a title line with the first five lines of its output under it, or the last five for `bash`. An edit shows a colored diff, and a file that was read only its number of lines. `Ctrl+O` shows the rest; inline, turns that have ended stay as they are.
+- Mode, model and thinking level are in the prompt panel, whose bar has the color of the mode. The folder, status widgets and the use of the context window are in a footer. The top bar is gone.
+- Text wraps to the window, and a long prompt scrolls to where you type.
+- Inline scrollback has the colors of the screen, except that plain text keeps the terminal's own color unless `text` is set.
+- A notice has the color of its level, so failures stand out, those of extensions included.
+- `/help` opens a panel.
+- In widgets, a badge's `tone` sets its color, `text` wraps, and the children of a `row` keep the columns they need. Where they have no room side by side, they go under each other.
+- The window gets its own title back when Sanguine ends.
+
+Transcript and sessions:
+
+- Unfolded tool output is what the model got. It used to end after 360 bytes, before the line that says why a command failed. What a command printed shows as a terminal has it in the end, without window titles and overwritten text such as a progress bar.
+- In fullscreen, a streaming reply scrolls with the rest of the transcript. It used to show only its last 8 rows. `Ctrl+O`, `Ctrl+F` and a new window width keep the place you scrolled to, and sending a prompt goes to the end.
+- Prompts sent during a turn wait above the input, steers first, until the model gets them. Every steer now goes into the next request, the first one of a turn included. Steers that waited when a turn failed or while `/compact` ran go into the next turn together, follow-ups keep their order, and `Esc` gives back in order what was not sent.
+- The text of a reply that broke off, after `Esc`, a lost connection or a context overflow that a compaction did not solve, stays in the session, so the model knows what it had said.
+- A resumed session shows its tool calls, diffs and whole replies, and its use of the context window from the start. A call that never finished says so. Inline, `--continue`, `/tree` and `/rewind` show the last exchange.
+- `/tree` rows for tool messages name the tools called or show the first line returned. They were blank.
+- With follow-ups waiting, each turn goes to the scrollback when it ends, not all of them after the last.
+
+Command line:
+
+- `-p` separates the replies of different steps with a blank line and sends warnings to stderr, each one once. It exits with 1 when the model refuses, and when it ends without a reply and no tool call worked. If one did, it exits with 0 and says on stderr that there was no reply.
+- `sanguine doctor` exits with 1 when the config can't be used or names a model that doesn't exist.
+
+Fixed:
+
+- Pasted text lost its line breaks and tabs before it reached the model. Several lines now stand in the prompt as a mark such as `[paste #1, 12 lines]`, and the model gets them as they were copied, without escape sequences and control characters. A prompt that comes back, after `Esc` or with `/rewind`, keeps its line breaks too (`packages/tui/pastes.blood`).
+- A paste that was still arriving when a turn ended, that took longer than five seconds, or that came together with `Ctrl+F` lost its first part, and each remaining line went to the model as a prompt of its own. The terminal now stays open from one turn to the next, a switch between inline and fullscreen waits for the end of the paste, and a paste may stall for 30 seconds (`packages/tui/screen_loop.blood`).
+- A paste of more than 1 MiB vanished without a word. A warning now says that it was dropped.
+- Inline, the first frame after each turn moved up 15 rows before clearing, which wiped most of the turn just printed and, at startup, the shell output above the prompt.
+- A letter typed for the prompt could answer an approval or trust question, even one that was not on the screen yet. Letters count only when half a second has passed since the question was drawn and since the last typing.
+- A tool call whose arguments give a key twice is refused, also when an extension rewrote them. Two parameters that differ only in capitals count as the same key. An extension that guards commands could check one value while the tool used the other.
+- An approval question could hide part of the command: behind control characters, or pushed out of the window by line breaks between the arguments. It now writes out what a terminal would act on or not show, counts what it has no room for, and in a window too small for it only `Esc` answers.
+- Fullscreen used 12 rows until the first resize, a resize could push the prompt out of the inline region, and an open panel hid the newest text.
+- Resizing the window erases the old inline frame instead of leaving pieces of it in the scrollback. Rows that the terminal has already moved out of the window stay, and so may a piece of the frame when the width changes several times in a moment.
+- Quitting during a reply keeps what there is of it in the terminal, and names the prompts that no turn has taken.
+- A line that Markdown takes for a link definition, such as `[Answer]: 42`, was missing from replies.
+- Without a terminal, `sanguine` exited with 1 and no message. It now says that it needs one.
+- A second `Enter` while an image was still loading from the clipboard replaced the prompt that waited for it.
+- `Ctrl` shortcuts work on keyboard layouts without Latin letters, in terminals with the Kitty keyboard protocol.
+- Tool output no longer replaces the notice line.
+- The checkpoint before the first change of a turn went through ignored folders such as `node_modules` too. With 280,000 files in one, the tool call waited for half a minute.
+- The `/rewind` preview and the diff of an edit were empty for files that are not UTF-8.
+- `grep` and `find` on a single file left out its name. `grep` also said `(no matches)` for files that it had skipped. It now searches files that are not UTF-8, refuses a single file that is binary or over 2 MiB, and names the files that it left out of a folder because they are too large or unreadable, and the folders that it could not open.
+- A first prompt that took up more than 75% of the context window was shortened before the model had read it. An automatic compaction now leaves alone what the model has not answered, and a briefing keeps both ends of a long prompt. If new tool results alone are too long for the window, the model gets the start of each and can read on in an artifact.
+- A steer that an extension sends from `pre_compact`, `post_compact` or `pre_request` goes into the request being prepared. It used to start a turn of its own, and one sent from every `pre_request` never let the session stop.
+- `/rewind` gives back all the prompts that the turn began with. It gave back only the first.
+- A prompt stopped with `Esc` or by quitting while a `turn_start` hook runs no longer goes into the session. `Esc` puts it back into the input line.
+- After a context overflow in the middle of a reply, the new reply is set apart from the first one. It went on in the same line, even inside a code block.
+- When a reply broke off, the transcript showed a raw `TransportError` value. It now says what happened in a sentence.
+- A prompt that an extension queued during `/compact` was lost, and `/compact` reported a failure when there was nothing to compact.
+- An unknown setting in `config.toml`, a value of the wrong kind, a `base_url` that is no http or https address, or a model name that no model can have is an error that says where it is, without repeating what may be an API key. Most were skipped. Syntax errors have a line and a column, and `models refresh` stops at a broken config like the other commands.
+- `sanguine doctor` and `sanguine interop inspect` printed escape codes from the files they read to the terminal, which let a repository hide its own entries.
+- `sanguine models refresh` printed the program that `api_key_cmd` names, which is the key itself if somebody put it there, and the path of a server that it could not reach. A missing key or login now comes with the reason, such as the exit code of `api_key_cmd`.
+- `sanguine interop inspect` shows only the host of an MCP address and the program of a stdio server, since the rest can have a key in it. A key variable written as `${NAME}` in `pi`'s `models.json` is found.
+- `sanguine interop import` gave the same message for a missing source and a refused target. It now says what was in the way.
+- A stdio MCP server gets at least 5 seconds to start, even if `timeoutMs` is shorter.
+
 ## v0.4.0-m3b (2026-12-23)
 
 - **Three-tier reversible smart compaction (`packages/compaction/`, `packages/agent/compact.blood`):**
@@ -20,8 +85,6 @@
 - **Output-replacing `tool_result` hooks & post-hook spilling (`packages/ext/host.blood`, `packages/agent/tool_output.blood`):** `tool_result` hooks now run sequentially with full `{name, args, output, is_error}` (capped at 512 KiB when subscribed) before `>32 KiB` artifact spilling, supporting `replace_output` chaining and `fail_closed` output/diff withholding.
 - **Scoped `bash` session approvals (`packages/agent/bash_approval.blood`):** Manual-mode `bash` session approvals scope either to the exact command line or to a metacharacter-free script's canonical path + SHA-256 hash (invalidated on any edit).
 - **16-wide parallel tool waves & split host locks (`packages/agent/tool_calls.blood`, `packages/ext/mcp_conn.blood`, `packages/ext/host.blood`):** Consecutive parallel-safe calls (`read`, `grep`, `find`, `read_artifact`, `readOnlyHint` MCP tools after approval, and non-mutating `parallel_safe_tools` extension tools) run up to 16 concurrently in exact request order across per-server/per-extension mutexes and lock-free Streamable HTTP; TUI displays overlapping active tools.
-
-## Unreleased
 
 ### 2026-12-23: fixes after the M2 review
 
