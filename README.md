@@ -50,11 +50,13 @@ Modern AI coding agent harnesses spend most of their time juggling concurrent st
 - **Milestone 3a (shipped `v0.3.0-m3a`):** `Retry-After` / Gemini `RetryInfo`-aware pre-stream transport retries, prefix-free `read` + `read_artifact`, output-replacing & `fail_closed` `tool_result` hooks before artifact spilling, command/script SHA-256 scoped `bash` session approvals, and 16-wide bounded parallel tool execution with per-server/per-extension lock splitting & lock-free Streamable HTTP
 - **Milestone 3b (current `v0.4.0-m3b`):** Three-tier smart reversible compaction (`packages/compaction`: Tier 0 lossless observation/image masking, Tier 1 `pre_compact` hooks + native `decision_model` extraction, Tier 2 reversible tree checkpoints + `recall_session` + `/compact`), shadow-git checkpoints + transactional `/rewind`, and macOS clipboard image paste (`Ctrl+V` / `/paste`) + multimodal turns
 - **Milestone 3.5:** Move to the Blood libraries in [docs/libraries.md](docs/libraries.md): HTTP over `blood-curl`, checkpoints from `blood-checkpoint`, sign-in from `blood-login`, and tests on recorded provider conversations with `blood-cassette`
+- **Milestone 3.75:** Code Mode: an `execute` tool runs JavaScript that calls the other tools as functions, in a child process, with the same hooks, approvals and checkpoints. It is switched on per model, and large MCP servers then take one line of context instead of every schema ([design](docs/superpowers/specs/2026-12-24-sanguine-milestone-3.75-code-mode-design.md))
 - **Milestone 4:** Peer Unix-socket multi-session mesh (`~/.sanguine/run/`), blocking `spawn_session` (single/parallel/chain + SDD multi-process factory + snapshot worktrees), actionable `talk_session`, a native Gemini adapter, Vials + SQLite/FTS5 cross-session memory extension, Tier B native Blood extensions, and `pkg/verify` state-machine proofs
 
 ## Quick Start
 
 ### Prerequisites
+
 - [Blood `0.0.19`](https://blood-lang.org) (`macOS 15+` Apple Silicon with Xcode Command Line Tools, or Linux x86-64/arm64 with Clang 16+)
 - System `libcurl` development headers (`curl` ships on macOS; `libcurl4-openssl-dev` on Debian/Ubuntu)
 

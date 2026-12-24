@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Status:** Planned. It starts when the revision of Milestone 3 is on `main`, and Milestone 4 starts after it.
+**Status:** Planned. It starts when the revision of Milestone 3 is on `main`, and Milestone 3.75 ([Code Mode](../specs/2026-12-24-sanguine-milestone-3.75-code-mode-design.md)) starts after it.
 
 **Goal:** Replace Sanguine's own HTTP transport, checkpoint engine and OAuth code with `blood-curl`, `blood-checkpoint` and `blood-login`, and test against recorded provider conversations with `blood-cassette`. About 5,800 lines of code leave the repository, the C shim among them. It ships as `v0.5.0-m3.5`.
 
@@ -65,10 +65,10 @@ sanguine.recorded  [NEW]       tests only: recorded provider conversations; core
 
 No library yet. `packages/cli/version_tests.blood` fails as soon as `package.lock` contains a tag that isn't Blood's, so it changes first.
 
-**Files:** `workspace.blood`, `packages/cli/version_tests.blood`, `README.md`, `AGENTS.md`
+**Files:** `workspace.blood`, `packages/cli/version_tests.blood`, `packages/llm/openai_chat.blood`, `packages/llm/retry_parse.blood`, `README.md`, `AGENTS.md`
 
 - [ ] **Step 1: Rewrite the version test.** It compares `BLOOD_VERSION` in `packages/core/version.blood` with `toolchain:` in `workspace.blood`. Blood refuses a lock file from another release by itself. See it fail before Step 2.
-- [ ] **Step 2: Add `toolchain: "0.0.22"` to `workspace.blood`.** Any installed `blood` then switches to that release and downloads it if necessary. `package.lock` doesn't change.
+- [ ] **Step 2: Add `toolchain: "0.0.22"` to `workspace.blood`.** Any installed `blood` then switches to that release and downloads it if necessary. `package.lock` doesn't change. Release 0.0.22 refuses two functions on `main` at `3c7aad4`, in `packages/llm/openai_chat.blood` (line 269) and `packages/llm/retry_parse.blood` (line 131). Fix them here if the revision of Milestone 3 hasn't.
 - [ ] **Step 3: README and AGENTS.md.** `blood pkg fetch` goes before `blood check` under "Build & Verify"; with an empty package cache the first command fails today. In `AGENTS.md`, `blood lint` becomes `blood lint packages`, and the rule on moving to another Blood release becomes the one in `docs/libraries.md`.
 
 ### Task 2: `packages/net` & Model Requests over blood-curl
