@@ -7,10 +7,13 @@ Sanguine is a Blood `0.0.19` multi-package workspace.
 ```sh
 blood check
 blood lint
+bandage
 blood test
 blood build sanguine.cli.main -o ./target/sanguine
 python3 scripts/bundle_docs.py   # after editing docs/architecture.md, docs/extension-protocol.md, or skills/sanguine/SKILL.md
 ```
+
+[`bandage`](https://github.com/anveld-dev/bandage) finds dead code, unused dependencies and cycles. A hook runs it before each commit and stops the commit on an error. Install the hook with `pre-commit install --allow-missing-config`. Where a global `core.hooksPath` is set, use `git config --local core.hooksPath "" && pre-commit install --allow-missing-config; rc=$?; git config --local --unset core.hooksPath; (exit $rc)`.
 
 ## Blood `0.0.19` Conventions
 

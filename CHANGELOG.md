@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### 2026-12-24: commit hook
+
+- `bandage` runs before each commit and stops it on an error, such as dead code or an unused dependency. `AGENTS.md` says how to install the hook.
+
 ### 2026-12-24: crimson theme
 
 Look:

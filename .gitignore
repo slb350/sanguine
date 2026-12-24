@@ -6,3 +6,8 @@ target/
 *.a
 *.dylib
 *.so
+# The binary that `blood build sanguine.cli.main` writes without `-o`
+/cli
+# Notes on the setup of one machine
+/docs/superpowers/plans/2026-12-23-bandage-pre-commit.md
+/docs/superpowers/specs/2026-12-23-bandage-pre-commit-design.md

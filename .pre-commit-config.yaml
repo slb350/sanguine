@@ -1,0 +1,16 @@
+# Runs `bandage` (https://github.com/anveld-dev/bandage) on the whole workspace before each commit. Install the hook with `pre-commit install --allow-missing-config`.
+#
+# Where a global `core.hooksPath` is set, `pre-commit` refuses to install. Clear it for the installation, and unset it afterwards in any case, so that the global hooks stay active. They have to call `.git/hooks/pre-commit` themselves.
+#
+#     git config --local core.hooksPath "" && pre-commit install --allow-missing-config
+#     git config --local --unset core.hooksPath
+repos:
+  - repo: local
+    hooks:
+      - id: bandage
+        name: bandage
+        entry: sh -c 'PATH="$HOME/.local/bin:$PATH"; command -v bandage >/dev/null 2>&1 || { echo "bandage not found on PATH or in ~/.local/bin; get it from https://github.com/anveld-dev/bandage" >&2; exit 1; }; exec bandage --fail-on error'
+        language: system
+        always_run: true # A commit that only deletes files has none to match, but it can leave an unused dependency behind.
+        pass_filenames: false
+        require_serial: true
