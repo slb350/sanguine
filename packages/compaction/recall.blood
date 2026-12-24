@@ -1,0 +1,183 @@
+namespace sanguine.compaction
+
+priv const RECALL_MAX_BYTES: u64 = 32_768
+priv const RECALL_DEFAULT_LIMIT: u64 = 8
+priv const RECALL_MAX_LIMIT: u64 = 50
+priv const RECALL_PART_CAP: u64 = 2_048
+
+priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
+    match e.kind {
+        .Message { msg } => {
+            let role = match msg.role {
+                .User => "user"
+                .Assistant => "assistant"
+                .Tool => "tool"
+                .System => "system"
+            }
+            let out = std.bytes.Bytes.new()
+            out.push_str("[${e.id}] ${role}:\n")
+            let any = false
+            for b in msg.blocks {
+                match b {
+                    .Text { text } => if !text.trim().is_empty() {
+                        any = true
+                        if text.len() > RECALL_PART_CAP {
+                            let cut = text.floor_char_boundary(RECALL_PART_CAP)
+                            out.push_str("${text[0..cut]}...[truncated]\n")
+                        } else {
+                            out.push_str("${text}\n")
+                        }
+                    }
+                    .ToolUse { id, name, args_json } => {
+                        any = true
+                        out.push_str("  tool_use(${id}) ${name}: ${single_line_preview(args_json, 320u64)}\n")
+                    }
+                    .ToolResult { tool_use_id, content, is_error } => {
+                        any = true
+                        let tag = if is_error { "error" } else { "ok" }
+                        out.push_str("  tool_result(${tool_use_id}, ${tag}): ")
+                        for p in content {
+                            match p {
+                                .Text { text } => {
+                                    if text.len() > RECALL_PART_CAP {
+                                        let cut = text.floor_char_boundary(RECALL_PART_CAP)
+                                        out.push_str("${text[0..cut]}...[truncated]")
+                                    } else {
+                                        out.push_str(text)
+                                    }
+                                }
+                                .ArtifactRef { artifact_id, preview, byte_len } => {
+                                    out.push_str("[artifact:${artifact_id} ${byte_len}B] ${single_line_preview(preview, 200u64)}")
+                                }
+                                .Image { media_type, artifact_id, width, height } => {
+                                    out.push_str("[image ${width}x${height} ${media_type.mime()} -> artifact:${artifact_id}]")
+                                }
+                                _ => {}
+                            }
+                            out.push_byte('\n')
+                        }
+                    }
+                    .Image { media_type, artifact_id, width, height } => {
+                        any = true
+                        out.push_str("  [image ${width}x${height} ${media_type.mime()} -> artifact:${artifact_id}]\n")
+                    }
+                    .ArtifactRef { artifact_id, preview, byte_len } => {
+                        any = true
+                        out.push_str("  [artifact:${artifact_id} ${byte_len}B] ${single_line_preview(preview, 200u64)}\n")
+                    }
+                    // Never replay encrypted thinking or provider reasoning blobs during recall.
+                    .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => {}
+                }
+            }
+            if !any { return .None }
+            .Some(out.to_str() ?? "")
+        }
+        .CompactionCheckpoint { compacted_up_to_id, summary, .. } => {
+            .Some("[${e.id}] compaction_checkpoint (up to ${compacted_up_to_id}): ${summary}\n")
+        }
+        _ => .None
+    }
+}
+
+priv fn cap_recall_output(mut acc: std.bytes.Bytes, piece: str) -> bool {
+    if acc.len() >= RECALL_MAX_BYTES {
+        return false
+    }
+    let rem = RECALL_MAX_BYTES - acc.len()
+    if piece.len() <= rem {
+        acc.push_str(piece)
+        true
+    } else {
+        let cut = piece.floor_char_boundary(rem)
+        acc.push_str(piece[0..cut])
+        acc.push_str("\n...[recall output capped at 32 KiB]\n")
+        false
+    }
+}
+
+/// Pure lossless search and expansion over the active branch's raw `.jsonl` entries (including
+/// pre-compaction turns). Supports case-insensitive substring `query` or centered window expansion
+/// around `around_id`, capped at 32 KiB and omitting encrypted thinking/base64 blobs.
+pub fn recall_branch(
+    branch: [sanguine.core.SessionEntry],
+    query: Option<str>,
+    around_id: Option<str>,
+    limit: u64,
+) -> str {
+    if branch.is_empty() {
+        return "recall_session: active branch is empty"
+    }
+    let cap_lim = if limit == 0u64 { RECALL_DEFAULT_LIMIT } else { std.num.min<u64>(limit, RECALL_MAX_LIMIT) }
+
+    if around_id is .Some(raw_aid) && !raw_aid.trim().is_empty() {
+        let aid = raw_aid.trim()
+        let .Some(center) = find_entry_index(branch, aid) else {
+            return "recall_session: entry `${aid}` not found on active branch"
+        }
+        let half = cap_lim / 2u64
+        let lo = if center > half { center - half } else { 0u64 }
+        let hi = std.num.min<u64>(branch.len(), lo + cap_lim)
+        let acc = std.bytes.Bytes.new()
+        let shown: u64 = 0
+        for i in lo..hi {
+            if format_recall_entry(branch[i]) is .Some(line) {
+                shown += 1u64
+                if !cap_recall_output(mut acc, line) {
+                    break
+                }
+            }
+        }
+        if shown == 0u64 {
+            return "recall_session: no displayable entries around `${aid}`"
+        }
+        return acc.to_str() ?? ""
+    }
+
+    if query is .Some(raw_q) && !raw_q.trim().is_empty() {
+        let q = raw_q.trim()
+        let low_q = std.text.ascii_lower_str(q)
+        let acc = std.bytes.Bytes.new()
+        let matched: u64 = 0
+        let total_matches: u64 = 0
+        for e in branch {
+            if format_recall_entry(e) is .Some(formatted) {
+                if std.text.ascii_lower_str(formatted).contains(low_q) {
+                    total_matches += 1u64
+                    if matched < cap_lim {
+                        matched += 1u64
+                        if !cap_recall_output(mut acc, formatted) {
+                            break
+                        }
+                    }
+                }
+            }
+        }
+        if total_matches == 0u64 {
+            return "recall_session: no entries matched `${q}` on active branch"
+        }
+        if total_matches > matched {
+            acc.push_str("(${total_matches} total matches; showing first ${matched}; narrow query or pass around_id)\n")
+        }
+        return acc.to_str() ?? ""
+    }
+
+    // No query or around_id: return compact index of branch entries up to cap_lim.
+    let acc = std.bytes.Bytes.new()
+    let shown: u64 = 0
+    for e in branch {
+        if shown >= cap_lim { break }
+        if e.kind is .Message { msg } {
+            let line = "[${e.id}] ${candidate_label(msg)}\n"
+            shown += 1u64
+            if !cap_recall_output(mut acc, line) { break }
+        } else if e.kind is .CompactionCheckpoint { compacted_up_to_id, summary, .. } {
+            let line = "[${e.id}] compaction_checkpoint (up to ${compacted_up_to_id}): ${single_line_preview(summary, 100u64)}\n"
+            shown += 1u64
+            if !cap_recall_output(mut acc, line) { break }
+        }
+    }
+    if shown == 0u64 {
+        return "recall_session: no messages on active branch"
+    }
+    acc.to_str() ?? ""
+}

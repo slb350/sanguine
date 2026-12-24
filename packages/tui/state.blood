@@ -35,6 +35,7 @@ pub enum UiMsg {
     SystemLine { text: str }
     StatusNotice { text: str }
     ModelUpdated { selector: str, n_ctx: u64 }
+    CompactionUpdated { note: str }
     OpenTrustModal { hash: str, reason: str }
     ToggleFullscreen
     Quit
@@ -83,11 +84,16 @@ pub struct AppState {
     pub pending_quit: bool = false
     pub pending_unknown_slash: bool = false
     pub pending_reload: bool = false
+    pub pending_compact: Option<str> = .None
     pub pending_skill_load: Option<str> = .None
     pub pending_ext_command: Option<(str, str)> = .None
     pub ext_commands: Vec<str> = []
     pub ext_widgets: Vec<sanguine.ext.WidgetUpdate> = []
     pub interop_report: str = ""
+    pub compaction_tier0_pct: u64 = 55
+    pub compaction_tier1_pct: u64 = 75
+    pub decision_model_label: str = "(session model)"
+    pub last_compaction_note: str = ""
     /// Monotonic time, refreshed before each event is handled.
     pub now_ms: u64 = 0
     /// When the open approval question appeared.
@@ -144,11 +150,16 @@ pub fn AppState.new(
         pending_quit: false,
         pending_unknown_slash: false,
         pending_reload: false,
+        pending_compact: .None,
         pending_skill_load: .None,
         pending_ext_command: .None,
         ext_commands: [],
         ext_widgets: [],
         interop_report: "",
+        compaction_tier0_pct: 55,
+        compaction_tier1_pct: 75,
+        decision_model_label: "(session model)",
+        last_compaction_note: "",
         now_ms: 0,
         question_since_ms: 0,
         trust_repo_root: "",

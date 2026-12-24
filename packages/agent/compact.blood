@@ -1,0 +1,301 @@
+namespace sanguine.agent
+
+priv fn session_decision_target(sess: AgentSession) -> sanguine.compaction.DecisionModelTarget {
+    sanguine.compaction.DecisionModelTarget {
+        spec: sess.model_spec.clone(),
+        thinking: sess.thinking,
+        api_key: sess.api_key.clone(),
+    }
+}
+
+priv fn emit_budget(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget: ContextBudget) {
+    emit(out_events, .BudgetUpdate {
+        budget: sanguine.core.ContextBudgetSnapshot {
+            n_ctx: budget.n_ctx,
+            system_tokens: budget.system_tokens,
+            tools_tokens: budget.tools_tokens,
+            history_tokens: budget.history_tokens,
+            image_tokens: budget.image_tokens,
+        },
+    })
+}
+
+priv fn brake_target_tokens(cur_tokens: u64, n_ctx: u64) -> u64 {
+    cur_tokens + std.num.max<u64>(1u64, (n_ctx * 10u64) / 100u64)
+}
+
+priv fn redact_compact_error(message: str, sess: AgentSession) -> str {
+    let clean = redact_secret(message, sess.api_key)
+    if sess.decision_model is .Some(dm) {
+        clean = redact_secret(clean, dm.api_key)
+    }
+    clean
+}
+
+/// Appends a `CompactionCheckpoint`, freezes a fresh `PromptPrefix` (including `recall_session`),
+/// persists the tree, fires `post_compact`, and updates UI budget + tree state.
+priv fn apply_tier2_checkpoint(
+    mut sess: AgentSession,
+    compacted_up_to_id: str,
+    summary: str,
+    state_json: str,
+    tokens_before: u64,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> ContextBudget needs {
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let ts = sanguine.core.wall_ms()
+    append_entry(mut sess, ts, .CompactionCheckpoint {
+        compacted_up_to_id: compacted_up_to_id.clone(),
+        summary: summary.clone(),
+        state_json: state_json.clone(),
+    })
+    let tools = sanguine.core.ToolRunner.specs()
+    append_entry(mut sess, ts, freeze_prefix(sess, tools.view_of(), true))
+    persist_and_sync_tree(mut sess, out_events)
+
+    let (_, new_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+    sess.last_budget = new_budget
+    emit_budget(out_events, new_budget)
+
+    let note = "Tier 2 compacted up to ${compacted_up_to_id}: ${tokens_before} -> ${new_budget.total_tokens} tok"
+    sess.last_compaction_note = note.clone()
+    emit(out_events, .StatusNotice { text: note })
+
+    let post_payload = "{\"compacted_up_to_id\":${std.json.encode(compacted_up_to_id)},\"tokens_before\":${tokens_before},\"tokens_after\":${new_budget.total_tokens}}"
+    let _ = sanguine.core.HookBus.fire(.PostCompact, post_payload, .Some(cancel))
+    new_budget
+}
+
+@derive(Copy)
+priv enum AutoCompactStatus {
+    Unchanged,
+    Compacted,
+    Cancelled,
+}
+
+/// Evaluates auto-compaction thresholds before a model step, respecting the in-tool-loop rule
+/// (nothing below `tier1_pct`) and the growth brake (`compact_again_at`).
+priv fn maybe_auto_compact(
+    mut sess: AgentSession,
+    in_tool_loop: bool,
+    cur_tokens: u64,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> AutoCompactStatus needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    let n_ctx = sess.model_spec.n_ctx
+    if n_ctx == 0u64 {
+        return .Unchanged
+    }
+    if sess.compact_again_at > 0u64 && cur_tokens < sess.compact_again_at {
+        return .Unchanged
+    }
+    let tier1_threshold = (n_ctx * sess.compaction.tier1_pct) / 100u64
+    if sess.decision_model_error is .Some(err_msg) && cur_tokens >= tier1_threshold {
+        sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
+        emit(out_events, .StatusNotice { text: "auto-compaction skipped (${err_msg})" })
+        return .Unchanged
+    }
+
+    let tier0_ran = false
+    let session_id = sess.id.clone()
+    let compaction_cfg = sess.compaction
+    let session_target = session_decision_target(sess)
+    let decision_target = sess.decision_model.clone()
+    let initial_branch = sess.active_branch()
+    let (initial_req, initial_bud) = build_request(initial_branch.view_of(), n_ctx)
+    let outcome = sanguine.compaction.run_auto_compaction(
+        session_id,
+        compaction_cfg,
+        in_tool_loop,
+        session_target,
+        decision_target,
+        move initial_branch,
+        move initial_req,
+        initial_bud.total_tokens,
+        { masks, edited_from_id, tokens_freed =>
+            tier0_ran = true
+            let ts = sanguine.core.wall_ms()
+            append_entry(mut sess, ts, .ObservationMask {
+                masks: masks.clone(),
+                edited_from_id: edited_from_id.clone(),
+                tokens_freed,
+            })
+            persist_and_sync_tree(mut sess, out_events)
+            let br = sess.active_branch()
+            let (req, bud) = build_request(br.view_of(), n_ctx)
+            (move br, move req, bud.total_tokens)
+        },
+        cancel,
+    )
+
+    match move outcome {
+        .NotNeeded => if tier0_ran { .Compacted } else { .Unchanged }
+        .Cancelled => .Cancelled
+        .Tier0Applied { tokens_freed, items_masked } => {
+            let (_, new_budget) = build_request(sess.active_branch().view_of(), n_ctx)
+            sess.last_budget = new_budget
+            emit_budget(out_events, new_budget)
+            let note = "Tier 0 masked ${items_masked} outputs (~${tokens_freed} tok freed)"
+            sess.last_compaction_note = note.clone()
+            emit(out_events, .StatusNotice { text: note })
+            let post_payload = "{\"tier\":0,\"items_masked\":${items_masked},\"tokens_before\":${cur_tokens},\"tokens_after\":${new_budget.total_tokens}}"
+            let _ = sanguine.core.HookBus.fire(.PostCompact, post_payload, .Some(cancel))
+            .Compacted
+        }
+        .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
+            let new_budget = apply_tier2_checkpoint(
+                mut sess,
+                compacted_up_to_id,
+                summary,
+                state_json,
+                tokens_before,
+                out_events,
+                cancel,
+            )
+            if new_budget.total_tokens >= tier1_threshold {
+                sess.compact_again_at = brake_target_tokens(new_budget.total_tokens, n_ctx)
+                emit(out_events, .StatusNotice {
+                    text: "context still above ${sess.compaction.tier1_pct}% after compaction; pausing auto-compact until +10% growth",
+                })
+            } else {
+                sess.compact_again_at = 0u64
+            }
+            .Compacted
+        }
+        .Vetoed { reason } => {
+            sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
+            emit(out_events, .StatusNotice { text: "auto-compaction vetoed by hook: ${reason}" })
+            if tier0_ran { .Compacted } else { .Unchanged }
+        }
+        .Failed { message } => {
+            sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
+            emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, sess)}); continuing" })
+            if tier0_ran { .Compacted } else { .Unchanged }
+        }
+    }
+}
+
+/// Runs one overflow-recovery Tier 1/2 compaction ignoring `compact_again_at`.
+priv fn try_overflow_compaction(
+    mut sess: AgentSession,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    if sess.decision_model_error is .Some(_) {
+        return false
+    }
+    emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting once and retrying..." })
+    let branch = sess.active_branch()
+    let (req, budget) = build_request(branch.view_of(), sess.model_spec.n_ctx)
+    match sanguine.compaction.run_manual_compaction(
+        sess.id,
+        "overflow",
+        branch.view_of(),
+        req,
+        session_decision_target(sess),
+        sess.decision_model,
+        budget.total_tokens,
+        "",
+        cancel,
+    ) {
+        .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
+            let _ = apply_tier2_checkpoint(
+                mut sess,
+                compacted_up_to_id,
+                summary,
+                state_json,
+                tokens_before,
+                out_events,
+                cancel,
+            )
+            sess.compact_again_at = 0u64
+            true
+        }
+        _ => false
+    }
+}
+
+/// Runs manual `/compact [instructions]` (ignoring the auto-compaction brake).
+pub fn compact_session_now(
+    mut sess: AgentSession,
+    instructions: str,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> TurnOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.ToolRunner,
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Random,
+    std.tasks.Tasks,
+} {
+    if sess.decision_model_error is .Some(err_msg) {
+        emit(out_events, .StatusNotice { text: "compaction failed: ${err_msg}" })
+        return .Failed { message: err_msg.clone() }
+    }
+    let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
+    let branch = sess.active_branch()
+    let (req, budget) = build_request(branch.view_of(), sess.model_spec.n_ctx)
+    match sanguine.compaction.run_manual_compaction(
+        sess.id,
+        "manual",
+        branch.view_of(),
+        req,
+        session_decision_target(sess),
+        sess.decision_model,
+        budget.total_tokens,
+        instructions,
+        cancel,
+    ) {
+        .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
+            let _ = apply_tier2_checkpoint(
+                mut sess,
+                compacted_up_to_id,
+                summary,
+                state_json,
+                tokens_before,
+                out_events,
+                cancel,
+            )
+            sess.compact_again_at = 0u64
+            .Completed
+        }
+        .Vetoed { reason } => {
+            let msg = "compaction vetoed by hook: ${reason}"
+            emit(out_events, .StatusNotice { text: msg.clone() })
+            .Failed { message: msg }
+        }
+        .Cancelled => .Cancelled
+        .Failed { message } => {
+            let clean = redact_compact_error(message, sess)
+            emit(out_events, .StatusNotice { text: "compaction failed: ${clean}" })
+            .Failed { message: clean }
+        }
+        .NotNeeded | .Tier0Applied { .. } => .Completed
+    }
+}

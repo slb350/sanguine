@@ -1,0 +1,28 @@
+namespace sanguine.tui.tests
+
+test "slash /compact dispatches Compact outcome and /context HUD renders Tier 0 and Tier 1 thresholds" {
+    let st = sample_state()
+    st.compaction_tier0_pct = 55u64
+    st.compaction_tier1_pct = 75u64
+    st.decision_model_label = "homelab/qwen3:off"
+    st.last_compaction_note = "Tier 2: 96000 -> 14200 tok"
+
+    // /compact with optional focus instructions
+    let _ = st.input.paste("/compact keep auth invariants")
+    let out = sanguine.tui.handle_terminal_event(
+        mut st,
+        terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS },
+        b"",
+    )
+    assert out == .Compact { instructions: "keep auth invariants" }
+
+    // /context HUD displays Tier 0, Tier 1, Decision model, and last compaction note
+    st.overlay = .ContextHud
+    let app = tui.TestApp.new<sanguine.tui.UiMsg>(100u16, 24u16)
+    sanguine.tui.focus_prompt_input(mut app.rt, mut st)
+    let txt = app.text()
+    assert txt.contains("Tier 0:  55%")
+    assert txt.contains("Tier 1:  75%")
+    assert txt.contains("homelab/qwen3:off")
+    assert txt.contains("96000 -> 14200")
+}

@@ -8,6 +8,7 @@ pub enum EventOutcome {
     ToggleFullscreen
     CancelTurn
     Reload
+    Compact { instructions: str }
     LoadSkill { name: str }
     ExtCommand { cmd: str, args: str }
     /// The user approved what the trust question showed.
@@ -95,6 +96,10 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         .ModelUpdated { selector, n_ctx } => {
             s.pinned_model = selector
             s.budget.n_ctx = n_ctx
+            .Redraw
+        }
+        .CompactionUpdated { note } => {
+            s.last_compaction_note = sanitize_display_text(note)
             .Redraw
         }
         .OpenTrustModal { hash, reason } => {
@@ -290,6 +295,11 @@ pub fn handle_terminal_event(
                 if st.pending_reload {
                     st.pending_reload = false
                     return .Reload
+                }
+                if st.pending_compact is .Some(inst) {
+                    let instructions = inst.clone()
+                    st.pending_compact = .None
+                    return .Compact { instructions }
                 }
                 if st.pending_skill_load is .Some(sname) {
                     let skill_name = sname.clone()

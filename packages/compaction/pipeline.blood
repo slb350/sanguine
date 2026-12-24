@@ -1,0 +1,214 @@
+namespace sanguine.compaction
+
+@derive(Eq, Show)
+pub enum CompactionRunOutcome {
+    NotNeeded
+    Vetoed { reason: str }
+    Cancelled
+    Failed { message: str }
+    Tier0Applied { tokens_freed: u64, items_masked: u64 }
+    Tier2Applied {
+        compacted_up_to_id: str
+        summary: str
+        state_json: str
+        tokens_before: u64
+        tokens_after: u64
+    }
+}
+
+priv fn push_bullet_section(mut out: std.bytes.Bytes, title: str, items: [str]) {
+    if items.is_empty() { return }
+    out.push_str("\n### ${title}\n")
+    for it in items {
+        out.push_str("- ${it}\n")
+    }
+}
+
+/// Renders a `CompactionState` into the leading synthetic user briefing message sent after a
+/// `CompactionCheckpoint`, attaching `preserved_attachments` verbatim.
+pub fn format_compaction_briefing(state: CompactionState) -> sanguine.core.Message {
+    let ex = state.extraction
+    let out = std.bytes.Bytes.new()
+    out.push_str("## Compacted Session State (up to entry ${ex.cut_after_entry_id})\n")
+    if !ex.goal.trim().is_empty() {
+        out.push_str("Goal: ${ex.goal.trim()}\n")
+    }
+    push_bullet_section(mut out, "Active decisions", ex.active_decisions.view_of())
+    push_bullet_section(mut out, "Touched files", ex.touched_files.view_of())
+    push_bullet_section(mut out, "Verified facts", ex.verified_facts.view_of())
+    push_bullet_section(mut out, "Open tasks", ex.open_tasks.view_of())
+    push_bullet_section(mut out, "Failing checks", ex.failing_checks.view_of())
+    push_bullet_section(mut out, "Artifact refs", ex.artifact_refs.view_of())
+    push_bullet_section(mut out, "Pinned items", state.pinned_items.view_of())
+    if !ex.narrative_summary.trim().is_empty() {
+        out.push_str("\n### Summary\n${ex.narrative_summary.trim()}\n")
+    }
+    if !state.preserved_user_prompts.is_empty() {
+        out.push_str("\n### Preserved user prompts\n")
+        for i in 0..state.preserved_user_prompts.len() {
+            out.push_str("${i + 1u64}. ${state.preserved_user_prompts[i]}\n")
+        }
+    }
+    if !state.loaded_skills.is_empty() {
+        let joined = std.text.join(state.loaded_skills, ", ")
+        out.push_str("\n### Loaded skills before compaction\n")
+        out.push_str("Skills previously loaded: ${joined}. Call `load_skill` again for any skill you still need.\n")
+    }
+    out.push_str("\nEarlier turns up to entry `${ex.cut_after_entry_id}` remain intact in the session tree. Call `recall_session` with `query` or `around_id` if you need exact pre-compaction details.\n")
+
+    let blocks: Vec<sanguine.core.ContentBlock> = [.Text { text: out.to_str() ?? "" }]
+    for att in state.preserved_attachments {
+        blocks.push(att.clone())
+    }
+    sanguine.core.Message { role: .User, blocks: move blocks }
+}
+
+priv fn pct_used(tokens: u64, n_ctx: u64) -> u64 {
+    if n_ctx == 0u64 { 0u64 } else { (tokens * 100u64) / n_ctx }
+}
+
+priv fn compact_summary_line(ex: CompactionExtraction) -> str {
+    let base = if !ex.narrative_summary.trim().is_empty() {
+        ex.narrative_summary.trim()
+    } else if !ex.goal.trim().is_empty() {
+        ex.goal.trim()
+    } else {
+        "compacted history"
+    }
+    single_line_preview(base, 140u64)
+}
+
+/// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline.
+/// - When `in_tool_loop` is true, nothing runs below `cfg.tier1_pct` so active turn reasoning is preserved.
+/// - Calls `apply_tier0` to append any `ObservationMask` and rebuild the post-mask branch, request,
+///   and token count so Tier 1 sees the exact current bytes.
+pub fn run_auto_compaction(
+    session_id: str,
+    cfg: sanguine.llm.CompactionConfig,
+    in_tool_loop: bool,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    move branch: Vec<sanguine.core.SessionEntry>,
+    move req: sanguine.llm.ChatRequest,
+    total_tokens: u64,
+    apply_tier0: |Vec<sanguine.core.MaskedPart>, str, u64| -> (Vec<sanguine.core.SessionEntry>, sanguine.llm.ChatRequest, u64),
+    cancel: std.tasks.CancelToken,
+) -> CompactionRunOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let n_ctx = session.spec.n_ctx
+    if n_ctx == 0u64 {
+        return .NotNeeded
+    }
+    let cur_tokens = total_tokens
+    let pct = pct_used(cur_tokens, n_ctx)
+    let entry_threshold = if in_tool_loop { cfg.tier1_pct } else { cfg.tier0_pct }
+    if pct < entry_threshold {
+        return .NotNeeded
+    }
+
+    let tier0_freed: u64 = 0u64
+    let tier0_items: u64 = 0u64
+    match run_tier0_mask(session_id, branch.view_of(), n_ctx) {
+        .Masked { masks, edited_from_id, tokens_freed } => {
+            tier0_freed = tokens_freed
+            tier0_items = masks.len()
+            let (b2, r2, t2) = apply_tier0(masks, edited_from_id, tokens_freed)
+            branch = move b2
+            req = move r2
+            cur_tokens = t2
+            pct = pct_used(cur_tokens, n_ctx)
+            if pct < cfg.tier1_pct {
+                return .Tier0Applied { tokens_freed: tier0_freed, items_masked: tier0_items }
+            }
+        }
+        .NoOp => {}
+    }
+
+    if pct < cfg.tier1_pct {
+        return .NotNeeded
+    }
+
+    match run_tier1_extract(
+        session_id,
+        "auto",
+        branch.view_of(),
+        req,
+        session,
+        decision,
+        cur_tokens,
+        "",
+        cancel,
+    ) {
+        .Vetoed { reason } => .Vetoed { reason }
+        .Cancelled => .Cancelled
+        .Failed { message } => .Failed { message }
+        .Extracted { cut_after_entry_id, state } => {
+            let summary = compact_summary_line(state.extraction)
+            let tb = state.tokens_before
+            let ta = state.tokens_after
+            let state_json = std.json.encode(state)
+            .Tier2Applied {
+                compacted_up_to_id: cut_after_entry_id,
+                summary,
+                state_json,
+                tokens_before: tb,
+                tokens_after: ta,
+            }
+        }
+    }
+}
+
+/// Runs Tier 1 + Tier 2 compaction unconditionally (for manual `/compact` or overflow recovery).
+pub fn run_manual_compaction(
+    session_id: str,
+    trigger: str,
+    branch: [sanguine.core.SessionEntry],
+    request: sanguine.llm.ChatRequest,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    total_tokens: u64,
+    instructions: str,
+    cancel: std.tasks.CancelToken,
+) -> CompactionRunOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    match run_tier1_extract(
+        session_id,
+        trigger,
+        branch,
+        request,
+        session,
+        decision,
+        total_tokens,
+        instructions,
+        cancel,
+    ) {
+        .Vetoed { reason } => .Vetoed { reason }
+        .Cancelled => .Cancelled
+        .Failed { message } => .Failed { message }
+        .Extracted { cut_after_entry_id, state } => {
+            let summary = compact_summary_line(state.extraction)
+            let tb = state.tokens_before
+            let ta = state.tokens_after
+            let state_json = std.json.encode(state)
+            .Tier2Applied {
+                compacted_up_to_id: cut_after_entry_id,
+                summary,
+                state_json,
+                tokens_before: tb,
+                tokens_after: ta,
+            }
+        }
+    }
+}

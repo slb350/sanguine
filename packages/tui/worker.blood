@@ -27,6 +27,7 @@ pub enum WorkerCmd {
     SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel }
     SwitchBranch { leaf_id: str }
     Reload
+    Compact { instructions: str }
     LoadSkill { name: str }
     ExtCommand { cmd: str, args: str }
     ExtWidgetEvent { ev: sanguine.ext.UiEventPayload }
@@ -301,7 +302,7 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
 } {
     match cmd {
         // `worker_loop` and `handle` deal with these.
-        .RunTurn { .. } | .Shutdown | .SwitchModel { .. } | .Reload | .TrustRepo { .. } => {}
+        .RunTurn { .. } | .Compact { .. } | .Shutdown | .SwitchModel { .. } | .Reload | .TrustRepo { .. } => {}
         .ExtCommand { cmd: name, args } => {
             let shown = std.sync.Shared.with_mutex(w.ext) { mut h => h.handle_command(name, args, tok) }
             if shown is .Some(text) && !text.is_empty() {
@@ -392,6 +393,10 @@ priv fn worker_loop(
                 }
                 match ask.cmd {
                     .RunTurn { text } => held.push_back(HeldPrompt { text: text.clone(), typed: true, asked_at: ask.asked_at })
+                    .Compact { instructions } => {
+                        w.run_compact(instructions, ask.asked_at)
+                        asked_at = esc_presses(w.jobs)
+                    }
                     _ => asked_at = w.handle(ask)
                 }
             }

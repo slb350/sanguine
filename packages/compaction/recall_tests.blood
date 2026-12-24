@@ -1,0 +1,38 @@
+namespace sanguine.compaction.tests
+
+test "recall_branch searches pre-compaction turns by keyword and expands entries around an entry id" {
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("configure port 8443 for TLS gateway"))
+    let a1 = tree.append(.Some(u1.clone()), 2u64, assistant_msg([
+        .Thinking { text: "SECRET_THINKING_BLOB_DO_NOT_REPLAY", signature: .Some("SIG_XYZ_999") },
+        .RedactedThinking { data: "REDACTED_BLOB_DO_NOT_REPLAY" },
+        .ProviderItem { provider: "openai", kind: "reasoning", item_json: "{\"encrypted_content\":\"ENC_BLOB\"}" },
+        .Text { text: "Updated tls.toml with port 8443 and cipher TLS_AES_256_GCM_SHA384." },
+    ]))
+    let u2 = tree.append(.Some(a1.clone()), 3u64, user_msg("also verify metrics endpoint"))
+    let a2 = tree.append(.Some(u2.clone()), 4u64, assistant_msg([
+        .Text { text: "Metrics endpoint listens on /metrics with Prometheus format." },
+    ]))
+    let cp = tree.append(.Some(a2.clone()), 5u64, .CompactionCheckpoint {
+        compacted_up_to_id: a2.clone(),
+        summary: "Configured gateway and metrics.",
+        state_json: "{}",
+    })
+    let u3 = tree.append(.Some(cp), 6u64, user_msg("what cipher did we pick?"))
+    let branch = tree.branch_path(u3)?
+
+    // 1. Keyword search finds pre-compaction entry by case-insensitive substring and omits thinking blobs
+    let found = sanguine.compaction.recall_branch(branch.view_of(), .Some("tls_aes_256"), .None, 5u64)
+    assert found.contains(a1)
+    assert found.contains("TLS_AES_256_GCM_SHA384")
+    assert !found.contains("SECRET_THINKING_BLOB_DO_NOT_REPLAY")
+    assert !found.contains("REDACTED_BLOB_DO_NOT_REPLAY")
+    assert !found.contains("ENC_BLOB")
+
+    // 2. Expanding around an entry id returns surrounding verbatim pre-compaction turns
+    let expanded = sanguine.compaction.recall_branch(branch.view_of(), .None, .Some(a1.clone()), 3u64)
+    assert expanded.contains(u1) && expanded.contains("port 8443")
+    assert expanded.contains(a1) && expanded.contains("tls.toml")
+    assert expanded.contains(u2) && expanded.contains("metrics endpoint")
+    assert !expanded.contains("SECRET_THINKING_BLOB_DO_NOT_REPLAY")
+}

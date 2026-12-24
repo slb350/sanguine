@@ -11,13 +11,18 @@ pub fn draw_overlay(s: AppState, mut v: tui.View<UiMsg>) {
         .ContextHud => {
             tui.kit.panel(mut v, "ctx_hud", "Context Budget (Esc to close)") { mut v =>
                 let pct = s.budget.percent_used()
-                v.text("Model:   ${s.pinned_model}")
-                v.text("Mode:    ${s.mode.label()}")
-                v.text("Total:   ${s.budget.total_tokens} / ${s.budget.n_ctx} tokens (${pct}%)")
-                v.text("System:  ${s.budget.system_tokens} tokens")
-                v.text("Tools:   ${s.budget.tools_tokens} tokens")
-                v.text("History: ${s.budget.history_tokens} tokens")
-                v.text("Images:  ${s.budget.image_tokens} tokens")
+                v.text("Model:    ${s.pinned_model}")
+                v.text("Mode:     ${s.mode.label()}")
+                v.text("Total:    ${s.budget.total_tokens} / ${s.budget.n_ctx} tokens (${pct}%)")
+                v.text("System:   ${s.budget.system_tokens} tokens")
+                v.text("Tools:    ${s.budget.tools_tokens} tokens")
+                v.text("History:  ${s.budget.history_tokens} tokens")
+                v.text("Images:   ${s.budget.image_tokens} tokens")
+                v.text("Tier 0:  ${s.compaction_tier0_pct}%  |  Tier 1:  ${s.compaction_tier1_pct}%")
+                v.text_untrusted("Decision: ${s.decision_model_label}")
+                if !s.last_compaction_note.is_empty() {
+                    v.text_untrusted("Last:     ${sanitize_display_text(s.last_compaction_note)}")
+                }
             }
         }
         .Tree => {

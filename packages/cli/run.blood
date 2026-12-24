@@ -102,6 +102,33 @@ priv fn prepare_run(
     if recovered is .Some(w) {
         warnings.push(w)
     }
+    sess.compaction = cfg.compaction
+    let dm_sel = cfg.decision_model.trim()
+    if !dm_sel.is_empty() {
+        match (try reg.resolve(dm_sel)) {
+            .Ok((dm_spec, dm_lvl)) => {
+                match (try sanguine.ext.resolve_model_key(dm_spec, cfg, auth_store_path())) {
+                    .Ok(dm_key) => {
+                        sess.decision_model = .Some(sanguine.compaction.DecisionModelTarget {
+                            spec: move dm_spec,
+                            thinking: dm_lvl,
+                            api_key: dm_key,
+                        })
+                    }
+                    .Err(_) => {
+                        let msg = "missing credentials for decision_model `${dm_sel}` (compaction will fail closed until configured)"
+                        warnings.push(msg.clone())
+                        sess.decision_model_error = .Some(msg)
+                    }
+                }
+            }
+            .Err(_) => {
+                let msg = "invalid decision_model selector `${dm_sel}` (compaction will fail closed until fixed)"
+                warnings.push(msg.clone())
+                sess.decision_model_error = .Some(msg)
+            }
+        }
+    }
     let skills = if opts.flags.no_skills {
         sanguine.ext.SkillIndex.empty()
     } else {

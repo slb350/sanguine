@@ -3,6 +3,9 @@ namespace sanguine.agent
 /// Stable tool through which the model calls anything enabled after the tool list was frozen.
 pub const DISPATCH_TOOL: str = "call_tool"
 
+/// Read-only, parallel-safe tool offered once a branch has been compacted to search/expand earlier turns.
+pub const RECALL_TOOL: str = "recall_session"
+
 /// Key under which a prefix records its provider. Only `Prefix` and `freeze_prefix` deal with it.
 priv const PROVIDER_PART: str = "provider"
 
@@ -13,6 +16,20 @@ priv fn dispatch_spec() -> sanguine.core.ToolSpec {
         schema_json: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"arguments\":{\"type\":\"object\"}},\"required\":[\"name\",\"arguments\"]}",
         mutating: true,
     }
+}
+
+pub fn recall_spec() -> sanguine.core.ToolSpec {
+    sanguine.core.ToolSpec {
+        name: RECALL_TOOL,
+        description: "Search (`query`) or expand (`around_id`, `limit`) earlier compacted turns on the active session branch without mutating history.",
+        schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive substring to search in earlier turns\"},\"around_id\":{\"type\":\"string\",\"description\":\"Session entry ID to expand surrounding turns around\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to return (default 8, max 50)\"}}}",
+        mutating: false,
+        parallel_safe: true,
+    }
+}
+
+priv fn branch_has_compaction(branch: [sanguine.core.SessionEntry]) -> bool {
+    branch.any({ e => e.kind is .CompactionCheckpoint { .. } })
 }
 
 priv fn digest_of(text: str) -> str {
@@ -105,6 +122,7 @@ priv fn latest_prefix(branch: [sanguine.core.SessionEntry]) -> Option<Prefix> {
 }
 
 /// The digest the model was last given for each part, by the prefix or by a message.
+/// Ignores `ContextUpdate` entries that were compacted away before the latest `CompactionCheckpoint`.
 priv fn known_digests(branch: [sanguine.core.SessionEntry]) -> Map<str, str> {
     let known: Map<str, str> = Map.new()
     if latest_prefix(branch) is .Some(prefix) {
@@ -112,9 +130,26 @@ priv fn known_digests(branch: [sanguine.core.SessionEntry]) -> Map<str, str> {
             known.insert(p.key.clone(), p.digest.clone())
         }
     }
-    // Messages from before the prefix count too: they are still sent, after it.
-    for e in branch {
-        if e.kind is .ContextUpdate { parts, .. } {
+    let scan_from: u64 = 0u64
+    let latest_ckpt: Option<u64> = {
+        let j = branch.len()
+        let found: Option<u64> = .None
+        while j > 0u64 {
+            j -= 1u64
+            if branch[j].kind is .CompactionCheckpoint { .. } {
+                found = .Some(j)
+                break
+            }
+        }
+        found
+    }
+    if latest_ckpt is .Some(ci) {
+        // Pre-compaction ContextUpdates (including loaded skill bodies) were compacted away; only
+        // ContextUpdates strictly after the CompactionCheckpoint still apply live.
+        scan_from = ci + 1u64
+    }
+    for i in scan_from..branch.len() {
+        if branch[i].kind is .ContextUpdate { parts, .. } {
             for p in parts {
                 known.insert(p.key.clone(), p.digest.clone())
             }
@@ -129,11 +164,14 @@ priv fn update_text(body: str) -> str {
     "<context-update>\n${safe}\n</context-update>"
 }
 
-priv fn freeze_prefix(s: AgentSession, tools: [sanguine.core.ToolSpec]) -> sanguine.core.EntryKind {
+priv fn freeze_prefix(s: AgentSession, tools: [sanguine.core.ToolSpec], include_recall: bool) -> sanguine.core.EntryKind {
     let parts = current_parts(s, tools)
     parts.push(sanguine.core.ContextPart { key: PROVIDER_PART, digest: s.model_spec.provider.clone() })
     let specs = tools.to_vec()
     specs.push(dispatch_spec())
+    if include_recall && !specs.any({ t => t.name == RECALL_TOOL }) {
+        specs.push(recall_spec())
+    }
     .PromptPrefix { system: render_system(s), tools: move specs, parts: move parts }
 }
 
@@ -208,7 +246,8 @@ pub fn AgentSession.sync_context(mut s: AgentSession, tools: [sanguine.core.Tool
             || (!p.answered && p.parts != current_parts(s, tools))
     }
     if refreeze {
-        append_entry(mut s, ts_ms, freeze_prefix(s, tools))
+        let include_recall = branch_has_compaction(branch.view_of())
+        append_entry(mut s, ts_ms, freeze_prefix(s, tools, include_recall))
         branch = s.active_branch()
     }
     let (text, parts) = context_changes(s, tools, known_digests(branch.view_of()))

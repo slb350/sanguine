@@ -20,6 +20,11 @@ pub struct AgentSession {
     pub max_steps_per_turn: u64 = DEFAULT_MAX_STEPS_PER_TURN
     pub lazy_skill_index: str = ""
     pub lazy_mcp_index: str = ""
+    pub compaction: sanguine.llm.CompactionConfig = sanguine.llm.CompactionConfig {}
+    pub decision_model: Option<sanguine.compaction.DecisionModelTarget> = .None
+    pub decision_model_error: Option<str> = .None
+    pub last_compaction_note: str = ""
+    pub compact_again_at: u64 = 0u64
     /// How many entries the session file holds, and how long that makes it.
     priv saved_entries: u64 = 0
     priv saved_bytes: u64 = 0

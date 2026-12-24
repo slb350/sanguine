@@ -74,10 +74,30 @@ priv fn refuse_call(
     tool_result(req.id, told, true)
 }
 
+priv fn run_recall_session_tool(
+    branch_snapshot: [sanguine.core.SessionEntry],
+    args_json: str,
+) -> sanguine.core.ToolOutput {
+    let cur = std.json.Cursor.new(args_json)
+    let query = (try { cur.field("query")?.as_str()? }).ok()
+    let around_id = (try { cur.field("around_id")?.as_str()? }).ok()
+    let limit = (try { cur.field("limit")?.as_u64()? }).ok() ?? 8u64
+    let text = sanguine.compaction.recall_branch(branch_snapshot, query, around_id, limit)
+    sanguine.core.ToolOutput {
+        blocks: [.Text { text }],
+        is_error: false,
+        diff_preview: .None,
+        spill: .KeepStart,
+    }
+}
+
 priv fn needs_manual_approval(
     sess: AgentSession,
     req: ToolRequest,
 ) -> bool needs { sanguine.core.ToolRunner, std.sys.Fs } {
+    if req.name == RECALL_TOOL {
+        return false
+    }
     if sess.mode != .Manual || !sanguine.core.ToolRunner.is_mutating(req.name) {
         return false
     }
@@ -93,8 +113,9 @@ priv fn can_run_in_wave(
     sess: AgentSession,
     req: ToolRequest,
 ) -> bool needs { sanguine.core.ToolRunner, std.sys.Fs } {
+    let parallel_ok = req.name == RECALL_TOOL || sanguine.core.ToolRunner.is_parallel_safe(req.name)
     req.problem is .None
-        && sanguine.core.ToolRunner.is_parallel_safe(req.name)
+        && parallel_ok
         && !needs_manual_approval(sess, req)
 }
 
@@ -191,10 +212,15 @@ priv fn run_prepared_tool_call(
     if cancel.is_cancelled() {
         return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
     }
-    let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
-    let tool_out = match move exec_res {
-        .Ok(o) => move o
-        .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
+    let tool_out = if req.name == RECALL_TOOL {
+        let snap = sess.active_branch()
+        run_recall_session_tool(snap.view_of(), req.args_json)
+    } else {
+        let exec_res = try sanguine.core.ToolRunner.execute(req.name, req.args_json, sess.cwd, sess.id, cancel)
+        match move exec_res {
+            .Ok(o) => move o
+            .Err(e) => sanguine.core.ToolOutput.error("tool error: ${e.message}")
+        }
     }
     finish_tool_output(mut sess, req, move tool_out, inbox, out_events, cancel)
 }
@@ -285,7 +311,8 @@ priv fn run_parallel_wave(
             deferred_prepared.push((wi, move req))
             continue
         }
-        let gate_if_manual = sanguine.core.ToolRunner.is_mutating(req.name)
+        let gate_if_manual = req.name != RECALL_TOOL
+            && sanguine.core.ToolRunner.is_mutating(req.name)
             && !sess.session_approved_tools.contains(req.name)
         runnable.push((wi, move req, gate_if_manual))
     }
@@ -309,6 +336,7 @@ priv fn run_parallel_wave(
 
         let cwd = sess.cwd.clone()
         let sess_id = sess.id.clone()
+        let branch_snap = sess.active_branch()
         scope {
             let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
             for _ in 0..worker_count {
@@ -318,6 +346,8 @@ priv fn run_parallel_wave(
                             WaveItemOutcome.SkippedCancelled
                         } else if gate_if_manual && live_mode_is_manual(live_mode) {
                             WaveItemOutcome.NeedsManualApproval
+                        } else if req.name == RECALL_TOOL {
+                            WaveItemOutcome.Executed { out: run_recall_session_tool(branch_snap.view_of(), req.args_json) }
                         } else {
                             let out = match (try sanguine.core.ToolRunner.execute(req.name, req.args_json, cwd, sess_id, cancel)) {
                                 .Ok(o) => move o

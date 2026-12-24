@@ -1,0 +1,596 @@
+namespace sanguine.agent.tests
+
+priv fn oai_text_turn(text: str) -> Vec<u8> {
+    bytes_of("data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(text)}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+}
+
+priv fn oai_tool_turn(id: str, name: str, args_json: str) -> Vec<u8> {
+    bytes_of("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":${std.json.encode(id)},\"function\":{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(args_json)}}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+}
+
+test "build_request applies masks and keeps the prefix" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+        let sess = sanguine.agent.AgentSession.new("s_mask_req", "/w", "", spec, lvl, .Auto, "")
+        let tools: Vec<sanguine.core.ToolSpec> = [
+            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" },
+        ]
+        let _ = sess.sync_context(tools.view_of(), 1u64)
+        let (req_before, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 12_000u64)
+
+        // Turn 1 with signed thinking
+        let id = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("turn 1") })
+        id = sess.tree.append(.Some(id), 3u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Assistant,
+                blocks: [
+                    .Thinking { text: "t1", signature: .Some("sig_t1") },
+                    .Text { text: "reply 1" },
+                ],
+            },
+        })
+        sess.active_leaf = .Some(id)
+        // Load skill after turn 1
+        assert sess.add_loaded_skill("blood", "use Blood 0.0.19", 4u64)
+
+        // Turn 2 with bulky tool output + signed thinking after it
+        id = sess.tree.append(sess.active_leaf.clone(), 5u64, .Message { msg: sanguine.core.Message.user_text("turn 2") })
+        id = sess.tree.append(.Some(id), 6u64, .Message {
+            msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c1", name: "read", args_json: "{}" }] },
+        })
+        let t2_id = sess.tree.append(.Some(id), 7u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "c1", content: [.Text { text: std.text.repeat("A", 12_000) }], is_error: false }],
+            },
+        })
+        id = sess.tree.append(.Some(t2_id.clone()), 8u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Assistant,
+                blocks: [
+                    .Thinking { text: "t2", signature: .Some("sig_t2") },
+                    .Text { text: "reply 2" },
+                ],
+            },
+        })
+        // Turn 3 small recent tool so turn 2 is eligible
+        id = sess.tree.append(.Some(id), 9u64, .Message {
+            msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c2", name: "read", args_json: "{}" }] },
+        })
+        id = sess.tree.append(.Some(id), 10u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "c2", content: [.Text { text: std.text.repeat("r", 4_000) }], is_error: false }],
+            },
+        })
+        sess.active_leaf = .Some(id)
+
+        let outcome = sanguine.compaction.run_tier0_mask("s_mask_req", sess.active_branch().view_of(), 10_000u64)
+        match outcome {
+            .Masked { masks, edited_from_id, tokens_freed } => {
+                let m_id = sess.tree.append(sess.active_leaf.clone(), 11u64, .ObservationMask {
+                    masks: move masks,
+                    edited_from_id,
+                    tokens_freed,
+                })
+                sess.active_leaf = .Some(m_id)
+            }
+            .NoOp => assert false
+        }
+
+        let (req_after, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 10_000u64)
+        // Exact same frozen system + tools prefix!
+        assert req_after.system == req_before.system
+        assert req_after.tools == req_before.tools
+        // Turn 1 reasoning present; Turn 2 reasoning stripped!
+        let saw_sig1 = req_after.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_t1"), .. } }) })
+        let saw_sig2 = req_after.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_t2"), .. } }) })
+        assert saw_sig1 && !saw_sig2
+    }
+}
+
+test "build_request starts from latest CompactionCheckpoint keeping uncompacted tail and stripping pre-prefix reasoning" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?
+    let sess = sanguine.agent.AgentSession.new("s_ckpt_req", "/w", "", spec, lvl, .Auto, "")
+    let tools: Vec<sanguine.core.ToolSpec> = [
+        sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" },
+    ]
+    let _ = sess.sync_context(tools.view_of(), 1u64)
+    let img = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "u1.png", width: 320u32, height: 240u32 }
+
+    let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message {
+        msg: sanguine.core.Message { role: .User, blocks: [.Text { text: "RAW_PRE_CUT_SECRET_PROMPT" }, img.clone()] },
+    })
+    let a1 = sess.tree.append(.Some(u1), 3u64, .Message {
+        msg: sanguine.core.Message {
+            role: .Assistant,
+            blocks: [.Thinking { text: "old", signature: .Some("sig_old") }, .Text { text: "RAW_PRE_CUT_ANSWER" }],
+        },
+    })
+    let u2 = sess.tree.append(.Some(a1.clone()), 4u64, .Message { msg: sanguine.core.Message.user_text("TAIL_USER_MSG") })
+    let a2 = sess.tree.append(.Some(u2), 5u64, .Message {
+        msg: sanguine.core.Message {
+            role: .Assistant,
+            blocks: [.Thinking { text: "tail_think", signature: .Some("sig_tail") }, .Text { text: "TAIL_ANSWER" }],
+        },
+    })
+    let state = sanguine.compaction.CompactionState {
+        extraction: sanguine.compaction.CompactionExtraction {
+            cut_after_entry_id: a1.clone(),
+            goal: "Build M3",
+            narrative_summary: "Finished step 1.",
+        },
+        preserved_user_prompts: ["initial user goal"],
+        preserved_attachments: [img.clone()],
+        loaded_skills: ["sanguine"],
+        pinned_items: ["pin1"],
+    }
+    let cp = sess.tree.append(.Some(a2), 6u64, .CompactionCheckpoint {
+        compacted_up_to_id: a1.clone(),
+        summary: "Finished step 1.",
+        state_json: std.json.encode(state),
+    })
+    let pf = sess.tree.append(.Some(cp), 7u64, .PromptPrefix {
+        system: "FRESH_SYS",
+        tools: [sanguine.agent.recall_spec()],
+        parts: [],
+    })
+    let u3 = sess.tree.append(.Some(pf), 8u64, .Message { msg: sanguine.core.Message.user_text("post compact prompt") })
+    let a3 = sess.tree.append(.Some(u3), 9u64, .Message {
+        msg: sanguine.core.Message {
+            role: .Assistant,
+            blocks: [.Thinking { text: "fresh", signature: .Some("sig_fresh") }, .Text { text: "fresh reply" }],
+        },
+    })
+    sess.active_leaf = .Some(a3)
+
+    let (req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 128_000u64)
+    let first_text = req.messages[0].first_text()
+    assert first_text.contains("initial user goal")
+    assert first_text.contains("sanguine") && first_text.contains("load_skill")
+    assert first_text.contains("recall_session")
+    assert req.messages[0].blocks.any({ b => b == img })
+    assert !req.messages.any({ m => m.first_text().contains("RAW_PRE_CUT_ANSWER") })
+    assert req.messages.any({ m => m.first_text().contains("TAIL_USER_MSG") })
+    assert req.messages.any({ m => m.first_text().contains("TAIL_ANSWER") })
+    // Stale tail reasoning before fresh PromptPrefix is stripped; post-prefix fresh reasoning survives!
+    assert !req.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_tail"), .. } }) })
+    assert req.messages.any({ m => m.blocks.any({ b => b is .Thinking { signature: .Some("sig_fresh"), .. } }) })
+}
+
+test "branching via select_branch to a node before CompactionCheckpoint restores raw pre-compaction history" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s_rev", "/w", "", spec, lvl, .Auto, "")
+    let _ = sess.sync_context([], 1u64)
+    let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("ORIGINAL_TURN_1") })
+    let a1 = sess.tree.append(.Some(u1), 3u64, .Message { msg: sanguine.core.Message.assistant_text("ORIGINAL_REPLY_1") })
+    let state = sanguine.compaction.CompactionState {
+        extraction: sanguine.compaction.CompactionExtraction { cut_after_entry_id: a1.clone(), goal: "g", narrative_summary: "compact" },
+    }
+    let cp = sess.tree.append(.Some(a1.clone()), 4u64, .CompactionCheckpoint {
+        compacted_up_to_id: a1.clone(),
+        summary: "compact",
+        state_json: std.json.encode(state),
+    })
+    sess.active_leaf = .Some(cp)
+
+    let (compacted_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert !compacted_req.messages.any({ m => m.first_text() == "ORIGINAL_REPLY_1" })
+
+    // Rewind / branch to a1 (before CompactionCheckpoint) -> raw history restored verbatim!
+    assert sess.select_branch(a1, 5u64)
+    let (restored_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert restored_req.messages.any({ m => m.first_text() == "ORIGINAL_REPLY_1" })
+}
+
+test "recall_session tool runs in parallel waves against compacted branch history and respects tool_result hooks" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let t1 = bytes_of("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"r1\",\"function\":{\"name\":\"recall_session\",\"arguments\":\"{\\\"query\\\":\\\"port 9944\\\"}\"}},{\"index\":1,\"id\":\"r2\",\"function\":{\"name\":\"recall_session\",\"arguments\":\"{\\\"query\\\":\\\"port 9944\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+    let t2 = oai_text_turn("recalled!")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [t1] },
+        sanguine.llm.StubResponse { chunks: [t2] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let spy = std.sync.Shared.new_mutex(OutputHookSpy {
+        wants_result: true,
+        decision: .ReplaceOutput { text: "[REDACTED_RECALL]" },
+    })
+    defer std.sync.Shared.release_mutex(move spy)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        OutputSpyHooks(spy),
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_recall_hook", "/w", "", spec, lvl, .Auto, "")
+        let u0 = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("listen on port 9944") })
+        let a0 = sess.tree.append(.Some(u0), 2u64, .Message { msg: sanguine.core.Message.assistant_text("bound port 9944 with CIPHER_SECRET_TLS_9944") })
+        let cp = sess.tree.append(.Some(a0.clone()), 3u64, .CompactionCheckpoint {
+            compacted_up_to_id: a0,
+            summary: "bound port",
+            state_json: std.json.encode(sanguine.compaction.CompactionState {
+                extraction: sanguine.compaction.CompactionExtraction { cut_after_entry_id: "x", goal: "g" },
+            }),
+        })
+        sess.active_leaf = .Some(cp)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "check port", inbox, ev_sink, cs.token()) == .Completed
+        let seen_payloads = std.sync.Shared.with_mutex(spy) { s => s.seen_payloads.clone() }
+        assert seen_payloads.len() == 2
+        assert seen_payloads[0].contains("CIPHER_SECRET_TLS_9944")
+        let req2 = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[1].body.clone() }
+        assert req2.contains("[REDACTED_RECALL]") && !req2.contains("CIPHER_SECRET_TLS_9944")
+    }
+}
+
+priv struct PostCompactSpyState {
+    pub post_payloads: Vec<str> = []
+}
+
+priv layer PostCompactSpy(st: std.sync.Shared<std.sync.Mutex<PostCompactSpyState>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(
+        point: sanguine.core.HookPoint,
+        payload_json: str,
+        _cancel: Option<std.tasks.CancelToken>,
+    ) -> sanguine.core.HookDecision {
+        if point == .PostCompact {
+            std.sync.Shared.with_mutex(st) { mut s => s.post_payloads.push(payload_json.clone()) }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "engine auto-triggers Tier 0 at tier0_pct and Tier 1/2 at tier1_pct and fires post_compact with token delta" {
+    let spec = sanguine.llm.ModelSpec {
+        provider: "local",
+        id: "tiny",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:1/v1",
+        n_ctx: 4_000u64,
+        max_output_tokens: 1_024u64,
+    }
+    // Response 1: extraction JSON for Tier 1/2; Response 2: main model reply!
+    let extract_json = "{\"cut_after_entry_id\":\"\",\"goal\":\"finish work\",\"narrative_summary\":\"compact ok\"}"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_turn(extract_json)] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("all good after compact")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let pc_spy = std.sync.Shared.new_mutex(PostCompactSpyState {})
+    defer std.sync.Shared.release_mutex(move pc_spy)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        PostCompactSpy(pc_spy),
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_auto", "/w", "", spec, .Off, .Auto, "")
+        // Pre-fill history > 75% of 4_000 tokens (~3_200 tokens of conversation + bulky tool output!)
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("prose ", 1_200)) })
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text(std.text.repeat("reply ", 1_200)) })
+        p = sess.tree.append(.Some(p), 3u64, .Message {
+            msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c1", name: "read", args_json: "{}" }] },
+        })
+        p = sess.tree.append(.Some(p), 4u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "c1", content: [.Text { text: std.text.repeat("B", 3_000) }], is_error: false }],
+            },
+        })
+        p = sess.tree.append(.Some(p), 5u64, .Message { msg: sanguine.core.Message.assistant_text("checked") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "next step", inbox, ev_sink, cs.token()) == .Completed
+        let branch = sess.active_branch()
+        assert branch.any({ e => e.kind is .CompactionCheckpoint { .. } })
+        assert branch.any({ e => e.kind is .PromptPrefix { tools, .. } && tools.any({ t => t.name == "recall_session" }) })
+        let posts = std.sync.Shared.with_mutex(pc_spy) { s => s.post_payloads.clone() }
+        assert !posts.is_empty()
+        let last_post = std.json.Value.parse(posts[posts.len() - 1u64])?
+        let tb = sanguine.core.json_u64(last_post, "tokens_before") ?? 0u64
+        let ta = sanguine.core.json_u64(last_post, "tokens_after") ?? 999_999u64
+        assert tb > ta
+    }
+}
+
+test "a compaction that fails, is vetoed, or frees too little is not repeated at every step" {
+    let spec = sanguine.llm.ModelSpec {
+        provider: "local",
+        id: "tiny",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:1/v1",
+        n_ctx: 4_000u64,
+        max_output_tokens: 1_024u64,
+    }
+    // 1st req: malformed extraction JSON -> triggers brake!
+    // Next 6 requests: 5 small tool calls + final text reply (total growth < 10% of 4000 = 400 tok -> NO retry!)
+    // Last req: manual /compact ignores brake and succeeds!
+    let responses: Vec<sanguine.llm.StubResponse> = [
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("NOT_JSON_AT_ALL")] },
+    ]
+    for i in 0..5u64 {
+        responses.push(sanguine.llm.StubResponse { chunks: [oai_tool_turn("t_${i}", "echo", "{\"x\":${i}}")] })
+    }
+    responses.push(sanguine.llm.StubResponse { chunks: [oai_text_turn("done 5 steps")] })
+    responses.push(sanguine.llm.StubResponse { chunks: [oai_text_turn("{\"cut_after_entry_id\":\"\",\"goal\":\"ok\",\"narrative_summary\":\"manual ok\"}")] })
+
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(move responses))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_brake", "/w", "", spec, .Off, .Auto, "")
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("w ", 6_400)) }) // ~3200 tok > 75%
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text("ok") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Completed
+        // 1 failed extraction + 6 main model steps = 7 requests total (NOT 12!)
+        let count_before_manual = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert count_before_manual == 7
+        assert sess.compact_again_at > 0u64
+
+        // Manual /compact ignores the brake and runs immediately!
+        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+        let count_after_manual = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
+        assert count_after_manual == 8
+    }
+}
+
+priv layer BigToolOutputRunner: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" }]
+    }
+    fn is_mutating(_name: str) -> bool { false }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        _name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text(std.text.repeat("Q", 9_000)) // ~2250 tok -> pushes > 55% of 4000, < 75%
+    }
+}
+
+test "inside a tool loop nothing is dropped below tier1_pct" {
+    let spec = sanguine.llm.ModelSpec {
+        provider: "local",
+        id: "mid",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:1/v1",
+        n_ctx: 5_000u64,
+        max_output_tokens: 1_024u64,
+    }
+    // Step 1 calls tool (returns 9KB -> ~2250 tok, ~60% of 5000: above tier0 55%, below tier1 75%).
+    // Step 2 MUST NOT run Tier 0 inside the tool loop!
+    // Next user turn starts -> NOW Tier 0 masks the older bulky output before calling the model!
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("t1", "read", "{}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("turn 1 done")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("turn 2 done")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        BigToolOutputRunner,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_loop_t0", "/w", "", spec, .Off, .Auto, "")
+        // Seed an earlier bulky tool output so Tier 0 has an older candidate outside the newest 20%
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("old") })
+        p = sess.tree.append(.Some(p), 2u64, .Message {
+            msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "t0", name: "read", args_json: "{}" }] },
+        })
+        p = sess.tree.append(.Some(p), 3u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Tool,
+                blocks: [.ToolResult { tool_use_id: "t0", content: [.Text { text: std.text.repeat("OLD_OUT", 400) }], is_error: false }],
+            },
+        })
+        p = sess.tree.append(.Some(p), 4u64, .Message { msg: sanguine.core.Message.assistant_text("old done") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        // Turn 1: enters at ~750 tok (< 55%), tool adds 2250 tok -> step 2 is ~3000 tok (60%, between 55% and 75%)
+        assert sanguine.agent.run_turn(mut sess, "turn 1", inbox, ev_sink, cs.token()) == .Completed
+        // Must NOT have masked inside the tool loop!
+        assert !sess.active_branch().any({ e => e.kind is .ObservationMask { .. } })
+
+        // Turn 2: starts at ~60% (>= 55%) before new prompt -> Tier 0 masks now!
+        assert sanguine.agent.run_turn(mut sess, "turn 2", inbox, ev_sink, cs.token()) == .Completed
+        assert sess.active_branch().any({ e => e.kind is .ObservationMask { .. } })
+    }
+}
+
+test "a request the provider calls too long is compacted and sent once more" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let overflow_err = sanguine.llm.TransportError.HttpStatus {
+        status: 400u16,
+        body: "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"maximum context length exceeded\"}}",
+        error_code: .Some("context_length_exceeded"),
+    }
+    // 1. Overflow -> compacts once -> retries -> succeeds!
+    let stub1 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { error: .Some(overflow_err.clone()) },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("{\"cut_after_entry_id\":\"\",\"goal\":\"g\",\"narrative_summary\":\"shrunk\"}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("recovered!")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub1)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub1),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_ov1", "/w", "", spec.clone(), lvl, .Auto, "")
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("earlier") })
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text("earlier reply") })
+        sess.active_leaf = .Some(p)
+        sess.compact_again_at = 999_999u64 // brake is set, but overflow ignores brake!
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Completed
+        assert (std.sync.Shared.with_mutex(stub1) { s => s.seen_requests.len() }) == 3
+    }
+
+    // 2. Second overflow in the same step fails with the provider's message (no infinite loop!)
+    let stub2 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { error: .Some(overflow_err.clone()) },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("{\"cut_after_entry_id\":\"\",\"goal\":\"g\",\"narrative_summary\":\"shrunk\"}")] },
+        sanguine.llm.StubResponse { error: .Some(overflow_err) },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub2)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub2),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_ov2", "/w", "", spec, lvl, .Auto, "")
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("earlier") })
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text("earlier reply") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let out = sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token())
+        assert out is .Failed { message } && message.contains("context_length_exceeded")
+    }
+}
+
+test "recall_session is offered only after a compaction" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s_offer", "/w", "", spec, lvl, .Auto, "")
+    let tools: Vec<sanguine.core.ToolSpec> = [
+        sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" },
+    ]
+    let _ = sess.sync_context(tools.view_of(), 1u64)
+    let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("hi") })
+    let a1 = sess.tree.append(.Some(u1), 3u64, .Message { msg: sanguine.core.Message.assistant_text("hello") })
+    sess.active_leaf = .Some(a1.clone())
+
+    let (before_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert !before_req.tools.any({ t => t.name == "recall_session" })
+
+    // Compact via manual compaction -> fresh PromptPrefix includes recall_session!
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"g\",\"narrative_summary\":\"s\"}")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+    }
+    let (after_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert after_req.tools.any({ t => t.name == "recall_session" })
+
+    // Branch back before the checkpoint -> recall_session is NOT in the tool list again!
+    assert sess.select_branch(a1, 10u64)
+    let (pre_branch_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert !pre_branch_req.tools.any({ t => t.name == "recall_session" })
+}

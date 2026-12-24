@@ -4,6 +4,7 @@ Package {
     deps: [
         Dep { name: "sanguine.core" }
         Dep { name: "sanguine.llm" }
+        Dep { name: "sanguine.compaction", caps: [.Clock, .Scheduler] }
     ]
     caps: [.Fs, .Clock, .Scheduler, .Random]
     test_caps: [.Fs, .Clock, .Scheduler, .Random]

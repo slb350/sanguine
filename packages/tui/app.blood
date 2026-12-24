@@ -118,6 +118,14 @@ pub fn run_interactive(
     state.flushed_display_line_count = state.display_lines.len()
     state.configured_inline_rows = cfg.inline_rows
     state.last_inline_rows = cfg.inline_rows
+    state.compaction_tier0_pct = s_cfg.compaction.tier0_pct
+    state.compaction_tier1_pct = s_cfg.compaction.tier1_pct
+    state.decision_model_label = if s_cfg.decision_model.trim().is_empty() {
+        "(session model)"
+    } else {
+        s_cfg.decision_model.trim()
+    }
+    state.last_compaction_note = sess.last_compaction_note.clone()
 
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
@@ -193,6 +201,11 @@ pub fn run_interactive(
                             .Quit => .Quit
                             .Reload => {
                                 ask(cmd_ch, jobs, .Reload)
+                                .Redraw
+                            }
+                            .Compact { instructions } => {
+                                st.busy = true
+                                ask(cmd_ch, jobs, .Compact { instructions })
                                 .Redraw
                             }
                             .LoadSkill { name } => {

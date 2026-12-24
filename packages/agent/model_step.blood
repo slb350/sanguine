@@ -93,7 +93,7 @@ priv struct StepDraft {
 priv enum StepResult {
     Finished { blocks: Vec<sanguine.core.ContentBlock>, tool_requests: Vec<ToolRequest>, stop_reason: sanguine.core.StopReason }
     Cancelled
-    Failed { message: str }
+    Failed { message: str, overflow: bool = false }
 }
 
 priv fn push_draft(mut d: StepDraft, kind: DraftKind, id: str, name: str, body: str) {
@@ -269,7 +269,13 @@ priv fn run_model_step(
     )
     match outcome {
         .Cancelled => return .Cancelled
-        .Failed { message, .. } => return .Failed { message: redact_secret(message, sess.api_key) }
+        .Failed { message, transport_err } => {
+            let overflow = match transport_err {
+                .Some(te) => sanguine.llm.is_context_overflow(te)
+                .None => false
+            }
+            return .Failed { message: redact_secret(message, sess.api_key), overflow }
+        }
         .Completed => {}
     }
     if draft.err_msg is .Some(em) {

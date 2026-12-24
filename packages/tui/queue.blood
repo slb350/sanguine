@@ -104,8 +104,14 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         }
         return true
     }
+    if cmd == "/compact" || cmd.starts_with("/compact ") {
+        let inst = if cmd.len() > 8 { cmd[8..cmd.len()].trim() } else { "" }
+        s.pending_compact = .Some(inst)
+        s.status_notice = "compacting session..."
+        return true
+    }
     if cmd == "/help" {
-        s.status_notice = "commands: /context /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
+        s.status_notice = "commands: /context /compact [focus] /tree /model [q] /mode auto|sdd|manual /reload /skill:<name> /interop /fullscreen (Ctrl+F) /quit"
         return true
     }
     if cmd == "/reload" {

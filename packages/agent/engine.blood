@@ -201,17 +201,33 @@ pub fn run_turn_live(
             }
             let (chat_req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
             sess.last_budget = budget
-            emit(out_events, .BudgetUpdate {
-                budget: sanguine.core.ContextBudgetSnapshot {
-                    n_ctx: budget.n_ctx,
-                    system_tokens: budget.system_tokens,
-                    tools_tokens: budget.tools_tokens,
-                    history_tokens: budget.history_tokens,
-                    image_tokens: budget.image_tokens,
-                },
-            })
+            emit_budget(out_events, budget)
+
+            // Auto-compaction: Tier 0 from tier0_pct (outside tool loop), Tier 1/2 from tier1_pct.
+            match maybe_auto_compact(mut sess, step_num > 1u64, budget.total_tokens, out_events, cancel) {
+                .Compacted => {
+                    let (rebuilt_req, rebuilt_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+                    chat_req = move rebuilt_req
+                    budget = rebuilt_budget
+                    sess.last_budget = budget
+                    emit_budget(out_events, budget)
+                }
+                .Cancelled => {
+                    end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
+                    return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
+                }
+                .Unchanged => {}
+            }
 
             let step = run_model_step(sess, chat_req, out_events, cancel)
+            if step is .Failed { overflow: true, .. } && !cancel.is_cancelled() {
+                if try_overflow_compaction(mut sess, out_events, cancel) {
+                    let (ov_req, ov_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+                    sess.last_budget = ov_budget
+                    emit_budget(out_events, ov_budget)
+                    step = run_model_step(sess, ov_req, out_events, cancel)
+                }
+            }
             drain_hook_signals(mut sess, inbox, out_events, cancel)
             let (blocks, tool_requests, stop_reason) = match move step {
                 .Finished { blocks, tool_requests, stop_reason } => (move blocks, move tool_requests, stop_reason)
@@ -219,7 +235,7 @@ pub fn run_turn_live(
                     end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
                     return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])
                 }
-                .Failed { message } => {
+                .Failed { message, .. } => {
                     if cancel.is_cancelled() {
                         end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
                         return drop_unrun(out_events, pending_prompts[prompt_idx..pending_prompts.len()])

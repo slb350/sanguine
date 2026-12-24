@@ -157,32 +157,89 @@ priv fn answer_open_calls(move msgs: Vec<sanguine.core.Message>) -> Vec<sanguine
     out
 }
 
+priv fn find_branch_id(branch: [sanguine.core.SessionEntry], id: str) -> Option<u64> {
+    for i in 0..branch.len() {
+        if branch[i].id == id { break .Some(i) }
+    } else {
+        .None
+    }
+}
+
 /// Builds the provider request and its token budget from what the branch recorded, so the same
-/// branch always produces the same bytes. Call `AgentSession.sync_context` first.
+/// branch always produces the same bytes. Applies Tier 0 `ObservationMask` entries and starts from
+/// the latest Tier 2 `CompactionCheckpoint` (preserving the uncompacted tail after `compacted_up_to_id`).
+/// Call `AgentSession.sync_context` first.
 pub fn build_request(
     branch: [sanguine.core.SessionEntry],
     n_ctx: u64,
 ) -> (sanguine.llm.ChatRequest, ContextBudget) {
+    let effective = sanguine.compaction.apply_masks(branch.to_vec())
+
     let system: str = ""
     let tools: Vec<sanguine.core.ToolSpec> = []
     let prefix_at: u64 = 0
-    for i in 0..branch.len() {
-        if branch[i].kind is .PromptPrefix { system: sys, tools: ts, .. } {
-            system = sys.clone()
-            tools = ts.clone()
-            prefix_at = i
+    let ckpt_idx: Option<u64> = .None
+    for i in 0..effective.len() {
+        match effective[i].kind {
+            .PromptPrefix { system: sys, tools: ts, .. } => {
+                system = sys.clone()
+                tools = ts.clone()
+                prefix_at = i
+            }
+            .CompactionCheckpoint { .. } => {
+                ckpt_idx = .Some(i)
+            }
+            _ => {}
         }
     }
 
     let msgs: Vec<sanguine.core.Message> = []
-    for i in 0..branch.len() {
-        match branch[i].kind {
-            .Message { msg } => {
-                let m = sendable(msg, i >= prefix_at)
-                if !m.blocks.is_empty() { msgs.push(move m) }
+    match ckpt_idx {
+        .Some(ci) => {
+            if effective[ci].kind is .CompactionCheckpoint { compacted_up_to_id, summary, state_json } {
+                let briefing = match (try std.json.decode<sanguine.compaction.CompactionState>(state_json)) {
+                    .Ok(state) => sanguine.compaction.format_compaction_briefing(state)
+                    .Err(_) => sanguine.core.Message.user_text("Compacted session summary (up to ${compacted_up_to_id}): ${summary}")
+                }
+                msgs.push(move briefing)
+
+                // Uncompacted tail strictly between compacted_up_to_id and the checkpoint (reasoning dropped).
+                if find_branch_id(effective.view_of(), compacted_up_to_id) is .Some(cut_idx) && cut_idx + 1u64 < ci {
+                    for i in (cut_idx + 1u64)..ci {
+                        match effective[i].kind {
+                            .Message { msg } => {
+                                let m = sendable(msg, false)
+                                if !m.blocks.is_empty() { msgs.push(move m) }
+                            }
+                            .ContextUpdate { text, .. } => msgs.push(sanguine.core.Message.user_text(text))
+                            _ => {}
+                        }
+                    }
+                }
             }
-            .ContextUpdate { text, .. } => msgs.push(sanguine.core.Message.user_text(text))
-            _ => {}
+            // Entries strictly after the compaction checkpoint (reasoning kept only from latest PromptPrefix on).
+            for i in (ci + 1u64)..effective.len() {
+                match effective[i].kind {
+                    .Message { msg } => {
+                        let m = sendable(msg, i >= prefix_at)
+                        if !m.blocks.is_empty() { msgs.push(move m) }
+                    }
+                    .ContextUpdate { text, .. } => msgs.push(sanguine.core.Message.user_text(text))
+                    _ => {}
+                }
+            }
+        }
+        .None => {
+            for i in 0..effective.len() {
+                match effective[i].kind {
+                    .Message { msg } => {
+                        let m = sendable(msg, i >= prefix_at)
+                        if !m.blocks.is_empty() { msgs.push(move m) }
+                    }
+                    .ContextUpdate { text, .. } => msgs.push(sanguine.core.Message.user_text(text))
+                    _ => {}
+                }
+            }
         }
     }
 
