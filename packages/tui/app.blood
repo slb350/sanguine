@@ -44,6 +44,7 @@ pub fn run_interactive(
     sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
+    sanguine.core.CheckpointStore,
 } {
     let caps = terminal.caps_from_env()
     let wch = terminal.WakeChannel.open()

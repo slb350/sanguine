@@ -82,6 +82,7 @@ test "live mode switch to manual blocks next tool mid-turn and UserFollowUp runs
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.DenyManual,
+        sanguine.core.CheckpointStore.Noop,
         MidBatchCancelTools(live_mode),
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -118,6 +119,7 @@ priv fn run_turn_locked_test(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
@@ -145,6 +147,7 @@ test "true mid-stream cancel aborts in-flight stream and always balances PostReq
         sanguine.core.ArtifactStore.Fs("/sessions"),
         SpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         BlockingTransport(started, release),
     } {

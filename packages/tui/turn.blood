@@ -123,6 +123,7 @@ priv fn run_turn_locked(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
 } {
     std.sync.Shared.with_mutex(w.sess) { mut s =>
         let _ = sanguine.agent.run_turn_live(mut s, text, inbox, ev_sink, tok, w.live_mode)
@@ -205,6 +206,7 @@ pub fn WorkerCtx.run_prompt(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
 } {
     if w.refresh_oauth() is .Some(message) {
         w.tell(.AgentEv { ev: .Error { message } })

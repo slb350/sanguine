@@ -206,6 +206,7 @@ test "recall_session tool runs in parallel waves against compacted branch histor
         sanguine.core.ArtifactStore.Fs("/sessions"),
         OutputSpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -285,6 +286,7 @@ test "engine auto-triggers Tier 0 at tier0_pct and Tier 1/2 at tier1_pct and fir
         sanguine.core.ArtifactStore.Fs("/sessions"),
         PostCompactSpy(pc_spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -357,6 +359,7 @@ test "a compaction that fails, is vetoed, or frees too little is not repeated at
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -431,6 +434,7 @@ test "inside a tool loop nothing is dropped below tier1_pct" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         BigToolOutputRunner,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -491,6 +495,7 @@ test "a request the provider calls too long is compacted and sent once more" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub1),
     } {
@@ -527,6 +532,7 @@ test "a request the provider calls too long is compacted and sent once more" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub2),
     } {
@@ -575,6 +581,7 @@ test "recall_session is offered only after a compaction" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {

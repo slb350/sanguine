@@ -98,6 +98,7 @@ test "parallel-safe batch runs up to 16 calls concurrently preserves request ord
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         ParallelSpyTools(spy, flag),
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -186,6 +187,7 @@ test "parallel-safe wave cancelled mid-flight records results for every call in 
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         SlowCancellableTools(started),
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -267,6 +269,7 @@ test "a readOnlyHint tool still asks for approval in manual mode" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         GateSpy(gate),
+        sanguine.core.CheckpointStore.Noop,
         ReadOnlyHintMcpTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -352,6 +355,7 @@ test "switching live mode to manual mid-wave enforces ApprovalGate on remaining 
         sanguine.core.ArtifactStore.Fs("/sessions"),
         ModeFlippingToolCallHook(live1),
         GateSpy(gate1),
+        sanguine.core.CheckpointStore.Noop,
         ReadOnlyHintMcpTools,
         sanguine.llm.LlmTransport.Stub(stub1),
     } {
@@ -392,6 +396,7 @@ test "switching live mode to manual mid-wave enforces ApprovalGate on remaining 
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         GateSpy(gate2),
+        sanguine.core.CheckpointStore.Noop,
         ModeFlippingQueuedMcpTools(live2),
         sanguine.llm.LlmTransport.Stub(stub2),
     } {
@@ -447,6 +452,7 @@ test "parallel wave calls cancelled before execution skip tool_result hooks" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         DenyToolResultHook,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         SlowCancellableTools(started),
         sanguine.llm.LlmTransport.Stub(stub),
     } {

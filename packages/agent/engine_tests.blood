@@ -78,6 +78,7 @@ test "agent loop executes multi-step tool call, persists session tree, and prese
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -124,6 +125,7 @@ test "manual mode blocks mutating tool via ApprovalGate and sdd mode adds SDD pr
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.DenyManual,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -163,6 +165,7 @@ test "mid-turn UserSteer injects between tool steps and mid-stream cancel always
         sanguine.core.ArtifactStore.Fs("/sessions"),
         SpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -239,6 +242,7 @@ test "anthropic multi-step tool loop preserves thinking signature and hydrates b
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         ImageMockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -295,6 +299,7 @@ test "incomplete stream without terminal event fails instead of executing partia
         sanguine.core.ArtifactStore.Fs("/sessions"),
         SpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -343,6 +348,7 @@ test "agent session honors configurable max_steps_per_turn cap" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -395,6 +401,7 @@ test "model step retries pre-stream 429 and 503 with status notice and succeeds 
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -452,6 +459,7 @@ test "model step never retries after any output delta has streamed" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -494,6 +502,7 @@ test "model step aborts retry backoff promptly when cancel token fires" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -551,6 +560,7 @@ test "model step redacts api key echoed inside retry status notices" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {

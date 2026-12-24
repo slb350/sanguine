@@ -201,6 +201,7 @@ test "end-to-end loopback smoke test edits temp file via real libcurl and persis
         sanguine.curl.Live,
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
     } {
         let tmp = std.r#test.TempDir.with_prefix("sanguine-e2e-")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -364,6 +365,7 @@ test "run_print_session streams >300 SSE events without truncation and sanitizes
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         EmptyTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {

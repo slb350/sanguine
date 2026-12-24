@@ -1,0 +1,200 @@
+namespace sanguine.agent.tests
+
+priv struct SpyCheckpointState {
+    pub calls: Vec<(str, str, str)> = []
+    pub next_id: u64 = 1u64
+}
+
+priv layer SpyCheckpoints(st: std.sync.Shared<std.sync.Mutex<SpyCheckpointState>>): sanguine.core.CheckpointStore {
+    fn snapshot_before_mutation(
+        _session_id: str,
+        _cwd: str,
+        tool_name: str,
+        args_json: str,
+        note: str,
+    ) -> Option<str> fails { sanguine.core.CheckpointError } {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.calls.push((tool_name.clone(), args_json.clone(), note.clone()))
+            let id = s.next_id
+            s.next_id += 1u64
+            .Some("oid-${id}")
+        }
+    }
+
+    fn diff_preview(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } {
+        ""
+    }
+
+    fn restore_with_rollback(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } {
+        "safety-1"
+    }
+
+    fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { sanguine.core.CheckpointError } {}
+}
+
+priv layer MutatingMockTools: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{}", mutating: false },
+            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true },
+            sanguine.core.ToolSpec { name: "edit", description: "edit", schema_json: "{}", mutating: true },
+        ]
+    }
+    fn is_mutating(name: str) -> bool { name == "write" || name == "edit" }
+    fn is_parallel_safe(name: str) -> bool { name == "read" }
+    fn execute(
+        name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("ran $name")
+    }
+}
+
+test "engine takes one checkpoint before first approved mutating tool in a turn and skips checkpoint on denied tool or read-only turn" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        // Turn 1: read-only turn
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("c1", "read", "{\"path\":\"a.txt\"}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("read done")] },
+        // Turn 2: manual mode denied write
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("c2", "write", "{\"path\":\"a.txt\",\"content\":\"x\"}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("write denied")] },
+        // Turn 3: auto mode with 3 mutations across 2 steps
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("c3", "write", "{\"path\":\"a.txt\",\"content\":\"1\"}")] },
+        sanguine.llm.StubResponse { chunks: [bytes_of("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c4\",\"function\":{\"name\":\"edit\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}},{\"index\":1,\"id\":\"c5\",\"function\":{\"name\":\"write\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("mutated all")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let ckpt_spy = std.sync.Shared.new_mutex(SpyCheckpointState {})
+    defer std.sync.Shared.release_mutex(move ckpt_spy)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.DenyManual,
+        MutatingMockTools,
+        SpyCheckpoints(ckpt_spy),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_ckpt", "/w", "", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        // 1. Read-only turn -> 0 checkpoints
+        assert sanguine.agent.run_turn(mut sess, "read a", inbox, ev_sink, cs.token()) == .Completed
+        assert std.sync.Shared.with_mutex(ckpt_spy) { s => s.calls.len() } == 0u64
+
+        // 2. Manual mode denied write -> 0 checkpoints
+        sess.set_mode(.Manual, 2u64)
+        assert sanguine.agent.run_turn(mut sess, "try write", inbox, ev_sink, cs.token()) == .Completed
+        assert std.sync.Shared.with_mutex(ckpt_spy) { s => s.calls.len() } == 0u64
+
+        // 3. Auto mode with 3 mutating calls -> exactly ONE Checkpoint entry in tree with before_id = leaf before turn 3 prompt
+        sess.set_mode(.Auto, 3u64)
+        let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), 4u64)
+        let expected_before_id = sess.active_leaf.clone() ?? ""
+        assert !expected_before_id.is_empty()
+
+        assert sanguine.agent.run_turn(mut sess, "apply edits", inbox, ev_sink, cs.token()) == .Completed
+
+        let checkpoints: Vec<(str, str)> = []
+        for e in sess.active_branch() {
+            if e.kind is .Checkpoint { oid, before_id, .. } {
+                checkpoints.push((oid.clone(), before_id.clone()))
+            }
+        }
+        assert checkpoints.len() == 1u64
+        assert checkpoints[0].0 == "oid-1"
+        assert checkpoints[0].1 == expected_before_id
+    }
+}
+
+priv layer ParallelMutatingMcpTools(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "mcp_srv__mutate", description: "mcp mutate", schema_json: "{}", mutating: true },
+        ]
+    }
+    fn is_mutating(_name: str) -> bool { true }
+    fn is_parallel_safe(_name: str) -> bool { true }
+    fn execute(
+        name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with_mutex(log) { mut v => v.push("exec:${name}") }
+        sanguine.core.ToolOutput.text("ok")
+    }
+}
+
+priv layer OrderedSpyCheckpoints(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sanguine.core.CheckpointStore {
+    fn snapshot_before_mutation(
+        _session_id: str,
+        _cwd: str,
+        tool_name: str,
+        _args_json: str,
+        _note: str,
+    ) -> Option<str> fails { sanguine.core.CheckpointError } {
+        std.sync.Shared.with_mutex(log) { mut v => v.push("ckpt:${tool_name}") }
+        .Some("oid-wave")
+    }
+    fn diff_preview(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } { "" }
+    fn restore_with_rollback(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } { "" }
+    fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { sanguine.core.CheckpointError } {}
+}
+
+test "parallel wave with mutating MCP tool takes one checkpoint before wave starts" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [bytes_of("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"m1\",\"function\":{\"name\":\"mcp_srv__mutate\",\"arguments\":\"{}\"}},{\"index\":1,\"id\":\"m2\",\"function\":{\"name\":\"mcp_srv__mutate\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("wave done")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move log)
+
+    provide {
+        std.sys.MemFs,
+        std.sys.Clock.Fixed,
+        std.sys.Random.Fixed,
+        std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        ParallelMutatingMcpTools(log),
+        OrderedSpyCheckpoints(log),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_wave_ckpt", "/w", "", spec, lvl, .Auto, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "run mcp wave", inbox, ev_sink, cs.token()) == .Completed
+        let events = std.sync.Shared.with_mutex(log) { v => v.clone() }
+        assert events.len() == 3u64
+        assert events[0] == "ckpt:mcp_srv__mutate"
+        assert events[1] == "exec:mcp_srv__mutate"
+        assert events[2] == "exec:mcp_srv__mutate"
+    }
+}

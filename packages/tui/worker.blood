@@ -366,6 +366,7 @@ priv fn worker_loop(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
 } {
     let held: std.VecDeque<HeldPrompt> = std.VecDeque.new()
     let quiet = true
@@ -469,6 +470,7 @@ pub fn run_worker(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
 } {
     let ui_ch = std.sync.Channel.unbounded<sanguine.ext.HostCallback>()
     defer std.sync.Channel.release(move ui_ch)

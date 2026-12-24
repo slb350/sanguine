@@ -16,6 +16,7 @@ test "session entry timestamps use real wall-clock epoch milliseconds under Cloc
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -95,6 +96,7 @@ test "prompt places lazy skill and MCP indexes in cache-stable static prefix, tr
         sanguine.core.ArtifactStore.Fs("/sessions"),
         DenyPreRequestHook,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -154,6 +156,7 @@ test "loaded skills reach LLM request, mid-turn AppendState signals persist on s
         sanguine.core.ArtifactStore.Fs("/sessions"),
         AppendStateHooks(emitted),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {

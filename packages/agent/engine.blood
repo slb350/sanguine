@@ -165,6 +165,7 @@ pub fn run_turn_live(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,
@@ -183,6 +184,10 @@ pub fn run_turn_live(
 
         // Context changes go in before the prompt, so the user's words are the last thing the model reads.
         let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
+        let turn_ckpt = TurnCheckpointState {
+            before_id: sess.active_leaf.clone() ?? "",
+            note: checkpoint_note_for_prompt(prompt),
+        }
         append_message(mut sess, sanguine.core.Message.user_text(prompt), out_events)
 
         let step_num: u64 = 0
@@ -260,7 +265,7 @@ pub fn run_turn_live(
 
             // A cancel mid-batch still records a result for every call. If the process dies here
             // instead, `build_request` fills in the missing ones.
-            let result_blocks = run_tool_batch(mut sess, move tool_requests, inbox, out_events, cancel, live_mode)
+            let result_blocks = run_tool_batch(mut sess, mut turn_ckpt, move tool_requests, inbox, out_events, cancel, live_mode)
             append_message(mut sess, sanguine.core.Message { role: .Tool, blocks: move result_blocks }, out_events)
 
             if cancel.is_cancelled() {
@@ -291,6 +296,7 @@ pub fn run_turn(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.sys.Random,

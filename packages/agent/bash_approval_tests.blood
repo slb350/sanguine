@@ -99,6 +99,7 @@ test "manual mode bash AllowSession scopes to exact command or unchanged script 
             sanguine.core.ArtifactStore.Fs("/sessions"),
             sanguine.core.HookBus.Noop,
             GateSpy(gate),
+            sanguine.core.CheckpointStore.Noop,
             BashMockTools,
             sanguine.llm.LlmTransport.Stub(stub),
         } {
@@ -228,6 +229,7 @@ test "bash manual approval refuses execution when script bytes change while prom
             sanguine.core.ArtifactStore.Fs("/sessions"),
             sanguine.core.HookBus.Noop,
             MutatingGateSpy(gate, "/w/scripts/check.sh"),
+            sanguine.core.CheckpointStore.Noop,
             BashMockTools,
             sanguine.llm.LlmTransport.Stub(stub),
         } {

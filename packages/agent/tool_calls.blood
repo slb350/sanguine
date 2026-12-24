@@ -152,10 +152,78 @@ priv fn prepare_call_hooks(
     .None
 }
 
+/// Per-prompt checkpoint state tracked across all tool steps of a single user turn.
+priv struct TurnCheckpointState {
+    pub before_id: str
+    pub note: str
+    pub recorded: bool = false
+    pub recorded_oid: str = ""
+}
+
+priv fn checkpoint_note_for_prompt(prompt: str) -> str {
+    let trimmed = prompt.trim()
+    let cut = trimmed.floor_char_boundary(80u64)
+    let first = trimmed[0..cut].clone()
+    let nl = std.bytes.find_byte(first, 0u64, first.len(), '\n')
+    let line = if nl < first.len() { first[0..nl].clone() } else { first }
+    if line.is_empty() { "before turn mutation" } else { line }
+}
+
+/// Takes a pre-mutation checkpoint once per turn in git repos (or records each `write`/`edit`
+/// target into the active non-git turn manifest). Failures degrade gracefully with a status notice
+/// so the tool still executes.
+priv fn ensure_turn_checkpoint(
+    mut sess: AgentSession,
+    mut ckpt: TurnCheckpointState,
+    tool_name: str,
+    args_json: str,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs {
+    sanguine.core.ToolRunner,
+    sanguine.core.CheckpointStore,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    if tool_name == RECALL_TOOL || !sanguine.core.ToolRunner.is_mutating(tool_name) {
+        return
+    }
+    if ckpt.recorded && !ckpt.recorded_oid.starts_with("nogit:") {
+        return
+    }
+    match (try sanguine.core.CheckpointStore.snapshot_before_mutation(
+        sess.id,
+        sess.cwd,
+        tool_name,
+        args_json,
+        ckpt.note,
+    )) {
+        .Ok(.Some(oid)) => {
+            if !ckpt.recorded {
+                ckpt.recorded = true
+                ckpt.recorded_oid = oid.clone()
+                append_entry(mut sess, sanguine.core.wall_ms(), .Checkpoint {
+                    oid,
+                    before_id: ckpt.before_id.clone(),
+                    note: ckpt.note.clone(),
+                })
+                persist_and_sync_tree(mut sess, out_events)
+            }
+        }
+        .Ok(.None) => {}
+        .Err(e) => {
+            ckpt.recorded = true
+            emit(out_events, .StatusNotice {
+                text: "checkpoint skipped (${e.message}); running ${tool_name} without checkpoint",
+            })
+        }
+    }
+}
+
 /// Runs manual approval (if needed), executes an already-prepared tool request (hooks and
 /// `ToolCallStart` already ran), and finishes its output.
 priv fn run_prepared_tool_call(
     mut sess: AgentSession,
+    mut ckpt: TurnCheckpointState,
     move req: ToolRequest,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -166,6 +234,7 @@ priv fn run_prepared_tool_call(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -212,6 +281,7 @@ priv fn run_prepared_tool_call(
     if cancel.is_cancelled() {
         return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
     }
+    ensure_turn_checkpoint(mut sess, mut ckpt, req.name, req.args_json, out_events)
     let tool_out = if req.name == RECALL_TOOL {
         let snap = sess.active_branch()
         run_recall_session_tool(snap.view_of(), req.args_json)
@@ -228,6 +298,7 @@ priv fn run_prepared_tool_call(
 /// Runs one already-unwrapped tool call sequentially (barrier path).
 priv fn run_unwrapped_tool_call(
     mut sess: AgentSession,
+    mut ckpt: TurnCheckpointState,
     move req: ToolRequest,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -238,6 +309,7 @@ priv fn run_unwrapped_tool_call(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -246,7 +318,7 @@ priv fn run_unwrapped_tool_call(
     if prepare_call_hooks(mut req, out_events, cancel) is .Some(refused) {
         return refused
     }
-    run_prepared_tool_call(mut sess, move req, inbox, out_events, cancel, live_mode)
+    run_prepared_tool_call(mut sess, mut ckpt, move req, inbox, out_events, cancel, live_mode)
 }
 
 priv enum WaveItemOutcome {
@@ -266,6 +338,7 @@ priv fn live_mode_is_manual(live_mode: std.sync.Shared<std.sync.Atomic<u8>>) -> 
 /// to sequential `ApprovalGate` handling without executing unapproved.
 priv fn run_parallel_wave(
     mut sess: AgentSession,
+    mut ckpt: TurnCheckpointState,
     move wave: Vec<ToolRequest>,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -276,6 +349,7 @@ priv fn run_parallel_wave(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -318,6 +392,10 @@ priv fn run_parallel_wave(
     }
 
     if !runnable.is_empty() {
+        // Any parallel-safe mutating call (e.g. MCP tool) triggers the turn checkpoint before the wave launches.
+        for item in runnable {
+            ensure_turn_checkpoint(mut sess, mut ckpt, item.1.name, item.1.args_json, out_events)
+        }
         let total_run = runnable.len()
         let worker_count = std.num.min<u64>(MAX_PARALLEL_TOOL_CALLS, total_run)
         let work_ch = std.sync.Channel.unbounded<(u64, ToolRequest, bool)>()
@@ -383,12 +461,12 @@ priv fn run_parallel_wave(
     for wi in 0..wave_len {
         for item in deferred_prepared {
             if item.0 == wi {
-                ordered[wi] = .Some(run_prepared_tool_call(mut sess, item.1.clone(), inbox, out_events, cancel, live_mode))
+                ordered[wi] = .Some(run_prepared_tool_call(mut sess, mut ckpt, item.1.clone(), inbox, out_events, cancel, live_mode))
             }
         }
         for item in deferred_unprepared {
             if item.0 == wi {
-                ordered[wi] = .Some(run_unwrapped_tool_call(mut sess, item.1.clone(), inbox, out_events, cancel, live_mode))
+                ordered[wi] = .Some(run_unwrapped_tool_call(mut sess, mut ckpt, item.1.clone(), inbox, out_events, cancel, live_mode))
             }
         }
     }
@@ -408,6 +486,7 @@ priv fn run_parallel_wave(
 /// as sequential barriers while preserving exact model request order.
 priv fn run_tool_batch(
     mut sess: AgentSession,
+    mut ckpt: TurnCheckpointState,
     move raw_requests: Vec<ToolRequest>,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -418,6 +497,7 @@ priv fn run_tool_batch(
     sanguine.core.ToolRunner,
     sanguine.core.HookBus,
     sanguine.core.ApprovalGate,
+    sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -437,7 +517,7 @@ priv fn run_tool_batch(
         }
         follow_live_mode(mut sess, live_mode)
         if !can_run_in_wave(sess, unwrapped[i]) {
-            results.push(run_unwrapped_tool_call(mut sess, unwrapped[i].clone(), inbox, out_events, cancel, live_mode))
+            results.push(run_unwrapped_tool_call(mut sess, mut ckpt, unwrapped[i].clone(), inbox, out_events, cancel, live_mode))
             i += 1
             continue
         }
@@ -448,9 +528,9 @@ priv fn run_tool_batch(
             j += 1
         }
         if wave.len() == 1 {
-            results.push(run_unwrapped_tool_call(mut sess, wave[0].clone(), inbox, out_events, cancel, live_mode))
+            results.push(run_unwrapped_tool_call(mut sess, mut ckpt, wave[0].clone(), inbox, out_events, cancel, live_mode))
         } else {
-            let wave_res = run_parallel_wave(mut sess, move wave, inbox, out_events, cancel, live_mode)
+            let wave_res = run_parallel_wave(mut sess, mut ckpt, move wave, inbox, out_events, cancel, live_mode)
             results.append_move(move wave_res)
         }
         i = j

@@ -232,6 +232,7 @@ priv fn run_print(prompt: str, opts: RunOptions, place: RunPlace) -> u8 needs {
         CompositeTools(shared_skills, shared_mcp, shared_ext, tool_flags(opts.flags)),
         sanguine.ext.ExtensionHookBus(shared_ext),
         sanguine.core.ApprovalGate.DenyManual,
+        sanguine.core.CheckpointStore.Noop,
     } {
         let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"print\"}", .None)
         let (code, text) = run_print_session_existing(move sess, prompt)
@@ -318,9 +319,11 @@ priv fn run_interactive(fullscreen: bool, opts: RunOptions, place: RunPlace) -> 
     defer std.sync.Shared.release_mutex_with(move shared_mcp, { move m => sanguine.ext.McpManager.shutdown(move m) })
     let shared_ext = std.sync.Shared.new_mutex(move ext)
     defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
+    let checkpoints_root = std.path.join(std.path.join(place.home, ".sanguine"), "checkpoints")
     provide {
         CompositeTools(shared_skills, shared_mcp, shared_ext, tool_flags(opts.flags)),
         sanguine.ext.ExtensionHookBus(shared_ext),
+        sanguine.tools.LiveCheckpoints(checkpoints_root),
     } {
         // The worker fires `session_end` itself, while the session can still be saved.
         let _ = sanguine.core.HookBus.fire(.SessionStart, "{\"mode\":\"interactive\"}", .None)

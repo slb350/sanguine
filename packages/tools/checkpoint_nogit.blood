@@ -1,0 +1,317 @@
+namespace sanguine.tools
+
+priv const NOGIT_OID_PREFIX: str = "nogit:"
+
+@derive(Eq, Show, std.Json)
+priv struct NoGitFileBackup {
+    pub rel: str
+    pub existed: bool
+    pub is_symlink: bool = false
+    pub link_target: str = ""
+    pub executable: bool = false
+    pub blob_hash: str = ""
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NoGitManifest {
+    pub id: str
+    pub session_id: str
+    pub note: str
+    pub files: Vec<NoGitFileBackup> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct NoGitIndex {
+    pub ids: Vec<str> = []
+}
+
+priv fn nogit_manifest_path(store_dir: str, id: str) -> str {
+    std.path.join(std.path.join(store_dir, "manifests"), "${id}.json")
+}
+
+priv fn nogit_blob_path(store_dir: str, hash: str) -> str {
+    std.path.join(std.path.join(store_dir, "blobs"), hash)
+}
+
+priv fn nogit_index_path(store_dir: str) -> str {
+    std.path.join(store_dir, "index.json")
+}
+
+priv fn read_nogit_index(store_dir: str) -> NoGitIndex needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(nogit_index_path(store_dir))
+    let .Some(raw) = raw_opt else { return NoGitIndex {} }
+    (try std.json.decode<NoGitIndex>(raw)).ok() ?? NoGitIndex {}
+}
+
+priv fn write_nogit_index(store_dir: str, idx: NoGitIndex) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    if (try std.sys.Fs.make_dir_all(store_dir)) is .Err(e) {
+        fail ckpt_err("failed to create non-git checkpoint dir: ${std.text.show(e.kind)}")
+    }
+    let json = std.json.encode(idx)
+    if (try std.sys.Fs.write_atomic(nogit_index_path(store_dir), json)) is .Err(e) {
+        fail ckpt_err("failed to write non-git checkpoint index: ${std.text.show(e.kind)}")
+    }
+}
+
+priv fn read_nogit_manifest(store_dir: str, id: str) -> NoGitManifest needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    if !sanguine.core.is_safe_session_id(id) {
+        fail ckpt_err("invalid non-git checkpoint id `$id`")
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(nogit_manifest_path(store_dir, id))
+    let .Some(raw) = raw_opt else {
+        fail ckpt_err("non-git checkpoint `$id` not found")
+    }
+    match (try std.json.decode<NoGitManifest>(raw)) {
+        .Ok(m) => move m
+        .Err(_) => fail ckpt_err("corrupted non-git checkpoint manifest `$id`")
+    }
+}
+
+priv fn write_nogit_manifest(store_dir: str, manifest: NoGitManifest) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let dir = std.path.join(store_dir, "manifests")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(e) {
+        fail ckpt_err("failed to create non-git manifests dir: ${std.text.show(e.kind)}")
+    }
+    let json = std.json.encode(manifest)
+    if (try std.sys.Fs.write_atomic(nogit_manifest_path(store_dir, manifest.id), json)) is .Err(e) {
+        fail ckpt_err("failed to write non-git manifest: ${std.text.show(e.kind)}")
+    }
+}
+
+priv fn store_nogit_blob(store_dir: str, data: [u8]) -> str needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let blobs_dir = std.path.join(store_dir, "blobs")
+    if (try std.sys.Fs.make_dir_all(blobs_dir)) is .Err(e) {
+        fail ckpt_err("failed to create non-git blobs dir: ${std.text.show(e.kind)}")
+    }
+    let hash = sha256_hex_prefix(data, 32u64)
+    let path = nogit_blob_path(store_dir, hash)
+    let exists = (try std.sys.Fs.exists(path)).ok() ?? false
+    if !exists {
+        if (try std.sys.Fs.write_atomic(path, data)) is .Err(e) {
+            fail ckpt_err("failed to write non-git backup blob: ${std.text.show(e.kind)}")
+        }
+    }
+    hash
+}
+
+priv fn capture_nogit_file(
+    store_dir: str,
+    cwd: str,
+    rel: str,
+) -> NoGitFileBackup needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let full = std.path.join(cwd, rel)
+    let st = match (try std.sys.Fs.lstat(full)) {
+        .Ok(s) => s
+        .Err(_) => return NoGitFileBackup { rel: rel.clone(), existed: false }
+    }
+    if st.kind is .Symlink {
+        let target = (try std.sys.Fs.read_link(full)).ok() ?? ""
+        return NoGitFileBackup {
+            rel: rel.clone(),
+            existed: true,
+            is_symlink: true,
+            link_target: target,
+        }
+    }
+    if !(st.kind is .File) {
+        return NoGitFileBackup { rel: rel.clone(), existed: false }
+    }
+    let bytes = match (try std.sys.Fs.read(full)) {
+        .Ok(b) => move b
+        .Err(e) => fail ckpt_err("failed to read `$rel` for backup: ${std.text.show(e.kind)}")
+    }
+    let blob_hash = store_nogit_blob(store_dir, bytes.view_of())?
+    NoGitFileBackup {
+        rel: rel.clone(),
+        existed: true,
+        is_symlink: false,
+        executable: (st.mode & 0o100u16) != 0u16,
+        blob_hash,
+    }
+}
+
+priv fn manifest_has_rel(m: NoGitManifest, rel: str) -> bool {
+    for f in m.files {
+        if f.rel == rel { return true }
+    }
+    false
+}
+
+priv fn rel_path_inside_cwd(canon_cwd: str, raw_path: str) -> Option<str> {
+    let full = resolve_path(canon_cwd, raw_path)
+    let prefix = if canon_cwd.ends_with("/") { canon_cwd.clone() } else { "${canon_cwd}/" }
+    if !full.starts_with(prefix) {
+        return .None
+    }
+    let rel = full[prefix.len()..full.len()].clone()
+    if is_safe_rel_path(rel) { .Some(rel) } else { .None }
+}
+
+priv struct NoGitSnapshotReq {
+    pub session_id: str
+    pub tool_name: str
+    pub args_json: str
+    pub note: str
+}
+
+priv fn nogit_snapshot_before_mutation(
+    paths: NoGitPaths,
+    req: NoGitSnapshotReq,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.core.CheckpointError } {
+    if req.tool_name != "write" && req.tool_name != "edit" {
+        return .None
+    }
+    let cur = std.json.Cursor.new(req.args_json)
+    let raw_path = (try { cur.field("path")?.as_str()? }).ok() ?? ""
+    if raw_path.trim().is_empty() {
+        return .None
+    }
+    let .Some(rel) = rel_path_inside_cwd(paths.canon_cwd, raw_path) else {
+        return .None
+    }
+
+    let lock = acquire_ckpt_lock(paths.lock_path)?
+    defer release_ckpt_lock(move lock)
+
+    let backup = capture_nogit_file(paths.store_dir, paths.canon_cwd, rel)?
+    let idx = read_nogit_index(paths.store_dir)
+
+    // Backfill newly touched paths into earlier manifests for this session so rewinding to an
+    // earlier turn cleanly deletes newly created files or restores untouched pre-turn state.
+    let reused_id: Option<str> = .None
+    let last_idx = if idx.ids.is_empty() { 0u64 } else { idx.ids.len() - 1u64 }
+    for i in 0..idx.ids.len() {
+        let mid = idx.ids[i].clone()
+        let .Ok(m) = (try read_nogit_manifest(paths.store_dir, mid)) else { continue }
+        if m.session_id != req.session_id { continue }
+        let is_same_turn = i == last_idx && m.note == req.note
+        if !manifest_has_rel(m, rel) {
+            m.files.push(backup.clone())
+            write_nogit_manifest(paths.store_dir, m)?
+        }
+        if is_same_turn {
+            reused_id = .Some(mid)
+        }
+    }
+
+    if reused_id is .Some(existing) {
+        return .Some("${NOGIT_OID_PREFIX}${existing}")
+    }
+
+    let (_, seq) = std.sys.Fs.temp_seed("nogit-ckpt")
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_u = if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() }
+    let id = "${ts_u}-${seq}"
+    let manifest = NoGitManifest {
+        id: id.clone(),
+        session_id: req.session_id.clone(),
+        note: req.note.clone(),
+        files: [move backup],
+    }
+    write_nogit_manifest(paths.store_dir, manifest)?
+    idx.ids.push(id.clone())
+    write_nogit_index(paths.store_dir, idx)?
+    .Some("${NOGIT_OID_PREFIX}${id}")
+}
+
+priv fn strip_nogit_prefix(oid: str) -> str fails { sanguine.core.CheckpointError } {
+    if !oid.starts_with(NOGIT_OID_PREFIX) {
+        fail ckpt_err("invalid non-git checkpoint oid `$oid`")
+    }
+    oid[NOGIT_OID_PREFIX.len()..oid.len()].clone()
+}
+
+priv fn nogit_diff_preview(
+    paths: NoGitPaths,
+    oid: str,
+) -> str needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let id = strip_nogit_prefix(oid)?
+    let manifest = read_nogit_manifest(paths.store_dir, id)?
+    let out = std.bytes.Bytes.new()
+    for f in manifest.files {
+        let cur_opt = read_worktree_entry_bytes(std.path.join(paths.canon_cwd, f.rel))
+        let snap_opt: Option<(Vec<u8>, bool, bool)> = if !f.existed {
+            .None
+        } else if f.is_symlink {
+            .Some((std.bytes.of_str(f.link_target), false, true))
+        } else {
+            let bytes = (try std.sys.Fs.read(nogit_blob_path(paths.store_dir, f.blob_hash))).ok() ?? []
+            .Some((move bytes, f.executable, false))
+        }
+        append_diff_entry(mut out, f.rel, cur_opt, snap_opt)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn apply_nogit_entry(
+    store_dir: str,
+    canon_cwd: str,
+    entry: NoGitFileBackup,
+) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    if !is_safe_rel_path(entry.rel) {
+        fail ckpt_err("unsafe non-git backup path `${entry.rel}`")
+    }
+    let full = std.path.join(canon_cwd, entry.rel)
+    if !entry.existed {
+        if (try std.sys.Fs.remove(full)) is .Err(e) {
+            if !(e.kind is .NotFound) {
+                fail ckpt_err("failed to remove `${entry.rel}`: ${std.text.show(e.kind)}")
+            }
+        }
+        prune_empty_parents(canon_cwd, full)
+        return
+    }
+    if entry.is_symlink {
+        if (try write_symlink_atomic(full, entry.link_target)) is .Err(e) {
+            fail ckpt_err("failed to restore symlink `${entry.rel}`: ${std.text.show(e.kind)}")
+        }
+        return
+    }
+    let bytes = match (try std.sys.Fs.read(nogit_blob_path(store_dir, entry.blob_hash))) {
+        .Ok(b) => move b
+        .Err(e) => fail ckpt_err("failed to read backup blob for `${entry.rel}`: ${std.text.show(e.kind)}")
+    }
+    if (try write_file_atomic_mode(full, bytes.view_of(), entry.executable)) is .Err(e) {
+        fail ckpt_err("failed to restore `${entry.rel}`: ${std.text.show(e.kind)}")
+    }
+}
+
+priv fn nogit_restore_with_rollback(
+    paths: NoGitPaths,
+    oid: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { sanguine.core.CheckpointError } {
+    let lock = acquire_ckpt_lock(paths.lock_path)?
+    defer release_ckpt_lock(move lock)
+
+    let id = strip_nogit_prefix(oid)?
+    let target = read_nogit_manifest(paths.store_dir, id)?
+
+    // Snapshot current state of every target path before touching disk
+    let (_, seq) = std.sys.Fs.temp_seed("nogit-safety")
+    let wall_ns = std.sys.Clock.wall().ns
+    let ts_u = if wall_ns < 0i64 { 0u64 } else { wall_ns.to_u64() }
+    let safety_id = "safety-${ts_u}-${seq}"
+    let safety_files: Vec<NoGitFileBackup> = []
+    for f in target.files {
+        safety_files.push(capture_nogit_file(paths.store_dir, paths.canon_cwd, f.rel)?)
+    }
+    let safety_manifest = NoGitManifest {
+        id: safety_id.clone(),
+        session_id: "safety",
+        note: "pre-rewind safety snapshot",
+        files: safety_files.clone(),
+    }
+    write_nogit_manifest(paths.store_dir, safety_manifest)?
+
+    let touched_indices: Vec<u64> = []
+    for i in 0..target.files.len() {
+        touched_indices.push(i)
+        if (try apply_nogit_entry(paths.store_dir, paths.canon_cwd, target.files[i])) is .Err(e) {
+            for ti in touched_indices {
+                if (try apply_nogit_entry(paths.store_dir, paths.canon_cwd, safety_files[ti])) is .Err(_) {}
+            }
+            fail e
+        }
+    }
+    "${NOGIT_OID_PREFIX}${safety_id}"
+}

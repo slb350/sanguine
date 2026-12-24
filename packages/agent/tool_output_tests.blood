@@ -103,6 +103,7 @@ priv fn run_one_tool_turn(
         RecordingArtifacts(arts),
         OutputSpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         CannedTools(canned),
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -349,6 +350,7 @@ priv fn run_read_png_turn(
         RecordingArtifacts(arts),
         OutputSpyHooks(spy),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         ReadFileTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {

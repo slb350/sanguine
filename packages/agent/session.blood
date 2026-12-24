@@ -275,7 +275,7 @@ pub fn build_tree_rows(sess: AgentSession) -> Vec<sanguine.core.TreeRowSnapshot>
             }
             .ModelSwitch { selector } => "model -> ${selector}"
             .ModeSwitch { mode } => "mode -> ${mode.label()}"
-            .Checkpoint { oid, note } => "checkpoint ${oid}: ${note}"
+            .Checkpoint { oid, note, .. } => "checkpoint ${oid}: ${note}"
             .CompactionCheckpoint { summary, .. } => "compact: ${summary}"
             .ObservationMask { masks, tokens_freed, .. } => "mask: ${masks.len()} parts (~${tokens_freed} tok)"
             .ToolEvent { name, status, .. } => "tool ${name}: ${status}"

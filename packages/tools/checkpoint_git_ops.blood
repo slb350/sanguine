@@ -1,0 +1,450 @@
+namespace sanguine.tools
+
+@derive(Copy)
+priv struct TreeLeaf {
+    pub mode: u32
+    pub oid: git.Oid
+}
+
+priv fn TreeLeaf.is_executable(l: TreeLeaf) -> bool { l.mode == 0x81EDu32 }
+priv fn TreeLeaf.is_symlink(l: TreeLeaf) -> bool { (l.mode & 0xF000u32) == 0xA000u32 }
+
+priv fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") {
+        return false
+    }
+    let parts = rel.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn flatten_git_tree(
+    mut store: git.object.Store,
+    tree_oid: git.Oid,
+    prefix: str,
+    depth: u64,
+    mut out: Map<str, TreeLeaf>,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    if depth > CKPT_MAX_DEPTH { return }
+    let tree = store.read_tree(tree_oid)?
+    for e in tree.entries {
+        if e.name == ".git" || e.is_gitlink() {
+            continue
+        }
+        let rel = if prefix.is_empty() { e.name.clone() } else { "${prefix}/${e.name}" }
+        if !is_safe_rel_path(rel) {
+            continue
+        }
+        if e.is_dir() {
+            flatten_git_tree(mut store, e.oid, rel, depth + 1u64, mut out)?
+        } else if e.is_file() || e.is_symlink() {
+            out.insert(rel, TreeLeaf { mode: e.mode, oid: e.oid })
+        }
+    }
+}
+
+priv fn load_ignore_file(path: str, rel_dir: str, tier: walk.Tier, mut ig: walk.Ignore) needs { std.sys.Fs } {
+    if (try std.sys.Fs.read_regular_bounded(path, CKPT_MAX_IGNORE_BYTES)) is .Ok(raw) {
+        ig.add_bytes_tiered(rel_dir, walk.BaseKind.UnderRoot, raw.view_of(), tier)
+    }
+}
+
+priv fn scan_worktree_non_ignored(
+    abs_dir: str,
+    rel_dir: str,
+    mut ig: walk.Ignore,
+    depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > CKPT_MAX_DEPTH { return }
+    let entries = match (try std.sys.Fs.list(abs_dir)) {
+        .Ok(es) => move es
+        .Err(_) => return
+    }
+    let has_gitignore = false
+    for de in entries {
+        if depth > 0u64 && de.name == ".git" {
+            return
+        }
+        if de.name == ".gitignore" && (de.kind is .File || de.kind is .Symlink) {
+            has_gitignore = true
+        }
+    }
+    let mark = ig.mark()
+    defer ig.rewind(mark)
+    if has_gitignore {
+        load_ignore_file(std.path.join(abs_dir, ".gitignore"), rel_dir, walk.Tier.Gitignore, mut ig)
+    }
+    for de in entries {
+        if de.name == ".git" || de.name == "." || de.name == ".." {
+            continue
+        }
+        let child_rel = if rel_dir.is_empty() { de.name.clone() } else { "${rel_dir}/${de.name}" }
+        let child_abs = std.path.join(abs_dir, de.name)
+        match de.kind {
+            .Dir => {
+                if !ig.ignored_bytes(child_rel, walk.EntryKind.Dir) {
+                    scan_worktree_non_ignored(child_abs, child_rel, mut ig, depth + 1u64, mut out)
+                }
+            }
+            .File | .Symlink => {
+                if !ig.ignored_bytes(child_rel, walk.EntryKind.File) {
+                    out.push(child_rel)
+                }
+            }
+            .Other => {}
+        }
+    }
+}
+
+priv fn read_worktree_entry_bytes(full_path: str) -> Option<(Vec<u8>, bool, bool)> needs { std.sys.Fs } {
+    let st = match (try std.sys.Fs.lstat(full_path)) {
+        .Ok(s) => s
+        .Err(_) => return .None
+    }
+    if st.kind is .Symlink {
+        let target = (try std.sys.Fs.read_link(full_path)).ok() ?? ""
+        return .Some((std.bytes.of_str(target), false, true))
+    }
+    if st.kind is .File {
+        let bytes = (try std.sys.Fs.read(full_path)).ok() ?? []
+        let exec = (st.mode & 0o100u16) != 0u16
+        return .Some((move bytes, exec, false))
+    }
+    .None
+}
+
+priv fn append_diff_entry(
+    mut out: std.bytes.Bytes,
+    rel: str,
+    cur_opt: Option<(Vec<u8>, bool, bool)>,
+    snap_opt: Option<(Vec<u8>, bool, bool)>,
+) {
+    if out.len() >= CKPT_MAX_DIFF_BYTES { return }
+    let cur_bytes: Vec<u8> = match cur_opt {
+        .Some((b, _, _)) => b.clone()
+        .None => []
+    }
+    let snap_bytes: Vec<u8> = match snap_opt {
+        .Some((b, _, _)) => b.clone()
+        .None => []
+    }
+    let cur_exec = match cur_opt { .Some((_, e, _)) => e, .None => false }
+    let snap_exec = match snap_opt { .Some((_, e, _)) => e, .None => false }
+    let cur_sym = match cur_opt { .Some((_, _, s)) => s, .None => false }
+    let snap_sym = match snap_opt { .Some((_, _, s)) => s, .None => false }
+
+    if cur_opt is .Some(_) && snap_opt is .Some(_) && cur_bytes == snap_bytes && cur_exec == snap_exec && cur_sym == snap_sym {
+        return
+    }
+    let old_lbl = if cur_opt is .Some(_) { "a/${rel}" } else { "/dev/null" }
+    let new_lbl = if snap_opt is .Some(_) { "b/${rel}" } else { "/dev/null" }
+
+    if cur_sym || snap_sym {
+        let old_t = std.text.from_utf8_lossy(cur_bytes.view_of())
+        let new_t = std.text.from_utf8_lossy(snap_bytes.view_of())
+        out.push_str("--- ${old_lbl}\n+++ ${new_lbl}\n@@ symlink @@\n-${old_t}\n+${new_t}\n")
+        return
+    }
+    if looks_binary(cur_bytes.view_of()) || looks_binary(snap_bytes.view_of()) {
+        out.push_str("--- ${old_lbl}\n+++ ${new_lbl}\nBinary files ${old_lbl} and ${new_lbl} differ\n")
+        return
+    }
+    if cur_bytes == snap_bytes {
+        let m1 = if cur_exec { "100755" } else { "100644" }
+        let m2 = if snap_exec { "100755" } else { "100644" }
+        out.push_str("--- ${old_lbl}\n+++ ${new_lbl}\nmode change ${m1} -> ${m2}\n")
+        return
+    }
+    let patch = diff.format_unified(cur_bytes.view_of(), snap_bytes.view_of(), old_lbl, new_lbl, 3u64)
+    let room = CKPT_MAX_DIFF_BYTES - out.len()
+    let take = std.num.min<u64>(patch.len(), room)
+    out.push_bytes(patch.view_of()[0..take])
+    if patch.len() > take {
+        out.push_str("\n... [diff preview truncated]\n")
+    }
+}
+
+priv fn git_diff_preview(
+    paths: ShadowPaths,
+    repo: git.Repo,
+    oid_str: str,
+) -> str needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let bare_opt: Option<git.Repo> = try git.open_bare(paths.shadow_dir)
+    let .Some(bare) = move bare_opt else {
+        fail ckpt_err("shadow checkpoint repository not found at `${paths.shadow_dir}`")
+    }
+    let store_opt: Option<git.object.Store> = try git.object.Store.open(bare)
+    let .Some(store) = move store_opt else {
+        fail ckpt_err("failed to open shadow checkpoint object store")
+    }
+    let commit_oid = match (try git.Oid.parse(oid_str)) {
+        .Ok(id) => id
+        .Err(_) => fail ckpt_err("invalid checkpoint oid `$oid_str`")
+    }
+    let tree_opt: Option<git.Oid> = try store.peel_to_tree(commit_oid)
+    let .Some(tree_oid) = tree_opt else {
+        fail ckpt_err("checkpoint oid `$oid_str` not found in shadow store")
+    }
+    let snap_map: Map<str, TreeLeaf> = Map.new()
+    let flat_opt: Option<()> = try flatten_git_tree(mut store, tree_oid, "", 0u64, mut snap_map)
+    if flat_opt is .None {
+        fail ckpt_err("failed to read snapshot tree for `$oid_str`")
+    }
+
+    let ig = walk.Ignore.empty()
+    load_ignore_file(std.path.join(std.path.join(paths.shadow_dir, "info"), "exclude"), "", walk.Tier.Exclude, mut ig)
+    load_ignore_file(std.path.join(std.path.join(repo.common_dir, "info"), "exclude"), "", walk.Tier.Exclude, mut ig)
+    let wt_paths: Vec<str> = []
+    scan_worktree_non_ignored(paths.root, "", mut ig, 0u64, mut wt_paths)
+
+    let all_set: Set<str> = Set.new()
+    let all_paths: Vec<str> = []
+    for k in snap_map.keys() {
+        if all_set.insert(k.clone()) { all_paths.push(k.clone()) }
+    }
+    for p in wt_paths {
+        if all_set.insert(p.clone()) { all_paths.push(p.clone()) }
+    }
+    all_paths.sort()
+
+    let out = std.bytes.Bytes.new()
+    for rel in all_paths {
+        let cur_opt = read_worktree_entry_bytes(std.path.join(paths.root, rel))
+        let snap_opt: Option<(Vec<u8>, bool, bool)> = match snap_map.get_view(rel) {
+            .Some(leaf) => {
+                let blob_opt: Option<Vec<u8>> = try store.read_blob(leaf.oid)
+                let bytes = move blob_opt ?? []
+                .Some((move bytes, leaf.is_executable(), leaf.is_symlink()))
+            }
+            .None => .None
+        }
+        append_diff_entry(mut out, rel, cur_opt, snap_opt)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn write_file_atomic_mode(
+    path: str,
+    data: [u8],
+    executable: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Dir) {
+        std.sys.Fs.remove_tree(path)?
+    }
+    let mode: u32 = if executable { 0o755u32 } else { 0o644u32 }
+    let (pid, seq) = std.sys.Fs.temp_seed("sanguine-ckpt")
+    let tmp = "${path}.sanguine-tmp-${pid}-${seq}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)?
+    let w_res = try { std.sys.Fs.write_all(fd, data)? }
+    let c_res = try std.sys.Fs.close(move fd)
+    if w_res is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+    if c_res is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+}
+
+priv fn write_symlink_atomic(path: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Dir) {
+        std.sys.Fs.remove_tree(path)?
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed("sanguine-lnk")
+    let tmp = "${path}.sanguine-lnk-${pid}-${seq}"
+    std.sys.Fs.symlink(target, tmp)?
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+}
+
+priv fn prune_empty_parents(root: str, full_path: str) needs { std.sys.Fs } {
+    let cur = full_path.clone()
+    while (try std.path.parent(cur)) is .Ok(parent) {
+        if parent.is_empty() || parent == root || !parent.starts_with("${root}/") {
+            break
+        }
+        let entries = match (try std.sys.Fs.list(parent)) {
+            .Ok(es) => move es
+            .Err(_) => break
+        }
+        if !entries.is_empty() {
+            break
+        }
+        if (try std.sys.Fs.remove(parent)) is .Err(_) {
+            break
+        }
+        cur = parent
+    }
+}
+
+priv fn apply_git_leaf(
+    root: str,
+    rel: str,
+    leaf: TreeLeaf,
+    mut store: git.object.Store,
+) needs { std.sys.Fs } fails { git.Error, std.sys.IoError } {
+    let full = std.path.join(root, rel)
+    let blob = store.read_blob(leaf.oid)?
+    if leaf.is_symlink() {
+        let target = std.text.from_utf8_lossy(blob.view_of())
+        write_symlink_atomic(full, target)?
+    } else {
+        write_file_atomic_mode(full, blob.view_of(), leaf.is_executable())?
+    }
+}
+
+priv fn rollback_git_paths(
+    root: str,
+    mut store: git.object.Store,
+    safety_map: Map<str, TreeLeaf>,
+    touched: [str],
+) needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    for rel in touched {
+        if !seen.insert(rel.clone()) { continue }
+        let full = std.path.join(root, rel)
+        match safety_map.get_view(rel) {
+            .Some(leaf) => {
+                let applied: Option<()> = try apply_git_leaf(root, rel, leaf, mut store)
+                if applied is .None {}
+            }
+            .None => {
+                remove_best_effort(full)
+                prune_empty_parents(root, full)
+            }
+        }
+    }
+}
+
+priv fn apply_git_delta(
+    root: str,
+    mut store: git.object.Store,
+    cur_map: Map<str, TreeLeaf>,
+    dst_map: Map<str, TreeLeaf>,
+    mut touched: Vec<str>,
+) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let to_delete: Vec<str> = []
+    for k in cur_map.keys() {
+        if dst_map.get_view(k) is .None {
+            to_delete.push(k.clone())
+        }
+    }
+    to_delete.sort()
+    to_delete.reverse()
+
+    let to_write: Vec<str> = []
+    for k in dst_map.keys() {
+        let .Some(dst_leaf) = dst_map.get_view(k) else { continue }
+        let same = match cur_map.get_view(k) {
+            .Some(cur_leaf) => cur_leaf.oid == dst_leaf.oid && cur_leaf.mode == dst_leaf.mode
+            .None => false
+        }
+        if !same {
+            to_write.push(k.clone())
+        }
+    }
+    to_write.sort()
+
+    for rel in to_delete {
+        if !is_safe_rel_path(rel) { continue }
+        touched.push(rel.clone())
+        let full = std.path.join(root, rel)
+        if (try std.sys.Fs.remove(full)) is .Err(e) {
+            if !(e.kind is .NotFound) {
+                fail ckpt_err("failed to delete `$rel`: ${std.text.show(e.kind)}")
+            }
+        }
+        prune_empty_parents(root, full)
+    }
+
+    for rel in to_write {
+        if !is_safe_rel_path(rel) { continue }
+        let .Some(leaf) = dst_map.get_view(rel) else { continue }
+        touched.push(rel.clone())
+        let applied: Option<()> = try apply_git_leaf(root, rel, leaf, mut store)
+        if applied is .None {
+            fail ckpt_err("failed to restore `$rel`")
+        }
+    }
+}
+
+priv fn git_restore_with_rollback(
+    paths: ShadowPaths,
+    target_oid_str: str,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sanguine.core.CheckpointError } {
+    let lock = acquire_ckpt_lock(paths.lock_path)?
+    defer release_ckpt_lock(move lock)
+
+    // Verify target OID exists in shadow repo before writing a safety snapshot
+    let pre_bare_opt: Option<git.Repo> = try git.open_bare(paths.shadow_dir)
+    let .Some(pre_bare) = move pre_bare_opt else {
+        fail ckpt_err("shadow checkpoint repository not found at `${paths.shadow_dir}`")
+    }
+    let pre_store_opt: Option<git.object.Store> = try git.object.Store.open(pre_bare)
+    let .Some(pre_store) = move pre_store_opt else {
+        fail ckpt_err("failed to open shadow checkpoint object store")
+    }
+    let target_oid = match (try git.Oid.parse(target_oid_str)) {
+        .Ok(id) => id
+        .Err(_) => fail ckpt_err("invalid checkpoint oid `$target_oid_str`")
+    }
+    let target_tree_opt: Option<git.Oid> = try pre_store.peel_to_tree(target_oid)
+    let .Some(target_tree_oid) = target_tree_opt else {
+        fail ckpt_err("checkpoint oid `$target_oid_str` not found")
+    }
+
+    let safety_oid_str = create_git_snapshot_locked(paths, "safety", "pre-rewind safety snapshot")?
+    let safety_oid = match (try git.Oid.parse(safety_oid_str)) {
+        .Ok(id) => id
+        .Err(_) => fail ckpt_err("failed to parse safety snapshot oid")
+    }
+
+    let bare_opt: Option<git.Repo> = try git.open_bare(paths.shadow_dir)
+    let .Some(bare) = move bare_opt else {
+        fail ckpt_err("failed to reopen shadow checkpoint repository")
+    }
+    let store_opt: Option<git.object.Store> = try git.object.Store.open(bare)
+    let .Some(store) = move store_opt else {
+        fail ckpt_err("failed to reopen shadow checkpoint object store")
+    }
+    let safety_tree_opt: Option<git.Oid> = try store.peel_to_tree(safety_oid)
+    let .Some(safety_tree_oid) = safety_tree_opt else {
+        fail ckpt_err("failed to read safety snapshot tree")
+    }
+
+    let cur_map: Map<str, TreeLeaf> = Map.new()
+    let dst_map: Map<str, TreeLeaf> = Map.new()
+    let flat_cur: Option<()> = try flatten_git_tree(mut store, safety_tree_oid, "", 0u64, mut cur_map)
+    if flat_cur is .None {
+        fail ckpt_err("failed to inspect current worktree snapshot")
+    }
+    let flat_dst: Option<()> = try flatten_git_tree(mut store, target_tree_oid, "", 0u64, mut dst_map)
+    if flat_dst is .None {
+        fail ckpt_err("failed to inspect target checkpoint tree")
+    }
+
+    let touched: Vec<str> = []
+    if (try apply_git_delta(paths.root, mut store, cur_map, dst_map, mut touched)) is .Err(e) {
+        rollback_git_paths(paths.root, mut store, cur_map, touched.view_of())
+        fail e
+    }
+    safety_oid_str
+}

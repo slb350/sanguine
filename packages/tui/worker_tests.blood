@@ -145,6 +145,7 @@ priv fn drive(
     provide {
         sanguine.core.ArtifactStore.Fs(std.path.join(root, "artifacts")),
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         ExtOnlyTools(ext),
         sanguine.auth.AuthResolver.Captured([("GIVEN_KEY", "from-env")]),
         sanguine.ext.ExtensionHookBus(ext),

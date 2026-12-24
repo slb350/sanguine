@@ -23,7 +23,7 @@ pub enum EntryKind {
     ToolEvent { tool_use_id: str, name: str, status: str, summary: str }
     ModelSwitch { selector: str }
     ModeSwitch { mode: ExecutionMode }
-    Checkpoint { oid: str, note: str }
+    Checkpoint { oid: str, before_id: str = "", note: str }
     CompactionCheckpoint { compacted_up_to_id: str, summary: str, state_json: str }
     ObservationMask { masks: Vec<MaskedPart>, edited_from_id: str, tokens_freed: u64 }
     ExtensionState { ext: str, state_json: str }

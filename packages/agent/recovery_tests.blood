@@ -91,6 +91,7 @@ test "Esc in the turn_end hook of a failed turn drops the prompts behind it and 
         sanguine.core.ArtifactStore.Fs("/sessions"),
         EscAtTurnEnd,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
@@ -133,6 +134,7 @@ test "a follow-up queued before a failing step goes back to the inbox" {
         sanguine.core.ArtifactStore.Fs("/sessions"),
         sanguine.core.HookBus.Noop,
         sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
