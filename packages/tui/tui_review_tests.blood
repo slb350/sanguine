@@ -1,0 +1,233 @@
+namespace sanguine.tui
+
+test "slash /rewind, /tree, and /compact are refused while busy and Rewind ignores 1/2/3/Enter until diff loads" {
+    let st = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+    st.checkpoint_rows = [
+        CheckpointRow { entry_id: "00000005", before_id: "00000002", oid: "aaaa1111", note: "edit" },
+    ]
+    st.busy = true
+
+    for cmd in ["/rewind", "/tree", "/compact focus"] {
+        let _ = st.input.paste(cmd)
+        let out = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert out == .Redraw
+        assert st.overlay == .None
+        assert st.status_notice.contains("finish or cancel")
+    }
+
+    // Idle: open /rewind -> pressing Enter/1/2/3 before RewindDiffLoaded MUST NOT confirm!
+    st.busy = false
+    let _ = st.input.paste("/rewind")
+    let out_open = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.overlay == .Rewind && out_open is .PreviewRewind { .. }
+
+    let premature = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert premature == .Redraw
+    assert st.overlay == .Rewind
+}
+
+test "take_back_with_images keeps returned images with unsent transcript when draft exists, warns with placeholder text, and rewind overlay notes non-git limits" {
+    let img = sanguine.core.ContentBlock.Image {
+        media_type: .Png,
+        artifact_id: "a1.png",
+        width: 100u32,
+        height: 100u32,
+    }
+    let st = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+    let _ = st.input.paste("my current draft")
+    st.take_back_with_images("unsent with pic", [img.clone()])
+    // M9: returned image must NOT leak onto the user's current draft!
+    assert st.pending_images.is_empty()
+    assert st.transcript.any({ it => it.role == "system" && it.body.contains("not sent:") && it.body.contains("png") })
+
+    // M10: unsupported model warning says text placeholder, not "sending anyway"
+    st.input.clear()
+    st.model_supports_images = false
+    let _ = handle_msg(mut st, .ImageAttached { block: img })
+    let _ = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert st.status_notice.contains("placeholder")
+    assert !st.status_notice.contains("sending anyway")
+
+    // M11: Rewind overlay note mentions bash outside git and writes outside workspace
+    st.checkpoint_rows = [
+        CheckpointRow { entry_id: "00000005", before_id: "00000002", oid: "aaaa1111", note: "edit" },
+    ]
+    st.overlay = .Rewind
+    let app = tui.TestApp.new<UiMsg>(120u16, 24u16)
+    let _ = app.draw { mut v => draw_frame(mut st, mut v) }
+    let screen = app.text()
+    assert screen.contains("bash") && screen.contains("outside")
+}
+
+test "rewind on image-only turn does not grab mid-turn steer, records safety undo checkpoint, resets context meter, and replays initial_mode" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-rewind-mm-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        // Session starts in Manual mode!
+        let sess = sanguine.agent.AgentSession.new("s_rmm", tmp.path(), std.path.join(tmp.path(), "s.jsonl"), spec, lvl, .Manual, "")
+        let _ = sess.sync_context([], 1u64)
+        let u0 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("baseline") })
+        let a0 = sess.tree.append(.Some(u0), 3u64, .Message { msg: sanguine.core.Message.assistant_text("ok") })
+        sess.active_leaf = .Some(a0.clone())
+
+        // Turn 1: switches to Auto mode, sends an IMAGE-ONLY user prompt, then a mid-turn text steer!
+        sess.set_mode(.Auto, 4u64)
+        let img = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "shot1.png", width: 800u32, height: 600u32 }
+        let u1 = sess.tree.append(sess.active_leaf.clone(), 5u64, .Message {
+            msg: sanguine.core.Message { role: .User, blocks: [img.clone()] },
+        })
+        let ck = sess.tree.append(.Some(u1), 6u64, .Checkpoint { oid: "oid-mm", before_id: a0.clone(), note: "[image prompt]" })
+        let steer = sess.tree.append(.Some(ck.clone()), 7u64, .Message { msg: sanguine.core.Message.user_text("DO_NOT_GRAB_STEER") })
+        let big = sess.tree.append(.Some(steer), 8u64, .Message { msg: sanguine.core.Message.assistant_text(std.text.repeat("X", 20_000)) })
+        sess.active_leaf = .Some(big)
+        let _ = sess.persist()
+
+        // Carbon I7: build_branch_transcript includes image-only user turn
+        let tr = build_branch_transcript(sess)
+        assert tr.any({ it => it.role == "user" && it.body.contains("png") && it.body.contains("800x600") })
+
+        let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {})
+        defer std.sync.Shared.release_mutex(move ckpt_st)
+
+        let (after_sess, msgs) = run_rewind_worker_cmd(
+            move sess,
+            "",
+            .ExecuteRewind { entry_id: ck, oid: "oid-mm", scope: .Both, saved_prompt: "" },
+            ckpt_st,
+        )
+
+        // Carbon I8: mode replayed back to initial Manual mode!
+        assert after_sess.mode == .Manual
+
+        // Opus I14: safety undo checkpoint recorded on the rewound branch!
+        let has_safety_ckpt = after_sess.active_branch().any({ e =>
+            e.kind is .Checkpoint { oid, .. } && oid == "safe1"
+        })
+        assert has_safety_ckpt
+
+        // Apply UiMsgs to AppState that previously showed 50_000 tokens
+        let ui = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000, total_tokens: 50_000 }, [], false)
+        for m in move msgs {
+            let _ = handle_msg(mut ui, move m)
+        }
+        // Opus I12 / Carbon I7: must NOT have grabbed "DO_NOT_GRAB_STEER"!
+        assert ui.input.text().is_empty()
+        assert ui.pending_images == [img]
+        // Carbon I8: UI mode synced to Manual!
+        assert ui.mode == .Manual
+        // Opus I19: context meter dropped immediately!
+        assert ui.budget.total_tokens < 5_000u64
+    }
+}
+
+priv layer FixedClipboardImage(block: sanguine.core.ContentBlock): sanguine.core.ClipboardImage {
+    fn read_image(_session_id: str) -> sanguine.core.ClipboardImageResult {
+        .Attached { block: block.clone() }
+    }
+}
+
+test "mid-turn paste runs on dedicated paste worker while session mutex is held and Enter waits for in-flight paste" {
+    let img = sanguine.core.ContentBlock.Image {
+        media_type: .Png,
+        artifact_id: "async_clip.png",
+        width: 320u32,
+        height: 240u32,
+    }
+    // Part A: Enter while paste is in flight holds submit until PasteDone arrives, then bundles image
+    let st = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+    let out_p = handle_terminal_event(mut st, .Key { code: 'v', mods: 4u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_p == .PasteImage && st.pastes_in_flight == 1u64
+
+    let _ = st.input.paste("explain screenshot")
+    let out_enter = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+    assert out_enter == .Redraw
+    assert st.held_submit == .Some(("explain screenshot", false))
+    assert drain_held_submit(mut st) == .None
+
+    let _ = handle_msg(mut st, .PasteDone { block: .Some(img.clone()), notice: "" })
+    assert st.pastes_in_flight == 0u64
+    let flushed = drain_held_submit(mut st)
+    assert flushed == .StartTurn { text: "explain screenshot", images: [img.clone()] }
+    assert st.pending_images.is_empty() && st.held_submit is .None
+
+    // Part B: run_paste_worker delivers PasteDone even while another task holds shared_sess mutex!
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, FixedClipboardImage(img.clone()) } {
+        let wch = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wch)
+        let waker = wch.waker()
+        let rx = std.sync.Channel.unbounded<UiMsg>()
+        defer std.sync.Channel.release(move rx)
+        let ui_sink = rx.sink()
+        defer std.sync.Sink.release(move ui_sink)
+        let paste_ch = std.sync.Channel.unbounded<u64>()
+        defer std.sync.Channel.release(move paste_ch)
+        let sess_lock = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move sess_lock)
+        scope {
+            let paster = fork { run_paste_worker("s_live_turn", paste_ch, ui_sink, waker) }
+            // Hold sess_lock across the entire clipboard paste round-trip
+            std.sync.Shared.with_mutex(sess_lock) { _ =>
+                let _ = paste_ch.send(1u64)
+                let got = rx.recv_timeout(2_000_000_000u64)
+                assert got is .Ok(.PasteDone { block: .Some(_), .. })
+            }
+            std.sync.Channel.close(paste_ch)
+            let _ = std.tasks.Task.join(move paster)
+        }
+    }
+}
+
+test "SwitchBranch replays initial_mode, updates live_mode, replaces transcript, resets budget, and Esc cancels queued ExecuteRewind" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Fixed, std.tasks.PoolTasks, std.os.Libc, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys, std.sys.SystemEnv } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-tree-sync-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_ts", tmp.path(), std.path.join(tmp.path(), "s.jsonl"), spec.clone(), lvl, .Manual, "")
+        let _ = sess.sync_context([], 1u64)
+        let u0 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("before branch") })
+        let a0 = sess.tree.append(.Some(u0), 3u64, .Message { msg: sanguine.core.Message.assistant_text("ok") })
+        sess.active_leaf = .Some(a0.clone())
+
+        sess.set_mode(.Auto, 4u64)
+        let big = sess.tree.append(sess.active_leaf.clone(), 5u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("Z", 16_000)) })
+        sess.active_leaf = .Some(big)
+        let _ = sess.persist()
+
+        let ckpt_st = std.sync.Shared.new_mutex(RewindStubCkptState {})
+        defer std.sync.Shared.release_mutex(move ckpt_st)
+
+        // /tree SwitchBranch back to a0
+        let (after_sess, msgs) = run_rewind_worker_cmd(
+            move sess,
+            "",
+            .SwitchBranch { leaf_id: a0 },
+            ckpt_st,
+        )
+        assert after_sess.mode == .Manual
+        assert msgs.any({ m => m is .ModeUpdated { mode: .Manual } })
+        assert msgs.any({ m => m is .TranscriptReplaced { .. } })
+        assert msgs.any({ m => m is .AgentEv { ev: .BudgetUpdate { replace_total: true, .. } } })
+
+        // Verify draft prompt + images capture & restore on ConfirmRewind -> RewindFailed
+        let img = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "draft.png", width: 16u32, height: 16u32 }
+        let ui = AppState.new("zai/glm-5.4:high", .Auto, sanguine.agent.ContextBudget { n_ctx: 64_000 }, [], false)
+        ui.checkpoint_rows = [CheckpointRow { entry_id: "e1", before_id: "e0", oid: "o1", note: "n" }]
+        let _ = ui.input.paste("draft text")
+        ui.pending_images.push(img.clone())
+        ui.overlay = .Rewind
+        ui.rewind_diff_oid = "o1"
+        ui.rewind_diff_loaded = true
+        let conf = handle_terminal_event(mut ui, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
+        assert conf == .ConfirmRewind {
+            entry_id: "e1", oid: "o1", scope: .Both, saved_prompt: "draft text", saved_images: [img.clone()],
+        }
+        assert ui.input.text().is_empty() && ui.pending_images.is_empty()
+        let _ = handle_msg(mut ui, .RewindFailed {
+            message: "cancelled before it started",
+            restore_prompt: "draft text",
+            restore_images: [img.clone()],
+        })
+        assert ui.input.text() == "draft text" && ui.pending_images == [img]
+    }
+}

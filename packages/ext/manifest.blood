@@ -225,7 +225,7 @@ priv fn discover_manifests(
                 failed_guards.push(FailedGuard {
                     name: sub.clone(),
                     reason: move msg,
-                    denied_hooks: ["tool_call", "pre_request", "tool_result"],
+                    denied_hooks: ["tool_call", "pre_request", "tool_result", "pre_compact"],
                 })
                 continue
             }
@@ -244,7 +244,7 @@ priv fn discover_manifests(
                     failed_guards.push(FailedGuard {
                         name: sub.clone(),
                         reason: move msg,
-                        denied_hooks: ["tool_call", "pre_request", "tool_result"],
+                        denied_hooks: ["tool_call", "pre_request", "tool_result", "pre_compact"],
                     })
                 }
             }

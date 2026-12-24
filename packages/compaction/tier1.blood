@@ -35,6 +35,8 @@ priv fn candidate_label(msg: sanguine.core.Message) -> str {
 
 /// Lists every active entry on `branch` after which no tool call is left open, so the decision
 /// model can select a clean cut point by ID without ever splitting a `ToolUse` / `ToolResult` pair.
+/// Interrupted tool calls (from a crash or `/tree` jump) close at the next non-tool message, matching
+/// `answer_open_calls`.
 pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate> {
     let start = active_start_after_compaction(branch)
     let open_tools: Set<str> = Set.new()
@@ -42,6 +44,9 @@ pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate>
     for i in start..branch.len() {
         let e = branch[i]
         let .Message { msg } = e.kind else { continue }
+        if msg.role != .Tool && !open_tools.is_empty() {
+            open_tools.clear()
+        }
         if msg.role == .Assistant {
             for b in msg.blocks {
                 if b is .ToolUse { id, .. } {
@@ -65,18 +70,32 @@ pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate>
     out
 }
 
-/// Validates and snaps `candidate_id` to a clean cut point in `branch`:
-/// - Valid candidate IDs (no open tool calls after them) are returned as-is.
-/// - An ID that exists in `branch` mid-tool-call snaps back to the latest clean candidate before it.
-/// - An unknown/empty ID becomes the latest clean candidate before the newest `TIER0_KEEP_PCT` of
-///   `n_ctx` (or the latest clean candidate if all candidates lie inside that suffix).
-/// - Returns `.None` if no valid clean cut exists.
-pub fn snap_valid_cut_point(
+/// Like `cut_candidates`, but for automatic and overflow triggers excludes a trailing unanswered
+/// `.User` prompt or just-executed `.Tool` result when an earlier clean cut exists, so the active
+/// step is never compacted away before the model answers it.
+pub fn cut_candidates_for_trigger(
     branch: [sanguine.core.SessionEntry],
+    trigger: str,
+) -> Vec<CutCandidate> {
+    let out = cut_candidates(branch)
+    if trigger == "manual" || out.len() <= 1u64 || branch.is_empty() {
+        return out
+    }
+    let last_entry = branch[branch.len() - 1u64]
+    if last_entry.kind is .Message { msg } && (msg.role == .User || msg.role == .Tool) {
+        if out[out.len() - 1u64].entry_id == last_entry.id {
+            if (try out.pop()) is .Err(_) {}
+        }
+    }
+    out
+}
+
+priv fn snap_valid_cut_point_from(
+    branch: [sanguine.core.SessionEntry],
+    cands: [CutCandidate],
     candidate_id: str,
     n_ctx: u64,
 ) -> Option<str> {
-    let cands = cut_candidates(branch)
     if cands.is_empty() {
         return .None
     }
@@ -87,7 +106,6 @@ pub fn snap_valid_cut_point(
                 return .Some(c.entry_id.clone())
             }
         }
-        // Candidate exists in branch (e.g. an Assistant ToolUse mid-step): snap back strictly before it.
         if find_entry_index(branch, clean_cand) is .Some(cand_idx) {
             let best: Option<str> = .None
             for c in cands {
@@ -98,7 +116,6 @@ pub fn snap_valid_cut_point(
             return best
         }
     }
-    // Unknown or empty ID: prefer the last candidate before the protected newest 20% window.
     let effective = apply_masks(branch.to_vec())
     let active_start = active_start_after_compaction(effective.view_of())
     let protect_from = compute_protected_start(effective.view_of(), active_start, n_ctx)
@@ -112,6 +129,16 @@ pub fn snap_valid_cut_point(
         return .Some(id)
     }
     .Some(cands[cands.len() - 1u64].entry_id.clone())
+}
+
+/// Validates and snaps `candidate_id` to a clean cut point in `branch`.
+pub fn snap_valid_cut_point(
+    branch: [sanguine.core.SessionEntry],
+    candidate_id: str,
+    n_ctx: u64,
+) -> Option<str> {
+    let cands = cut_candidates(branch)
+    snap_valid_cut_point_from(branch, cands.view_of(), candidate_id, n_ctx)
 }
 
 priv fn format_extract_instruction(
@@ -287,11 +314,67 @@ priv fn extract_json_object_text(raw: str) -> str {
     t
 }
 
-/// Runs Tier 1 compaction: fires `pre_compact` hooks (honoring vetoes, pins, and guidance),
-/// invokes the configured `decision` model (defaulting to the session model with exact prefix
-/// cache reuse when it fits the context window), decodes `CompactionExtraction`, snaps the cut
-/// point to a clean boundary, and collects the lossless survival bundle.
-pub fn run_tier1_extract(
+priv fn run_guarded_extraction_stream(
+    target: DecisionModelTarget,
+    chat_req: sanguine.llm.ChatRequest,
+    images: Map<str, Vec<u8>>,
+    cancel: std.tasks.CancelToken,
+    on_notice: |str| -> (),
+) -> (sanguine.llm.StreamOutcome, str) needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    let selector = "${target.spec.qualified()}:${target.thinking.label()}"
+    let pre_dec = sanguine.core.HookBus.fire(.PreRequest, "{\"model\":${std.json.encode(selector)}}", .Some(cancel))
+    defer {
+        let _ = sanguine.core.HookBus.fire(.PostRequest, "{\"model\":${std.json.encode(selector)}}", .None)
+    }
+    if cancel.is_cancelled() {
+        return (.Cancelled, "")
+    }
+    if pre_dec is .Deny { reason } {
+        return (.Failed { message: "compaction request denied by pre_request hook: $reason" }, "")
+    }
+    let est_req_tok = estimate_chat_request_tokens(chat_req)
+    let rem_ctx = if target.spec.n_ctx > est_req_tok { target.spec.n_ctx - est_req_tok } else { 0u64 }
+    let sreq = sanguine.llm.build_stream_request(
+        target.spec,
+        target.thinking,
+        target.api_key,
+        chat_req,
+        rem_ctx,
+        images,
+    )
+    let raw_out = std.bytes.Bytes.new()
+    let outcome = sanguine.llm.stream_with_retry(
+        sreq,
+        target.spec.kind,
+        cancel,
+        on_notice,
+        { ev => if ev is .TextDelta { text } { raw_out.push_str(text) } },
+    )
+    (move outcome, raw_out.to_str() ?? "")
+}
+
+priv fn stream_outcome_is_overflow(outcome: sanguine.llm.StreamOutcome) -> bool {
+    match outcome {
+        .Failed { message, transport_err, sse_error_code } => {
+            let http_ov = match transport_err {
+                .Some(te) => sanguine.llm.is_context_overflow(te)
+                .None => false
+            }
+            http_ov || sanguine.llm.is_context_overflow_error(sse_error_code ?? "", message)
+        }
+        _ => false
+    }
+}
+
+/// Runs Tier 1 compaction with status/retry notice forwarding, `PreRequest`/`PostRequest` hook
+/// guarding, overflow standalone fallback, and cut-point snapping.
+pub fn run_tier1_extract_with_notice(
     session_id: str,
     trigger: str,
     branch: [sanguine.core.SessionEntry],
@@ -301,6 +384,7 @@ pub fn run_tier1_extract(
     total_tokens: u64,
     instructions: str,
     cancel: std.tasks.CancelToken,
+    on_notice: |str| -> (),
 ) -> Tier1Outcome needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -310,25 +394,26 @@ pub fn run_tier1_extract(
     std.tasks.Tasks,
 } {
     let effective = apply_masks(branch.to_vec())
-    let cands = cut_candidates(effective.view_of())
+    let cands = cut_candidates_for_trigger(effective.view_of(), trigger)
     if cands.is_empty() {
         return .Failed { message: "no clean compaction cut point available on branch" }
     }
 
     let last_cand_id = cands[cands.len() - 1u64].entry_id.clone()
-    let pre_payload = "{\"trigger\":${std.json.encode(trigger)},\"tokens_before\":${total_tokens},\"n_ctx\":${session.spec.n_ctx},\"candidate_count\":${cands.len()},\"latest_cut_id\":${std.json.encode(last_cand_id)}}"
+    let pre_payload = "{\"trigger\":${std.json.encode(trigger)},\"tokens_before\":${total_tokens},\"n_ctx\":${session.spec.n_ctx},\"instructions\":${std.json.encode(instructions)},\"candidate_count\":${cands.len()},\"latest_cut_id\":${std.json.encode(last_cand_id)}}"
     let pinned_items: Vec<str> = []
     let guidance = ""
-    match sanguine.core.HookBus.fire(.PreCompact, pre_payload, .Some(cancel)) {
+    let hook_dec = sanguine.core.HookBus.fire(.PreCompact, pre_payload, .Some(cancel))
+    if cancel.is_cancelled() {
+        return .Cancelled
+    }
+    match move hook_dec {
         .Deny { reason } => return .Vetoed { reason }
         .CompactHints { pinned_items: pins, guidance: g } => {
             pinned_items = move pins
             guidance = g
         }
         _ => {}
-    }
-    if cancel.is_cancelled() {
-        return .Cancelled
     }
 
     let same_model = match decision {
@@ -342,9 +427,11 @@ pub fn run_tier1_extract(
 
     let cache_prompt = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), true)
     let req_with_prompt_tok = estimate_chat_request_tokens(request) + approx_tokens(cache_prompt) + 32u64
-    let fits_for_cache = target.spec.n_ctx == 0u64 || req_with_prompt_tok < (target.spec.n_ctx * 92u64) / 100u64
+    let fits_for_cache = trigger != "overflow"
+        && (target.spec.n_ctx == 0u64 || req_with_prompt_tok < (target.spec.n_ctx * 92u64) / 100u64)
 
-    let (chat_req, images): (sanguine.llm.ChatRequest, Map<str, Vec<u8>>) = if same_model && fits_for_cache {
+    let used_cache_reuse = same_model && fits_for_cache
+    let (chat_req, images): (sanguine.llm.ChatRequest, Map<str, Vec<u8>>) = if used_cache_reuse {
         let msgs = request.messages.clone()
         msgs.push(sanguine.core.Message.user_text(cache_prompt))
         let reused = sanguine.llm.ChatRequest {
@@ -370,39 +457,34 @@ pub fn run_tier1_extract(
         (move lean_req, Map.new())
     }
 
-    let est_req_tok = estimate_chat_request_tokens(chat_req)
-    let rem_ctx = if target.spec.n_ctx > est_req_tok { target.spec.n_ctx - est_req_tok } else { 0u64 }
-    let sreq = sanguine.llm.build_stream_request(
-        target.spec,
-        target.thinking,
-        target.api_key,
-        chat_req,
-        rem_ctx,
-        images,
-    )
+    let (outcome, raw_text) = run_guarded_extraction_stream(target, chat_req, images, cancel, on_notice)
+    if used_cache_reuse && stream_outcome_is_overflow(outcome) && !cancel.is_cancelled() {
+        on_notice("compaction request exceeded context; retrying with compact standalone transcript...")
+        let transcript = serialize_branch_for_standalone(effective.view_of(), TIER0_PREVIEW_BYTES)
+        let lean_inst = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), false)
+        let lean_req = sanguine.llm.ChatRequest {
+            system: COMPACT_SYSTEM_PROMPT,
+            messages: [sanguine.core.Message.user_text("${transcript}\n${lean_inst}")],
+            tools: [],
+        }
+        let (retry_out, retry_text) = run_guarded_extraction_stream(target, lean_req, Map.new(), cancel, on_notice)
+        outcome = move retry_out
+        raw_text = retry_text
+    }
 
-    let raw_out = std.bytes.Bytes.new()
-    let outcome = sanguine.llm.stream_with_retry(
-        sreq,
-        target.spec.kind,
-        cancel,
-        { _notice => {} },
-        { ev => if ev is .TextDelta { text } { raw_out.push_str(text) } },
-    )
     match outcome {
         .Cancelled => return .Cancelled
         .Failed { message, .. } => return .Failed { message }
         .Completed => {}
     }
 
-    let raw_text = raw_out.to_str() ?? ""
     let clean_json = extract_json_object_text(raw_text)
     let parsed_res = try std.json.decode<CompactionExtraction>(clean_json)
     let .Ok(extraction) = move parsed_res else {
         return .Failed { message: "decision model returned malformed compaction JSON" }
     }
 
-    let .Some(snapped_cut) = snap_valid_cut_point(effective.view_of(), extraction.cut_after_entry_id, session.spec.n_ctx) else {
+    let .Some(snapped_cut) = snap_valid_cut_point_from(effective.view_of(), cands.view_of(), extraction.cut_after_entry_id, session.spec.n_ctx) else {
         return .Failed { message: "no clean compaction cut point available" }
     }
     extraction.cut_after_entry_id = snapped_cut.clone()
@@ -422,7 +504,6 @@ pub fn run_tier1_extract(
         tokens_before: total_tokens,
         tokens_after: 0u64,
     }
-    // Estimate post-compaction token footprint (compacted state + surviving post-cut entries).
     let state_tok = approx_tokens(std.json.encode(state)) + 32u64
     let tail_tok: u64 = 0u64
     if find_entry_index(effective.view_of(), snapped_cut) is .Some(ci) {
@@ -436,4 +517,29 @@ pub fn run_tier1_extract(
         cut_after_entry_id: snapped_cut,
         state: move state,
     }
+}
+
+/// Runs Tier 1 compaction with a silent notice callback.
+pub fn run_tier1_extract(
+    session_id: str,
+    trigger: str,
+    branch: [sanguine.core.SessionEntry],
+    request: sanguine.llm.ChatRequest,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    total_tokens: u64,
+    instructions: str,
+    cancel: std.tasks.CancelToken,
+) -> Tier1Outcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    run_tier1_extract_with_notice(
+        session_id, trigger, branch, request, session, decision, total_tokens, instructions, cancel,
+        { _ => {} },
+    )
 }

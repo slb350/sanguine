@@ -60,13 +60,15 @@ pub fn AppState.clear_pending_images(mut s: AppState) -> u64 {
     n
 }
 
-/// Puts a prompt (and any attached images) that wasn't sent back into the composer.
+/// Puts a prompt (and any attached images) that wasn't sent back into the composer. When the
+/// composer already holds a draft, returned images stay with their `"not sent:"` transcript line
+/// instead of attaching to the user's current draft.
 pub fn AppState.take_back_with_images(
     mut s: AppState,
     text: str,
     images: [sanguine.core.ContentBlock],
 ) {
-    if s.input.text().is_empty() {
+    if s.input.text().is_empty() && s.pending_images.is_empty() {
         if !text.is_empty() {
             let _ = s.input.paste(text)
         }
@@ -74,12 +76,36 @@ pub fn AppState.take_back_with_images(
             s.pending_images.push(img.clone())
         }
     } else {
-        for img in images {
-            s.pending_images.push(img.clone())
+        let shown = format_prompt_transcript(text, images)
+        if !shown.is_empty() {
+            s.push_transcript_line("system", "not sent: $shown")
         }
-        if !text.is_empty() {
-            s.push_transcript_line("system", "not sent: $text")
-        }
+    }
+}
+
+priv fn read_clipboard_as_paste_done(session_id: str) -> UiMsg needs { sanguine.core.ClipboardImage } {
+    match sanguine.core.ClipboardImage.read_image(session_id) {
+        .Attached { block } => .PasteDone { block: .Some(move block), notice: "" }
+        .NoImage => .PasteDone { block: .None, notice: "clipboard does not contain an image" }
+        .UnsupportedPlatform => .PasteDone { block: .None, notice: "clipboard image paste is currently supported on macOS only" }
+        .Error { message } => .PasteDone { block: .None, notice: "clipboard paste failed: ${message}" }
+    }
+}
+
+/// Dedicated off-worker clipboard paste loop: reads macOS clipboard images without waiting for
+/// active turns or holding the session mutex, so `Ctrl+V` works mid-turn for steers and follow-ups.
+pub fn run_paste_worker(
+    session_id: str,
+    paste_ch: std.sync.Channel<u64>,
+    ui: std.sync.Sink<UiMsg>,
+    waker: terminal.Waker,
+) needs {
+    terminal.TermWakeSys,
+    sanguine.core.ClipboardImage,
+} {
+    while (try paste_ch.recv()) is .Ok(_) {
+        let msg = read_clipboard_as_paste_done(session_id)
+        tell_ui(ui, waker, move msg)
     }
 }
 
@@ -91,10 +117,5 @@ pub fn WorkerCtx.paste_clipboard_image(
     sanguine.core.ClipboardImage,
 } {
     let sid = std.sync.Shared.with_mutex(w.sess) { s => s.id.clone() }
-    match sanguine.core.ClipboardImage.read_image(sid) {
-        .Attached { block } => w.tell(.ImageAttached { block: move block })
-        .NoImage => w.tell(.StatusNotice { text: "clipboard does not contain an image" })
-        .UnsupportedPlatform => w.tell(.StatusNotice { text: "clipboard image paste is currently supported on macOS only" })
-        .Error { message } => w.tell(.StatusNotice { text: "clipboard paste failed: ${message}" })
-    }
+    w.tell(read_clipboard_as_paste_done(sid))
 }

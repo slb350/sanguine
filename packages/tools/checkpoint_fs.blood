@@ -1,0 +1,276 @@
+namespace sanguine.tools
+
+priv fn is_safe_rel_path(rel: str) -> bool {
+    if rel.is_empty() || rel.starts_with("/") || rel.starts_with("\\") {
+        return false
+    }
+    let parts = rel.split("/")
+    for seg in parts {
+        if seg.is_empty() || seg == "." || seg == ".." || seg == ".git" {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_inside_dir(path: str, dir: str) -> bool {
+    if dir.is_empty() {
+        return false
+    }
+    let clean_dir = if dir.ends_with("/") && dir.len() > 1u64 {
+        dir[0..dir.len() - 1u64].clone()
+    } else {
+        dir.clone()
+    }
+    path == clean_dir || path.starts_with("${clean_dir}/")
+}
+
+/// Resolves `raw_path` relative to `canon_cwd` by canonicalizing its longest existing ancestor
+/// (and following an existing leaf symlink, matching `resolve_write_target`), so aliases like
+/// `/tmp/...` -> `/private/tmp/...` and in-workspace symlinks map to their true on-disk target.
+priv fn resolve_canonical_write_target(canon_cwd: str, raw_path: str) -> str needs { std.sys.Fs } {
+    let joined = resolve_path(canon_cwd, raw_path)
+    if (try std.sys.Fs.resolve(joined)) is .Ok(real) {
+        return real
+    }
+    // File does not exist yet (or is a dangling symlink): canonicalize the longest existing parent.
+    let tail: Vec<str> = []
+    let cur = joined.clone()
+    while !cur.is_empty() && cur != "/" {
+        let .Ok(parent) = (try std.path.parent(cur)) else { break }
+        let .Ok(name) = (try std.path.file_name(cur)) else { break }
+        tail.push(name)
+        if parent == cur { break }
+        if (try std.sys.Fs.resolve(parent)) is .Ok(real_parent) {
+            let out = real_parent
+            let idx = tail.len()
+            while idx > 0u64 {
+                idx -= 1u64
+                out = std.path.join(out, tail[idx])
+            }
+            return out
+        }
+        cur = parent
+    }
+    joined
+}
+
+/// Verifies that restoring or deleting `rel` under `root` cannot traverse a symlinked ancestor
+/// directory, enter Sanguine's own `state_dir`, or touch a protected credential/trust file.
+/// When `require_dir_ancestors` is true, any existing non-directory ancestor is rejected as well.
+priv fn verify_restore_target(
+    root: str,
+    rel: str,
+    state_dir: str,
+    require_dir_ancestors: bool,
+) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    if !is_safe_rel_path(rel) {
+        fail ckpt_err("refused unsafe restore path `$rel`")
+    }
+    let parts = rel.split("/")
+    let cur = root.clone()
+    if parts.len() > 1u64 {
+        for i in 0..(parts.len() - 1u64) {
+            cur = std.path.join(cur, parts[i])
+            if (try std.sys.Fs.lstat(cur)) is .Ok(st) {
+                if st.kind is .Symlink {
+                    fail ckpt_err("refused to traverse symlinked ancestor directory `${parts[i]}` while restoring `$rel`")
+                }
+                if require_dir_ancestors && !(st.kind is .Dir) {
+                    fail ckpt_err("refused restore: ancestor `${parts[i]}` of `$rel` is not a directory")
+                }
+            }
+        }
+    }
+    let full = std.path.join(root, rel)
+    if is_inside_dir(full, state_dir) {
+        fail ckpt_err("refused to restore path `$rel` inside Sanguine state directory")
+    }
+    if sanguine.core.protected_reason(full, .Write) is .Some(why) {
+        fail ckpt_err("refused to restore protected path `$rel`: $why")
+    }
+}
+
+/// Computes the POSIX file mode to use when restoring `path`: preserves any existing regular file's
+/// permission bits (e.g. `0600`) while adjusting only execute bits to match `executable`.
+priv fn preserved_restore_mode(path: str, executable: bool) -> u32 needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .File) {
+        let base = (st.mode & 0o777u16).to_u32()
+        return if executable {
+            base | ((base & 0o444u32) >> 2u32)
+        } else {
+            base & 0o666u32
+        }
+    }
+    if executable { 0o755u32 } else { 0o644u32 }
+}
+
+priv fn write_file_atomic_mode(
+    path: str,
+    data: [u8],
+    executable: bool,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Dir) {
+        // Only remove an empty directory; never recursively delete ignored files or nested repos.
+        std.sys.Fs.remove(path)?
+    }
+    let mode = preserved_restore_mode(path, executable)
+    let (pid, seq) = std.sys.Fs.temp_seed("sanguine-ckpt")
+    let tmp = "${path}.sanguine-tmp-${pid}-${seq}"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, mode)?
+    let w_res = try { std.sys.Fs.write_all(fd, data)? }
+    let c_res = try std.sys.Fs.close(move fd)
+    if w_res is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+    if c_res is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+}
+
+priv fn write_symlink_atomic(path: str, target: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.path.parent(path)) is .Ok(parent) && !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent)?
+    }
+    if (try std.sys.Fs.lstat(path)) is .Ok(st) && (st.kind is .Dir) {
+        // Only remove an empty directory; never recursively delete ignored files or nested repos.
+        std.sys.Fs.remove(path)?
+    }
+    let (pid, seq) = std.sys.Fs.temp_seed("sanguine-lnk")
+    let tmp = "${path}.sanguine-lnk-${pid}-${seq}"
+    std.sys.Fs.symlink(target, tmp)?
+    if (try std.sys.Fs.rename(tmp, path)) is .Err(e) {
+        remove_best_effort(tmp)
+        fail e
+    }
+}
+
+priv fn prune_empty_parents(root: str, full_path: str) needs { std.sys.Fs } {
+    let cur = full_path.clone()
+    while (try std.path.parent(cur)) is .Ok(parent) {
+        if parent.is_empty() || parent == root || !parent.starts_with("${root}/") {
+            break
+        }
+        let entries = match (try std.sys.Fs.list(parent)) {
+            .Ok(es) => move es
+            .Err(_) => break
+        }
+        if !entries.is_empty() {
+            break
+        }
+        if (try std.sys.Fs.remove(parent)) is .Err(_) {
+            break
+        }
+        cur = parent
+    }
+}
+
+priv fn expand_tilde(raw: str, home: str) -> str {
+    let t = raw.trim()
+    let unquoted = if t.len() >= 2u64 && t.starts_with("\"") && t.ends_with("\"") {
+        t[1..t.len() - 1u64].clone()
+    } else {
+        t
+    }
+    if unquoted == "~" && !home.is_empty() {
+        return home.clone()
+    }
+    if unquoted.starts_with("~/") && !home.is_empty() {
+        return std.path.join(home, unquoted[2..unquoted.len()].clone())
+    }
+    unquoted
+}
+
+priv fn parse_gitconfig_excludesfile(cfg_path: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    let raw = match (try std.sys.Fs.read_regular_bounded(cfg_path, 262_144u64)) {
+        .Ok(b) => std.text.from_utf8_lossy(b.view_of())
+        .Err(_) => return .None
+    }
+    let in_core = false
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") || trimmed.starts_with(";") {
+            continue
+        }
+        if trimmed.starts_with("[") && trimmed.ends_with("]") {
+            in_core = std.text.ascii_lower_str(trimmed) == "[core]"
+            continue
+        }
+        if !in_core { continue }
+        let eq = std.bytes.find_byte(trimmed, 0u64, trimmed.len(), '=')
+        if eq >= trimmed.len() { continue }
+        let k = std.text.ascii_lower_str(trimmed[0..eq].trim())
+        if k == "excludesfile" {
+            let v = expand_tilde(trimmed[eq + 1u64..trimmed.len()], home)
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_global_git_excludes_for_home(home: str, xdg_config_home: str) -> str needs { std.sys.Fs } {
+    let xdg = if !xdg_config_home.trim().is_empty() {
+        xdg_config_home.trim()
+    } else if !home.is_empty() {
+        std.path.join(home, ".config")
+    } else {
+        ""
+    }
+    if !home.is_empty() {
+        if parse_gitconfig_excludesfile(std.path.join(home, ".gitconfig"), home) is .Some(p) {
+            return p
+        }
+    }
+    if !xdg.is_empty() {
+        if parse_gitconfig_excludesfile(std.path.join(xdg, "git/config"), home) is .Some(p) {
+            return p
+        }
+        let default_ignore = std.path.join(xdg, "git/ignore")
+        if (try std.sys.Fs.exists(default_ignore)).ok() ?? false {
+            return default_ignore
+        }
+    }
+    ""
+}
+
+/// Resolves the user's global git excludes file (`core.excludesfile` or `$XDG_CONFIG_HOME/git/ignore`)
+/// once at startup so `LiveCheckpointsWithExcludes` stays `shareable` with zero `std.sys.Env` need.
+pub fn resolve_global_git_excludes() -> str needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let xdg = std.sys.Env.var("XDG_CONFIG_HOME") ?? ""
+    resolve_global_git_excludes_for_home(home, xdg)
+}
+
+priv fn state_dir_for_checkpoints(checkpoints_root: str) -> str needs { std.sys.Fs } {
+    let canon_ckpt = resolve_canonical_write_target("/", checkpoints_root)
+    if ((try std.path.file_name(canon_ckpt)).ok() ?? "") == "checkpoints" {
+        if (try std.path.parent(canon_ckpt)) is .Ok(parent) && !parent.is_empty() {
+            let real_parent = (try std.sys.Fs.resolve(parent)).ok() ?? parent
+            if ((try std.path.file_name(real_parent)).ok() ?? "") == ".sanguine" {
+                return real_parent
+            }
+        }
+    }
+    canon_ckpt
+}
+
+priv fn derive_global_excludes_from_root(checkpoints_root: str) -> str needs { std.sys.Fs } {
+    let state_dir = state_dir_for_checkpoints(checkpoints_root)
+    let home = if ((try std.path.file_name(state_dir)).ok() ?? "") == ".sanguine" {
+        (try std.path.parent(state_dir)).ok() ?? ""
+    } else {
+        ""
+    }
+    resolve_global_git_excludes_for_home(home, "")
+}

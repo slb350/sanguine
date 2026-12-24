@@ -16,6 +16,7 @@ priv struct NoGitFileBackup {
 priv struct NoGitManifest {
     pub id: str
     pub session_id: str
+    pub turn_key: str = ""
     pub note: str
     pub files: Vec<NoGitFileBackup> = []
 }
@@ -137,18 +138,28 @@ priv fn manifest_has_rel(m: NoGitManifest, rel: str) -> bool {
     false
 }
 
-priv fn rel_path_inside_cwd(canon_cwd: str, raw_path: str) -> Option<str> {
-    let full = resolve_path(canon_cwd, raw_path)
+/// Resolves the actual file `write`/`edit` will modify (resolving directory aliases like `/tmp`
+/// and following existing symlinks) and returns its path relative to `canon_cwd`, failing clearly
+/// if the resolved target lies outside the workspace.
+priv fn resolve_nogit_target_rel(
+    canon_cwd: str,
+    raw_path: str,
+) -> str needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    let real = resolve_canonical_write_target(canon_cwd, raw_path)
     let prefix = if canon_cwd.ends_with("/") { canon_cwd.clone() } else { "${canon_cwd}/" }
-    if !full.starts_with(prefix) {
-        return .None
+    if !real.starts_with(prefix) {
+        fail ckpt_err("target `${raw_path}` resolves outside workspace (`${real}`); not backed up")
     }
-    let rel = full[prefix.len()..full.len()].clone()
-    if is_safe_rel_path(rel) { .Some(rel) } else { .None }
+    let rel = real[prefix.len()..real.len()].clone()
+    if !is_safe_rel_path(rel) {
+        fail ckpt_err("target `${raw_path}` resolved to unsafe path `${rel}`; not backed up")
+    }
+    rel
 }
 
 priv struct NoGitSnapshotReq {
     pub session_id: str
+    pub turn_key: str
     pub tool_name: str
     pub args_json: str
     pub note: str
@@ -157,7 +168,8 @@ priv struct NoGitSnapshotReq {
 priv fn nogit_snapshot_before_mutation(
     paths: NoGitPaths,
     req: NoGitSnapshotReq,
-) -> Option<str> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.core.CheckpointError } {
+    cancel: Option<std.tasks.CancelToken>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
     if req.tool_name != "write" && req.tool_name != "edit" {
         return .None
     }
@@ -166,11 +178,10 @@ priv fn nogit_snapshot_before_mutation(
     if raw_path.trim().is_empty() {
         return .None
     }
-    let .Some(rel) = rel_path_inside_cwd(paths.canon_cwd, raw_path) else {
-        return .None
-    }
+    let rel = resolve_nogit_target_rel(paths.canon_cwd, raw_path)?
+    verify_restore_target(paths.canon_cwd, rel, paths.state_dir, false)?
 
-    let lock = acquire_ckpt_lock(paths.lock_path)?
+    let lock = acquire_ckpt_lock(paths.lock_path, cancel)?
     defer release_ckpt_lock(move lock)
 
     let backup = capture_nogit_file(paths.store_dir, paths.canon_cwd, rel)?
@@ -178,13 +189,13 @@ priv fn nogit_snapshot_before_mutation(
 
     // Backfill newly touched paths into earlier manifests for this session so rewinding to an
     // earlier turn cleanly deletes newly created files or restores untouched pre-turn state.
+    // Reuse an existing manifest ONLY when `turn_key` matches (never by prompt text equality).
     let reused_id: Option<str> = .None
-    let last_idx = if idx.ids.is_empty() { 0u64 } else { idx.ids.len() - 1u64 }
     for i in 0..idx.ids.len() {
         let mid = idx.ids[i].clone()
         let .Ok(m) = (try read_nogit_manifest(paths.store_dir, mid)) else { continue }
         if m.session_id != req.session_id { continue }
-        let is_same_turn = i == last_idx && m.note == req.note
+        let is_same_turn = !req.turn_key.is_empty() && m.turn_key == req.turn_key
         if !manifest_has_rel(m, rel) {
             m.files.push(backup.clone())
             write_nogit_manifest(paths.store_dir, m)?
@@ -205,6 +216,7 @@ priv fn nogit_snapshot_before_mutation(
     let manifest = NoGitManifest {
         id: id.clone(),
         session_id: req.session_id.clone(),
+        turn_key: req.turn_key.clone(),
         note: req.note.clone(),
         files: [move backup],
     }
@@ -229,6 +241,7 @@ priv fn nogit_diff_preview(
     let manifest = read_nogit_manifest(paths.store_dir, id)?
     let out = std.bytes.Bytes.new()
     for f in manifest.files {
+        if out.len() >= CKPT_MAX_DIFF_BYTES { break }
         let cur_opt = read_worktree_entry_bytes(std.path.join(paths.canon_cwd, f.rel))
         let snap_opt: Option<(Vec<u8>, bool, bool)> = if !f.existed {
             .None
@@ -244,21 +257,18 @@ priv fn nogit_diff_preview(
 }
 
 priv fn apply_nogit_entry(
-    store_dir: str,
-    canon_cwd: str,
+    paths: NoGitPaths,
     entry: NoGitFileBackup,
 ) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
-    if !is_safe_rel_path(entry.rel) {
-        fail ckpt_err("unsafe non-git backup path `${entry.rel}`")
-    }
-    let full = std.path.join(canon_cwd, entry.rel)
+    verify_restore_target(paths.canon_cwd, entry.rel, paths.state_dir, entry.existed)?
+    let full = std.path.join(paths.canon_cwd, entry.rel)
     if !entry.existed {
         if (try std.sys.Fs.remove(full)) is .Err(e) {
             if !(e.kind is .NotFound) {
                 fail ckpt_err("failed to remove `${entry.rel}`: ${std.text.show(e.kind)}")
             }
         }
-        prune_empty_parents(canon_cwd, full)
+        prune_empty_parents(paths.canon_cwd, full)
         return
     }
     if entry.is_symlink {
@@ -267,7 +277,7 @@ priv fn apply_nogit_entry(
         }
         return
     }
-    let bytes = match (try std.sys.Fs.read(nogit_blob_path(store_dir, entry.blob_hash))) {
+    let bytes = match (try std.sys.Fs.read(nogit_blob_path(paths.store_dir, entry.blob_hash))) {
         .Ok(b) => move b
         .Err(e) => fail ckpt_err("failed to read backup blob for `${entry.rel}`: ${std.text.show(e.kind)}")
     }
@@ -276,15 +286,62 @@ priv fn apply_nogit_entry(
     }
 }
 
+priv fn nogit_entry_differs(cur: NoGitFileBackup, dst: NoGitFileBackup) -> bool {
+    cur.existed != dst.existed
+        || cur.is_symlink != dst.is_symlink
+        || cur.link_target != dst.link_target
+        || cur.executable != dst.executable
+        || cur.blob_hash != dst.blob_hash
+}
+
+priv fn rollback_nogit_indices(
+    paths: NoGitPaths,
+    safety_files: [NoGitFileBackup],
+    touched_indices: [u64],
+) -> Vec<str> needs { std.sys.Fs } {
+    let removals: Vec<NoGitFileBackup> = []
+    let writes: Vec<NoGitFileBackup> = []
+    let seen: Set<str> = Set.new()
+    for ti in touched_indices {
+        let sf = safety_files[ti]
+        if !seen.insert(sf.rel.clone()) { continue }
+        if sf.existed {
+            writes.push(sf.clone())
+        } else {
+            removals.push(sf.clone())
+        }
+    }
+    // Deepest-first removals, then shallowest-first writes
+    let rem_idx = removals.len()
+    let failed: Vec<str> = []
+    while rem_idx > 0u64 {
+        rem_idx -= 1u64
+        if (try apply_nogit_entry(paths, removals[rem_idx])) is .Err(_) {
+            failed.push(removals[rem_idx].rel.clone())
+        }
+    }
+    for wf in writes {
+        if (try apply_nogit_entry(paths, wf)) is .Err(_) {
+            failed.push(wf.rel.clone())
+        }
+    }
+    failed
+}
+
 priv fn nogit_restore_with_rollback(
     paths: NoGitPaths,
     oid: str,
-) -> str needs { std.sys.Fs, std.sys.Clock } fails { sanguine.core.CheckpointError } {
-    let lock = acquire_ckpt_lock(paths.lock_path)?
+) -> sanguine.core.RestoreResult needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
+    let lock = acquire_ckpt_lock(paths.lock_path, .None)?
     defer release_ckpt_lock(move lock)
 
     let id = strip_nogit_prefix(oid)?
     let target = read_nogit_manifest(paths.store_dir, id)?
+
+    // Pre-validate every path before creating safety snapshot or modifying disk.
+    for f in target.files {
+        verify_restore_target(paths.canon_cwd, f.rel, paths.state_dir, false)?
+    }
 
     // Snapshot current state of every target path before touching disk
     let (_, seq) = std.sys.Fs.temp_seed("nogit-safety")
@@ -298,20 +355,49 @@ priv fn nogit_restore_with_rollback(
     let safety_manifest = NoGitManifest {
         id: safety_id.clone(),
         session_id: "safety",
+        turn_key: "safety",
         note: "pre-rewind safety snapshot",
         files: safety_files.clone(),
     }
     write_nogit_manifest(paths.store_dir, safety_manifest)?
+    let safety_oid = "${NOGIT_OID_PREFIX}${safety_id}"
+
+    // Two-pass apply: removals first, then writes
+    let del_indices: Vec<u64> = []
+    let write_indices: Vec<u64> = []
+    for i in 0..target.files.len() {
+        if !nogit_entry_differs(safety_files[i], target.files[i]) { continue }
+        if !target.files[i].existed {
+            del_indices.push(i)
+        } else {
+            write_indices.push(i)
+        }
+    }
 
     let touched_indices: Vec<u64> = []
-    for i in 0..target.files.len() {
-        touched_indices.push(i)
-        if (try apply_nogit_entry(paths.store_dir, paths.canon_cwd, target.files[i])) is .Err(e) {
-            for ti in touched_indices {
-                if (try apply_nogit_entry(paths.store_dir, paths.canon_cwd, safety_files[ti])) is .Err(_) {}
+    let changed_files: Vec<str> = []
+    for di in del_indices {
+        touched_indices.push(di)
+        changed_files.push(target.files[di].rel.clone())
+        if (try apply_nogit_entry(paths, target.files[di])) is .Err(e) {
+            let rb_failed = rollback_nogit_indices(paths, safety_files.view_of(), touched_indices.view_of())
+            if !rb_failed.is_empty() {
+                fail ckpt_err("${e.message}; rollback incomplete for [${std.text.join(rb_failed, ", ")}] (safety snapshot: ${safety_oid})")
             }
             fail e
         }
     }
-    "${NOGIT_OID_PREFIX}${safety_id}"
+    for wi in write_indices {
+        touched_indices.push(wi)
+        changed_files.push(target.files[wi].rel.clone())
+        if (try apply_nogit_entry(paths, target.files[wi])) is .Err(e) {
+            let rb_failed = rollback_nogit_indices(paths, safety_files.view_of(), touched_indices.view_of())
+            if !rb_failed.is_empty() {
+                fail ckpt_err("${e.message}; rollback incomplete for [${std.text.join(rb_failed, ", ")}] (safety snapshot: ${safety_oid})")
+            }
+            fail e
+        }
+    }
+    changed_files.sort()
+    sanguine.core.RestoreResult { safety_oid, files: move changed_files }
 }

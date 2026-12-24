@@ -107,11 +107,22 @@ pub fn SanguineConfig.parse_toml(src: str) -> SanguineConfig fails { ConfigError
         }
     }
     if doc.get_table("compaction") is .Some(ct) {
-        if ct.get_int("tier0_pct") is .Some(v) && v > 0 {
-            cfg.compaction.tier0_pct = v.to_u64()
+        if ct.get("tier0_pct") is .Some(t0_val) {
+            if t0_val is .Int(v) && v > 0 && v <= 100 {
+                cfg.compaction.tier0_pct = v.to_u64()
+            } else {
+                fail ConfigError { message: "compaction.tier0_pct must be an integer in 1..=100" }
+            }
         }
-        if ct.get_int("tier1_pct") is .Some(v) && v > 0 {
-            cfg.compaction.tier1_pct = v.to_u64()
+        if ct.get("tier1_pct") is .Some(t1_val) {
+            if t1_val is .Int(v) && v > 0 && v <= 100 {
+                cfg.compaction.tier1_pct = v.to_u64()
+            } else {
+                fail ConfigError { message: "compaction.tier1_pct must be an integer in 1..=100" }
+            }
+        }
+        if cfg.compaction.tier0_pct > cfg.compaction.tier1_pct {
+            fail ConfigError { message: "compaction.tier0_pct (${cfg.compaction.tier0_pct}) must be <= compaction.tier1_pct (${cfg.compaction.tier1_pct})" }
         }
     }
     if doc.get_table("interop") is .Some(it) {

@@ -11,11 +11,8 @@ priv layer RewindStubCheckpoints(
     st: std.sync.Shared<std.sync.Mutex<RewindStubCkptState>>,
 ): sanguine.core.CheckpointStore {
     fn snapshot_before_mutation(
-        _session_id: str,
-        _cwd: str,
-        _tool_name: str,
-        _args_json: str,
-        _note: str,
+        _req: sanguine.core.SnapshotRequest,
+        _cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { sanguine.core.CheckpointError } {
         .Some("oid-auto")
     }
@@ -24,15 +21,15 @@ priv layer RewindStubCheckpoints(
         std.sync.Shared.with_mutex(st) { s => s.diff_text.clone() }
     }
 
-    fn restore_with_rollback(cwd: str, oid: str) -> str fails { sanguine.core.CheckpointError } {
-        let should_fail = std.sync.Shared.with_mutex(st) { mut s =>
+    fn restore_with_rollback(cwd: str, oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        let (should_fail, files) = std.sync.Shared.with_mutex(st) { mut s =>
             s.restore_calls.push((cwd.clone(), oid.clone()))
-            s.fail_restore
+            (s.fail_restore, extract_diff_paths(s.diff_text))
         }
         if should_fail {
             fail sanguine.core.CheckpointError { message: "disk full while restoring" }
         }
-        "safe1"
+        sanguine.core.RestoreResult { safety_oid: "safe1", files }
     }
 
     fn rollback_to_safety(cwd: str, safety_oid: str) fails { sanguine.core.CheckpointError } {
@@ -159,10 +156,11 @@ test "slash /rewind opens Rewind overlay with checkpoints Up/Down requests diff 
     assert st.rewind_picker_idx == 1u64
     assert out_down == .PreviewRewind { entry_id: "00000003", oid: "bbbb2222" }
 
-    // Up moves back to first row
+    // Up moves back to first row; RewindDiffLoaded unlocks 1/2/3/Enter
     let out_up = handle_terminal_event(mut st, .Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert st.rewind_picker_idx == 0u64
     assert out_up == .PreviewRewind { entry_id: "00000005", oid: "aaaa1111" }
+    let _ = handle_msg(mut st, .RewindDiffLoaded { oid: "aaaa1111", diff: "--- a/x\n+++ b/x\n" })
 
     // Key '1' picks ConversationOnly
     let out_1 = handle_terminal_event(mut st, .Key { code: '1', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
@@ -174,12 +172,15 @@ test "slash /rewind opens Rewind overlay with checkpoints Up/Down requests diff 
     let out_node = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert st.overlay == .Rewind && st.rewind_picker_idx == 1u64
     assert out_node == .PreviewRewind { entry_id: "00000003", oid: "bbbb2222" }
+    let _ = handle_msg(mut st, .RewindDiffLoaded { oid: "bbbb2222", diff: "--- a/y\n+++ b/y\n" })
     let out_2 = handle_terminal_event(mut st, .Key { code: '2', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert out_2 == .ConfirmRewind { entry_id: "00000003", oid: "bbbb2222", scope: .FilesOnly, saved_prompt: "" }
 
     // Key '3' picks Both
     st.overlay = .Rewind
     st.rewind_picker_idx = 0u64
+    st.rewind_diff_oid = "aaaa1111"
+    st.rewind_diff_loaded = true
     let out_3 = handle_terminal_event(mut st, .Key { code: '3', mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert out_3 == .ConfirmRewind { entry_id: "00000005", oid: "aaaa1111", scope: .Both, saved_prompt: "" }
 }

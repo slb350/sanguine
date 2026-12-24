@@ -269,11 +269,12 @@ priv fn run_model_step(
     )
     match outcome {
         .Cancelled => return .Cancelled
-        .Failed { message, transport_err } => {
-            let overflow = match transport_err {
+        .Failed { message, transport_err, sse_error_code } => {
+            let http_ov = match transport_err {
                 .Some(te) => sanguine.llm.is_context_overflow(te)
                 .None => false
             }
+            let overflow = http_ov || sanguine.llm.is_context_overflow_error(sse_error_code ?? "", message)
             return .Failed { message: redact_secret(message, sess.api_key), overflow }
         }
         .Completed => {}

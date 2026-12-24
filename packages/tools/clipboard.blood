@@ -86,12 +86,12 @@ pub layer MacOsClipboardImage(tmp_dir: str): sanguine.core.ClipboardImage needs 
         if status != "OK" {
             return .Error { message: "unexpected clipboard reader output: $status" }
         }
-        if (try std.sys.Fs.lstat(tmp_path)) is .Ok(st) && st.len > MAX_IMAGE_BYTES {
-            return .Error { message: "clipboard image exceeds 10 MiB limit (${st.len} bytes)" }
-        }
-        let data = match (try std.sys.Fs.read(tmp_path)) {
+        let data = match (try std.sys.Fs.read_regular_bounded(tmp_path, MAX_IMAGE_BYTES + 1u64)) {
             .Ok(b) => move b
             .Err(e) => return .Error { message: "failed to read clipboard temp image: ${std.text.show(e.kind)}" }
+        }
+        if data.len() > MAX_IMAGE_BYTES {
+            return .Error { message: "clipboard image exceeds 10 MiB limit (${data.len()} bytes)" }
         }
         validate_and_store_clipboard_image(session_id, data.view_of())
     }

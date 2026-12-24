@@ -8,6 +8,19 @@ priv fn session_decision_target(sess: AgentSession) -> sanguine.compaction.Decis
     }
 }
 
+priv fn emit_budget_reset(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget: ContextBudget) {
+    emit(out_events, .BudgetUpdate {
+        budget: sanguine.core.ContextBudgetSnapshot {
+            n_ctx: budget.n_ctx,
+            system_tokens: budget.system_tokens,
+            tools_tokens: budget.tools_tokens,
+            history_tokens: budget.history_tokens,
+            image_tokens: budget.image_tokens,
+        },
+        replace_total: true,
+    })
+}
+
 priv fn emit_budget(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget: ContextBudget) {
     emit(out_events, .BudgetUpdate {
         budget: sanguine.core.ContextBudgetSnapshot {
@@ -17,6 +30,7 @@ priv fn emit_budget(out_events: std.sync.Sink<sanguine.core.AgentEvent>, budget:
             history_tokens: budget.history_tokens,
             image_tokens: budget.image_tokens,
         },
+        replace_total: false,
     })
 }
 
@@ -24,12 +38,29 @@ priv fn brake_target_tokens(cur_tokens: u64, n_ctx: u64) -> u64 {
     cur_tokens + std.num.max<u64>(1u64, (n_ctx * 10u64) / 100u64)
 }
 
-priv fn redact_compact_error(message: str, sess: AgentSession) -> str {
-    let clean = redact_secret(message, sess.api_key)
-    if sess.decision_model is .Some(dm) {
-        clean = redact_secret(clean, dm.api_key)
+priv fn redact_compact_error(message: str, api_key: str, decision_key: str) -> str {
+    let clean = redact_secret(message, api_key)
+    if !decision_key.is_empty() {
+        clean = redact_secret(clean, decision_key)
     }
     clean
+}
+
+priv fn decision_api_key(sess: AgentSession) -> str {
+    match sess.decision_model {
+        .Some(dm) => dm.api_key.clone()
+        .None => ""
+    }
+}
+
+priv fn drain_compact_signals(
+    mut sess: AgentSession,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock } {
+    let asked = sess.apply_signals(sanguine.core.HookBus.drain_signals(), sanguine.core.wall_ms())
+    if asked.saved {
+        persist_and_sync_tree(mut sess, out_events)
+    }
 }
 
 /// Appends a `CompactionCheckpoint`, freezes a fresh `PromptPrefix` (including `recall_session`),
@@ -60,7 +91,7 @@ priv fn apply_tier2_checkpoint(
 
     let (_, new_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
     sess.last_budget = new_budget
-    emit_budget(out_events, new_budget)
+    emit_budget_reset(out_events, new_budget)
 
     let note = "Tier 2 compacted up to ${compacted_up_to_id}: ${tokens_before} -> ${new_budget.total_tokens} tok"
     sess.last_compaction_note = note.clone()
@@ -69,6 +100,39 @@ priv fn apply_tier2_checkpoint(
     let post_payload = "{\"compacted_up_to_id\":${std.json.encode(compacted_up_to_id)},\"tokens_before\":${tokens_before},\"tokens_after\":${new_budget.total_tokens}}"
     let _ = sanguine.core.HookBus.fire(.PostCompact, post_payload, .Some(cancel))
     new_budget
+}
+
+priv fn record_tier0_applied(
+    mut sess: AgentSession,
+    move masks: Vec<sanguine.core.MaskedPart>,
+    edited_from_id: str,
+    tokens_freed: u64,
+    tokens_before: u64,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> (Vec<sanguine.core.SessionEntry>, sanguine.llm.ChatRequest, ContextBudget) needs {
+    sanguine.core.HookBus,
+    std.sys.Fs,
+    std.sys.Clock,
+} {
+    let items_masked = masks.len()
+    let ts = sanguine.core.wall_ms()
+    append_entry(mut sess, ts, .ObservationMask {
+        masks: move masks,
+        edited_from_id: edited_from_id.clone(),
+        tokens_freed,
+    })
+    persist_and_sync_tree(mut sess, out_events)
+    let br = sess.active_branch()
+    let (req, bud) = build_request(br.view_of(), sess.model_spec.n_ctx)
+    sess.last_budget = bud
+    emit_budget_reset(out_events, bud)
+    let note = "Tier 0 masked ${items_masked} outputs (~${tokens_freed} tok freed)"
+    sess.last_compaction_note = note.clone()
+    emit(out_events, .StatusNotice { text: note })
+    let post_payload = "{\"tier\":0,\"items_masked\":${items_masked},\"tokens_before\":${tokens_before},\"tokens_after\":${bud.total_tokens}}"
+    let _ = sanguine.core.HookBus.fire(.PostCompact, post_payload, .Some(cancel))
+    (move br, move req, bud)
 }
 
 @derive(Copy)
@@ -103,59 +167,57 @@ priv fn maybe_auto_compact(
     if sess.compact_again_at > 0u64 && cur_tokens < sess.compact_again_at {
         return .Unchanged
     }
-    let tier1_threshold = (n_ctx * sess.compaction.tier1_pct) / 100u64
-    if sess.decision_model_error is .Some(err_msg) && cur_tokens >= tier1_threshold {
-        sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
-        emit(out_events, .StatusNotice { text: "auto-compaction skipped (${err_msg})" })
+    let entry_pct = if in_tool_loop { sess.compaction.tier1_pct } else { sess.compaction.tier0_pct }
+    if (cur_tokens * 100u64) / n_ctx < entry_pct {
         return .Unchanged
     }
 
+    let tier1_threshold = (n_ctx * sess.compaction.tier1_pct) / 100u64
     let tier0_ran = false
+    let latest_tokens = cur_tokens
     let session_id = sess.id.clone()
     let compaction_cfg = sess.compaction
     let session_target = session_decision_target(sess)
     let decision_target = sess.decision_model.clone()
+    let decision_err = sess.decision_model_error.clone()
+    let api_key = sess.api_key.clone()
+    let dm_key = decision_api_key(sess)
     let initial_branch = sess.active_branch()
     let (initial_req, initial_bud) = build_request(initial_branch.view_of(), n_ctx)
-    let outcome = sanguine.compaction.run_auto_compaction(
+    latest_tokens = initial_bud.total_tokens
+
+    let outcome = sanguine.compaction.run_auto_compaction_with_notice(
         session_id,
         compaction_cfg,
         in_tool_loop,
         session_target,
         decision_target,
+        decision_err,
         move initial_branch,
         move initial_req,
         initial_bud.total_tokens,
         { masks, edited_from_id, tokens_freed =>
             tier0_ran = true
-            let ts = sanguine.core.wall_ms()
-            append_entry(mut sess, ts, .ObservationMask {
-                masks: masks.clone(),
-                edited_from_id: edited_from_id.clone(),
+            let (br, req, bud) = record_tier0_applied(
+                mut sess,
+                move masks.clone(),
+                edited_from_id.clone(),
                 tokens_freed,
-            })
-            persist_and_sync_tree(mut sess, out_events)
-            let br = sess.active_branch()
-            let (req, bud) = build_request(br.view_of(), n_ctx)
+                latest_tokens,
+                out_events,
+                cancel,
+            )
+            latest_tokens = bud.total_tokens
             (move br, move req, bud.total_tokens)
         },
+        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
         cancel,
     )
 
     match move outcome {
         .NotNeeded => if tier0_ran { .Compacted } else { .Unchanged }
         .Cancelled => .Cancelled
-        .Tier0Applied { tokens_freed, items_masked } => {
-            let (_, new_budget) = build_request(sess.active_branch().view_of(), n_ctx)
-            sess.last_budget = new_budget
-            emit_budget(out_events, new_budget)
-            let note = "Tier 0 masked ${items_masked} outputs (~${tokens_freed} tok freed)"
-            sess.last_compaction_note = note.clone()
-            emit(out_events, .StatusNotice { text: note })
-            let post_payload = "{\"tier\":0,\"items_masked\":${items_masked},\"tokens_before\":${cur_tokens},\"tokens_after\":${new_budget.total_tokens}}"
-            let _ = sanguine.core.HookBus.fire(.PostCompact, post_payload, .Some(cancel))
-            .Compacted
-        }
+        .Tier0Applied { .. } => .Compacted
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let new_budget = apply_tier2_checkpoint(
                 mut sess,
@@ -177,19 +239,21 @@ priv fn maybe_auto_compact(
             .Compacted
         }
         .Vetoed { reason } => {
-            sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
+            sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
             emit(out_events, .StatusNotice { text: "auto-compaction vetoed by hook: ${reason}" })
             if tier0_ran { .Compacted } else { .Unchanged }
         }
         .Failed { message } => {
-            sess.compact_again_at = brake_target_tokens(cur_tokens, n_ctx)
-            emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, sess)}); continuing" })
+            sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
+            emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, api_key, dm_key)}); continuing" })
             if tier0_ran { .Compacted } else { .Unchanged }
         }
     }
 }
 
-/// Runs one overflow-recovery Tier 1/2 compaction ignoring `compact_again_at`.
+/// Runs one overflow-recovery compaction ignoring `compact_again_at`. Tries zero-LLM Tier 0 first
+/// (which works even when `decision_model` has a config error), then runs Tier 1/2 using the
+/// compact standalone transcript.
 priv fn try_overflow_compaction(
     mut sess: AgentSession,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
@@ -204,13 +268,35 @@ priv fn try_overflow_compaction(
     std.sys.Random,
     std.tasks.Tasks,
 } {
-    if sess.decision_model_error is .Some(_) {
-        return false
-    }
     emit(out_events, .StatusNotice { text: "provider reported context overflow; compacting once and retrying..." })
+    let n_ctx = sess.model_spec.n_ctx
     let branch = sess.active_branch()
-    let (req, budget) = build_request(branch.view_of(), sess.model_spec.n_ctx)
-    match sanguine.compaction.run_manual_compaction(
+    let (req, budget) = build_request(branch.view_of(), n_ctx)
+    let tier0_freed_any = false
+    match sanguine.compaction.run_tier0_mask(sess.id, branch.view_of(), n_ctx) {
+        .Masked { masks, edited_from_id, tokens_freed } => {
+            tier0_freed_any = true
+            let (b2, r2, bud2) = record_tier0_applied(
+                mut sess,
+                move masks,
+                edited_from_id,
+                tokens_freed,
+                budget.total_tokens,
+                out_events,
+                cancel,
+            )
+            branch = move b2
+            req = move r2
+            budget = bud2
+        }
+        .NoOp => {}
+    }
+    if sess.decision_model_error is .Some(_) {
+        return tier0_freed_any
+    }
+    let api_key = sess.api_key.clone()
+    let dm_key = decision_api_key(sess)
+    match sanguine.compaction.run_manual_compaction_with_notice(
         sess.id,
         "overflow",
         branch.view_of(),
@@ -220,6 +306,7 @@ priv fn try_overflow_compaction(
         budget.total_tokens,
         "",
         cancel,
+        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
     ) {
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let _ = apply_tier2_checkpoint(
@@ -234,7 +321,7 @@ priv fn try_overflow_compaction(
             sess.compact_again_at = 0u64
             true
         }
-        _ => false
+        _ => tier0_freed_any
     }
 }
 
@@ -261,7 +348,9 @@ pub fn compact_session_now(
     let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms())
     let branch = sess.active_branch()
     let (req, budget) = build_request(branch.view_of(), sess.model_spec.n_ctx)
-    match sanguine.compaction.run_manual_compaction(
+    let api_key = sess.api_key.clone()
+    let dm_key = decision_api_key(sess)
+    let out = match sanguine.compaction.run_manual_compaction_with_notice(
         sess.id,
         "manual",
         branch.view_of(),
@@ -271,6 +360,7 @@ pub fn compact_session_now(
         budget.total_tokens,
         instructions,
         cancel,
+        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
     ) {
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let _ = apply_tier2_checkpoint(
@@ -283,19 +373,21 @@ pub fn compact_session_now(
                 cancel,
             )
             sess.compact_again_at = 0u64
-            .Completed
+            TurnOutcome.Completed
         }
         .Vetoed { reason } => {
             let msg = "compaction vetoed by hook: ${reason}"
             emit(out_events, .StatusNotice { text: msg.clone() })
-            .Failed { message: msg }
+            TurnOutcome.Failed { message: msg }
         }
-        .Cancelled => .Cancelled
+        .Cancelled => TurnOutcome.Cancelled
         .Failed { message } => {
-            let clean = redact_compact_error(message, sess)
+            let clean = redact_compact_error(message, api_key, dm_key)
             emit(out_events, .StatusNotice { text: "compaction failed: ${clean}" })
-            .Failed { message: clean }
+            TurnOutcome.Failed { message: clean }
         }
-        .NotNeeded | .Tier0Applied { .. } => .Completed
+        .NotNeeded | .Tier0Applied { .. } => TurnOutcome.Completed
     }
+    drain_compact_signals(mut sess, out_events)
+    out
 }

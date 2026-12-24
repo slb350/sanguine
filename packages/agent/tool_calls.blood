@@ -82,7 +82,8 @@ priv fn run_recall_session_tool(
     let query = (try { cur.field("query")?.as_str()? }).ok()
     let around_id = (try { cur.field("around_id")?.as_str()? }).ok()
     let limit = (try { cur.field("limit")?.as_u64()? }).ok() ?? 8u64
-    let text = sanguine.compaction.recall_branch(branch_snapshot, query, around_id, limit)
+    let offset = (try { cur.field("offset")?.as_u64()? }).ok() ?? 0u64
+    let text = sanguine.compaction.recall_branch_paged(branch_snapshot, query, around_id, limit, offset)
     sanguine.core.ToolOutput {
         blocks: [.Text { text }],
         is_error: false,
@@ -178,11 +179,13 @@ priv fn ensure_turn_checkpoint(
     tool_name: str,
     args_json: str,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
 ) needs {
     sanguine.core.ToolRunner,
     sanguine.core.CheckpointStore,
     std.sys.Fs,
     std.sys.Clock,
+    std.tasks.Tasks,
 } {
     if tool_name == RECALL_TOOL || !sanguine.core.ToolRunner.is_mutating(tool_name) {
         return
@@ -191,11 +194,15 @@ priv fn ensure_turn_checkpoint(
         return
     }
     match (try sanguine.core.CheckpointStore.snapshot_before_mutation(
-        sess.id,
-        sess.cwd,
-        tool_name,
-        args_json,
-        ckpt.note,
+        sanguine.core.SnapshotRequest {
+            session_id: sess.id.clone(),
+            cwd: sess.cwd.clone(),
+            turn_key: ckpt.before_id.clone(),
+            tool_name: tool_name.clone(),
+            args_json: args_json.clone(),
+            note: ckpt.note.clone(),
+        },
+        .Some(cancel),
     )) {
         .Ok(.Some(oid)) => {
             if !ckpt.recorded {
@@ -211,10 +218,16 @@ priv fn ensure_turn_checkpoint(
         }
         .Ok(.None) => {}
         .Err(e) => {
-            ckpt.recorded = true
-            emit(out_events, .StatusNotice {
-                text: "checkpoint skipped (${e.message}); running ${tool_name} without checkpoint",
-            })
+            // Do not suppress subsequent in-workspace non-git backups if a single target resolved outside cwd,
+            // or if the snapshot failed only because cancellation fired.
+            if !cancel.is_cancelled() && !e.message.contains("outside workspace") {
+                ckpt.recorded = true
+            }
+            if !cancel.is_cancelled() {
+                emit(out_events, .StatusNotice {
+                    text: "checkpoint skipped (${e.message}); running ${tool_name} without checkpoint",
+                })
+            }
         }
     }
 }
@@ -240,12 +253,16 @@ priv fn run_prepared_tool_call(
     std.tasks.Tasks,
 } {
     follow_live_mode(mut sess, live_mode)
+    let bash_cmd = if req.name == "bash" { extract_bash_command(req.args_json) } else { "" }
+    let verified_script: Option<ApprovedScript> = if !bash_cmd.is_empty() && sess.mode == .Manual {
+        snapshot_simple_script(sess.cwd, bash_cmd)
+    } else {
+        .None
+    }
     if needs_manual_approval(sess, req) {
-        let bash_cmd = if req.name == "bash" { extract_bash_command(req.args_json) } else { "" }
-        let pre_script: Option<ApprovedScript> = if !bash_cmd.is_empty() { snapshot_simple_script(sess.cwd, bash_cmd) } else { .None }
         match sanguine.core.ApprovalGate.check(req.name, req.args_json) {
             .AllowOnce => {
-                if pre_script is .Some(expected) && snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected) {
+                if verified_script is .Some(expected) && snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected.clone()) {
                     return refuse_call(
                         req,
                         "script changed during approval prompt",
@@ -257,7 +274,7 @@ priv fn run_prepared_tool_call(
             .AllowSession => {
                 if req.name == "bash" {
                     if !bash_cmd.is_empty() {
-                        if pre_script is .Some(expected) {
+                        if verified_script is .Some(expected) {
                             if snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected.clone()) {
                                 return refuse_call(
                                     req,
@@ -281,7 +298,19 @@ priv fn run_prepared_tool_call(
     if cancel.is_cancelled() {
         return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
     }
-    ensure_turn_checkpoint(mut sess, mut ckpt, req.name, req.args_json, out_events)
+    ensure_turn_checkpoint(mut sess, mut ckpt, req.name, req.args_json, out_events, cancel)
+    // Recheck cancellation and approved bash script hash after checkpointing (lock/git can take seconds).
+    if cancel.is_cancelled() {
+        return refuse_call(req, "cancelled", CANCELLED_CALL, out_events)
+    }
+    if verified_script is .Some(expected) && snapshot_simple_script(sess.cwd, bash_cmd) != .Some(expected.clone()) {
+        return refuse_call(
+            req,
+            "script changed during checkpoint snapshot",
+            "bash refused: script changed while checkpoint snapshot ran",
+            out_events,
+        )
+    }
     let tool_out = if req.name == RECALL_TOOL {
         let snap = sess.active_branch()
         run_recall_session_tool(snap.view_of(), req.args_json)
@@ -394,7 +423,8 @@ priv fn run_parallel_wave(
     if !runnable.is_empty() {
         // Any parallel-safe mutating call (e.g. MCP tool) triggers the turn checkpoint before the wave launches.
         for item in runnable {
-            ensure_turn_checkpoint(mut sess, mut ckpt, item.1.name, item.1.args_json, out_events)
+            if cancel.is_cancelled() { break }
+            ensure_turn_checkpoint(mut sess, mut ckpt, item.1.name, item.1.args_json, out_events, cancel)
         }
         let total_run = runnable.len()
         let worker_count = std.num.min<u64>(MAX_PARALLEL_TOOL_CALLS, total_run)

@@ -185,4 +185,15 @@ test "classify_retry unwraps Gemini streaming array errors, fails fast on daily/
     assert sanguine.llm.is_retryable_sse_error("503", "backend unavailable")
     assert !sanguine.llm.is_retryable_sse_error("api_error", "insufficient_quota on account")
     assert sanguine.llm.is_retryable_sse_error("rate_limit_exceeded", "slow down")
+
+    // I9: SSE context_length_exceeded is classified as context overflow
+    assert sanguine.llm.is_context_overflow_error("context_length_exceeded", "context limit hit")
+    assert sanguine.llm.is_context_overflow_error("", "Your input exceeds the context window of this model")
+    assert !sanguine.llm.is_context_overflow_error("rate_limit_error", "slow down")
+
+    // M5: compaction config rejects invalid percentages (>100 or tier0_pct > tier1_pct)
+    assert (try sanguine.llm.SanguineConfig.parse_toml("[compaction]\ntier0_pct = 120\n")) is .Err(_)
+    assert (try sanguine.llm.SanguineConfig.parse_toml("[compaction]\ntier1_pct = 101\n")) is .Err(_)
+    assert (try sanguine.llm.SanguineConfig.parse_toml("[compaction]\ntier0_pct = 80\ntier1_pct = 60\n")) is .Err(_)
+    assert (try sanguine.llm.SanguineConfig.parse_toml("[compaction]\ntier0_pct = 55\ntier1_pct = 75\n")) is .Ok(_)
 }

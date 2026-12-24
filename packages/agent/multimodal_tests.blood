@@ -1,0 +1,49 @@
+namespace sanguine.agent.tests
+
+test "run_turn_live_blocks persists multimodal user message and hydrates image into provider request" {
+    let reg = sanguine.llm.ModelRegistry.with_builtins()
+    let (anth_spec, anth_lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
+    let (oai_spec, oai_lvl) = reg.resolve("zai/glm-5.4:high")?
+    let (resp_spec, resp_lvl) = reg.resolve("openai/gpt-6-astra:high")?
+    let anth_ok = bytes_of("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\nevent: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\nevent: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
+    let oai_ok = bytes_of("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let resp_ok = bytes_of("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [anth_ok] },
+        sanguine.llm.StubResponse { chunks: [oai_ok] },
+        sanguine.llm.StubResponse { chunks: [resp_ok] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop,
+        MockTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let png: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x0du8, 0x0au8, 0x1au8, 0x0au8]
+        let aid = sanguine.core.ArtifactStore.put_bytes("s_mm", "png", png.view_of())?
+        let img = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: aid, width: 1u32, height: 1u32 }
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let lm = std.sync.Shared.new_atomic<u8>(0u8)
+        defer std.sync.Shared.release_atomic(move lm)
+
+        for pair in [(anth_spec, anth_lvl), (oai_spec, oai_lvl), (resp_spec, resp_lvl)] {
+            let sess = sanguine.agent.AgentSession.new("s_mm", "/w", "/sessions/s_mm.jsonl", pair.0.clone(), pair.1, .Auto, "k")
+            let blocks: Vec<sanguine.core.ContentBlock> = [.Text { text: "see pic" }, img.clone()]
+            assert sanguine.agent.run_turn_live_blocks(mut sess, move blocks, inbox, ev_sink, cs.token(), lm) == .Completed
+            assert sess.active_branch().any({ e => e.kind is .Message { msg } && msg.role == .User && msg.blocks.len() == 2u64 })
+        }
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.clone() }
+        assert reqs.len() == 3u64
+        for r in reqs {
+            assert r.body.contains("iVBORw0KGgo=") && r.body.contains("see pic")
+        }
+    }
+}

@@ -105,7 +105,7 @@ pub enum AgentEvent {
     ToolOutputDelta { id: str, chunk: str }
     ToolCallEnd { id: str, name: str, is_error: bool, diff_preview: Option<str> }
     TurnUsage { usage: TokenUsage }
-    BudgetUpdate { budget: ContextBudgetSnapshot }
+    BudgetUpdate { budget: ContextBudgetSnapshot, replace_total: bool = false }
     TreeUpdate { rows: Vec<TreeRowSnapshot> }
     TurnDone { reason: StopReason }
     /// A prompt the user queued that a cancelled turn didn't get to.

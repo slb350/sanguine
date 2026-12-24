@@ -3,9 +3,11 @@ namespace sanguine.compaction
 priv const RECALL_MAX_BYTES: u64 = 32_768
 priv const RECALL_DEFAULT_LIMIT: u64 = 8
 priv const RECALL_MAX_LIMIT: u64 = 50
-priv const RECALL_PART_CAP: u64 = 2_048
+priv const RECALL_EXCERPT_BYTES: u64 = 2_048
 
-priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
+/// Renders an entry's full recallable text (never truncating text or tool arguments before search,
+/// while omitting encrypted thinking and raw base64 payloads).
+priv fn format_recall_entry_full(e: sanguine.core.SessionEntry) -> Option<str> {
     match e.kind {
         .Message { msg } => {
             let role = match msg.role {
@@ -21,16 +23,11 @@ priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
                 match b {
                     .Text { text } => if !text.trim().is_empty() {
                         any = true
-                        if text.len() > RECALL_PART_CAP {
-                            let cut = text.floor_char_boundary(RECALL_PART_CAP)
-                            out.push_str("${text[0..cut]}...[truncated]\n")
-                        } else {
-                            out.push_str("${text}\n")
-                        }
+                        out.push_str("${text}\n")
                     }
                     .ToolUse { id, name, args_json } => {
                         any = true
-                        out.push_str("  tool_use(${id}) ${name}: ${single_line_preview(args_json, 320u64)}\n")
+                        out.push_str("  tool_use(${id}) ${name}: ${args_json}\n")
                     }
                     .ToolResult { tool_use_id, content, is_error } => {
                         any = true
@@ -38,16 +35,9 @@ priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
                         out.push_str("  tool_result(${tool_use_id}, ${tag}): ")
                         for p in content {
                             match p {
-                                .Text { text } => {
-                                    if text.len() > RECALL_PART_CAP {
-                                        let cut = text.floor_char_boundary(RECALL_PART_CAP)
-                                        out.push_str("${text[0..cut]}...[truncated]")
-                                    } else {
-                                        out.push_str(text)
-                                    }
-                                }
+                                .Text { text } => out.push_str(text)
                                 .ArtifactRef { artifact_id, preview, byte_len } => {
-                                    out.push_str("[artifact:${artifact_id} ${byte_len}B] ${single_line_preview(preview, 200u64)}")
+                                    out.push_str("[artifact:${artifact_id} ${byte_len}B] ${preview}")
                                 }
                                 .Image { media_type, artifact_id, width, height } => {
                                     out.push_str("[image ${width}x${height} ${media_type.mime()} -> artifact:${artifact_id}]")
@@ -63,7 +53,7 @@ priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
                     }
                     .ArtifactRef { artifact_id, preview, byte_len } => {
                         any = true
-                        out.push_str("  [artifact:${artifact_id} ${byte_len}B] ${single_line_preview(preview, 200u64)}\n")
+                        out.push_str("  [artifact:${artifact_id} ${byte_len}B] ${preview}\n")
                     }
                     // Never replay encrypted thinking or provider reasoning blobs during recall.
                     .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => {}
@@ -79,6 +69,43 @@ priv fn format_recall_entry(e: sanguine.core.SessionEntry) -> Option<str> {
     }
 }
 
+priv fn find_ascii_ci_pos(haystack: str, needle_lower: str) -> Option<u64> {
+    if needle_lower.is_empty() || needle_lower.len() > haystack.len() {
+        return .None
+    }
+    let low = std.text.ascii_lower_str(haystack)
+    let limit = low.len() - needle_lower.len() + 1u64
+    let first = needle_lower.byte(0u64)
+    let i: u64 = 0u64
+    while i < limit {
+        if low.byte(i) == first {
+            let matched = for j in 1u64..needle_lower.len() {
+                if low.byte(i + j) != needle_lower.byte(j) { break false }
+            } else { true }
+            if matched { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn excerpt_around_match(entry_id: str, full: str, match_pos: u64, needle_len: u64) -> str {
+    if full.len() <= RECALL_EXCERPT_BYTES {
+        return full.clone()
+    }
+    let half = RECALL_EXCERPT_BYTES / 2u64
+    let raw_lo = if match_pos > half { match_pos - half } else { 0u64 }
+    let lo = full.floor_char_boundary(raw_lo)
+    let raw_hi = std.num.min<u64>(full.len(), lo + std.num.max<u64>(RECALL_EXCERPT_BYTES, needle_len + 128u64))
+    let hi = full.floor_char_boundary(raw_hi)
+    let slice = full[lo..hi]
+    if lo == 0u64 {
+        "${slice}\n...[truncated at byte ${hi}/${full.len()}; call recall_session with around_id=\"${entry_id}\", limit=1, offset=${hi}]\n"
+    } else {
+        "[${entry_id}] ...[excerpt bytes ${lo}..${hi}/${full.len()}; call around_id=\"${entry_id}\", limit=1, offset=${hi} for more]\n${slice}\n"
+    }
+}
+
 priv fn cap_recall_output(mut acc: std.bytes.Bytes, piece: str) -> bool {
     if acc.len() >= RECALL_MAX_BYTES {
         return false
@@ -90,19 +117,20 @@ priv fn cap_recall_output(mut acc: std.bytes.Bytes, piece: str) -> bool {
     } else {
         let cut = piece.floor_char_boundary(rem)
         acc.push_str(piece[0..cut])
-        acc.push_str("\n...[recall output capped at 32 KiB]\n")
+        acc.push_str("\n...[recall output capped at 32 KiB; pass around_id & offset to page]\n")
         false
     }
 }
 
-/// Pure lossless search and expansion over the active branch's raw `.jsonl` entries (including
-/// pre-compaction turns). Supports case-insensitive substring `query` or centered window expansion
-/// around `around_id`, capped at 32 KiB and omitting encrypted thinking/base64 blobs.
-pub fn recall_branch(
+/// Lossless search and paged expansion over the active branch's raw `.jsonl` entries (including
+/// pre-compaction turns). Searches full unclipped text/args, extracts windows around deep hits,
+/// and supports byte-offset paging on `around_id`.
+pub fn recall_branch_paged(
     branch: [sanguine.core.SessionEntry],
     query: Option<str>,
     around_id: Option<str>,
     limit: u64,
+    offset: u64,
 ) -> str {
     if branch.is_empty() {
         return "recall_session: active branch is empty"
@@ -114,13 +142,29 @@ pub fn recall_branch(
         let .Some(center) = find_entry_index(branch, aid) else {
             return "recall_session: entry `${aid}` not found on active branch"
         }
+        if offset > 0u64 || cap_lim == 1u64 {
+            let .Some(full) = format_recall_entry_full(branch[center]) else {
+                return "recall_session: entry `${aid}` has no displayable content"
+            }
+            if offset >= full.len() {
+                return "recall_session: offset ${offset} is at or past end of entry `${aid}` (${full.len()} bytes)"
+            }
+            let lo = full.floor_char_boundary(offset)
+            let hi = full.floor_char_boundary(std.num.min<u64>(full.len(), lo + RECALL_MAX_BYTES))
+            let slice = full[lo..hi].clone()
+            return if hi < full.len() {
+                "${slice}\n...[bytes ${lo}..${hi}/${full.len()}; pass offset=${hi} to continue]\n"
+            } else {
+                slice
+            }
+        }
         let half = cap_lim / 2u64
         let lo = if center > half { center - half } else { 0u64 }
         let hi = std.num.min<u64>(branch.len(), lo + cap_lim)
         let acc = std.bytes.Bytes.new()
         let shown: u64 = 0
         for i in lo..hi {
-            if format_recall_entry(branch[i]) is .Some(line) {
+            if format_recall_entry_full(branch[i]) is .Some(line) {
                 shown += 1u64
                 if !cap_recall_output(mut acc, line) {
                     break
@@ -140,12 +184,13 @@ pub fn recall_branch(
         let matched: u64 = 0
         let total_matches: u64 = 0
         for e in branch {
-            if format_recall_entry(e) is .Some(formatted) {
-                if std.text.ascii_lower_str(formatted).contains(low_q) {
+            if format_recall_entry_full(e) is .Some(full) {
+                if find_ascii_ci_pos(full, low_q) is .Some(pos) {
                     total_matches += 1u64
                     if matched < cap_lim {
                         matched += 1u64
-                        if !cap_recall_output(mut acc, formatted) {
+                        let excerpt = excerpt_around_match(e.id, full, pos, low_q.len())
+                        if !cap_recall_output(mut acc, excerpt) {
                             break
                         }
                     }
@@ -180,4 +225,14 @@ pub fn recall_branch(
         return "recall_session: no messages on active branch"
     }
     acc.to_str() ?? ""
+}
+
+/// Pure lossless search and expansion over the active branch's raw `.jsonl` entries (offset 0).
+pub fn recall_branch(
+    branch: [sanguine.core.SessionEntry],
+    query: Option<str>,
+    around_id: Option<str>,
+    limit: u64,
+) -> str {
+    recall_branch_paged(branch, query, around_id, limit, 0u64)
 }

@@ -61,14 +61,14 @@ Registered tools are exposed to the LLM as `ext__<extension_name>__<tool_name>`.
 - **Hook names:** `session_start`, `turn_start`, `context_build`, `pre_request`, `post_request`, `tool_call`, `tool_result`, `pre_compact`, `post_compact`, `turn_end`, `session_end`
 - **Params:** `{"hook": "tool_call", "payload": "<json-string>"}`
   - `tool_result` payload: `{"name": "<tool>", "args": {...}, "output": "<text>", "is_error": false}`. Output is delivered before oversized spilling (so no artifact holds bytes rejected by a hook) and capped at 512 KiB when a hook subscribes so double-encoded frames stay under the 4 MiB limit.
-  - `pre_compact` payload: `{"trigger": "auto"|"manual"|"overflow", "tokens_before": 120000, "n_ctx": 128000, "instructions": "..."}`.
+  - `pre_compact` payload: `{"trigger": "auto"|"manual"|"overflow", "tokens_before": 120000, "n_ctx": 128000, "instructions": "...", "candidate_count": 12, "latest_cut_id": "0000001a"}`.
   - `post_compact` payload: `{"compacted_up_to_id": "0000001a", "tokens_before": 102000, "tokens_after": 18400}` (Tier 2) or `{"tier": 0, "items_masked": 4, "tokens_before": 78000, "tokens_after": 44000}` (Tier 0).
 - **Result:**
   - `{"action": "continue"}`
   - `{"action": "deny", "reason": "..."}` (`tool_call`, `tool_result`, `pre_request`, and `pre_compact` veto)
   - `{"action": "rewrite_args", "args_json": "{...}"}` (`tool_call` only; `args_json` is a JSON-encoded object string)
   - `{"action": "replace_output", "text": "..."}` (`tool_result` only; replaces model-visible output, clears `diff_preview`, and feeds the updated `output` into any downstream `tool_result` hooks)
-  - `{"action": "compact_hints", "pinned_items": ["..."], "guidance": "..."}` (`pre_compact` only; `pinned_items` and `guidance` are merged across subscribing extensions and injected verbatim into Tier 1 extraction and the surviving compaction briefing)
+  - `{"action": "compact_hints", "pinned_items": ["..."], "guidance": "..."}` (`pre_compact` only; aliases `"pin"` and `"hints"` are also accepted; `pinned_items` and `guidance` are merged across subscribing extensions and injected verbatim into Tier 1 extraction and the surviving compaction briefing)
 
 Only `tool_call`, `tool_result`, `pre_request`, and `pre_compact` are awaited sequentially and can deny or influence execution (`tool_call` -> `rewrite_args`, `tool_result` -> `replace_output`, `pre_compact` -> `compact_hints` / `deny`; a `fail_closed` `tool_result` deny or failure withholds raw output and `diff_preview` from the model and stores no artifact). For the other hooks the answer is ignored, and all extensions are told at once. Any other answer, or one without an `action`, counts as a failure: a `fail_closed` hook denies, a `fail_open` hook shows a toast. `session_end` hooks have 5 seconds together, whatever their `timeout_ms`.
 

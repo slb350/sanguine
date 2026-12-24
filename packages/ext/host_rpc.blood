@@ -440,7 +440,7 @@ priv fn parse_hook_reply(point: sanguine.core.HookPoint, raw: str) -> Result<san
             }
             .Ok(.Continue)
         }
-        "pin" | "hints" => {
+        "compact_hints" | "pin" | "hints" => {
             if point != .PreCompact {
                 return .Err("`$action` is only valid on `pre_compact`")
             }

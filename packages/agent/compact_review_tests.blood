@@ -1,0 +1,316 @@
+namespace sanguine.agent.tests
+
+@derive(Copy)
+priv struct AppendStateHookState {
+    pub arm_emit: bool = false
+}
+
+priv layer AppendStateOnCompactHooks(st: std.sync.Shared<std.sync.Mutex<AppendStateHookState>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(_point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        std.sync.Shared.with_mutex(st) { mut s =>
+            if !s.arm_emit {
+                []
+            } else {
+                s.arm_emit = false
+                [.AppendState { ext: "mem", state_json: "{\"compacted\":true}" }]
+            }
+        }
+    }
+}
+
+test "build_request keeps Gemini extra_content in uncompacted tail and known_digests tracks uncompacted-tail skills" {
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+        let sess = sanguine.agent.AgentSession.new("s_gem_tail", "/w", "", spec, lvl, .Auto, "")
+        let _ = sess.sync_context([], 1u64)
+        let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("old") })
+        let a1 = sess.tree.append(.Some(u1), 3u64, .Message { msg: sanguine.core.Message.assistant_text("old reply") })
+        // Uncompacted tail after a1: a skill load + Gemini tool call with extra_content
+        sess.active_leaf = .Some(a1.clone())
+        assert sess.add_loaded_skill("tail-skill", "follow tail skill", 4u64)
+        let gem_a = sess.tree.append(sess.active_leaf.clone(), 5u64, .Message {
+            msg: sanguine.core.Message {
+                role: .Assistant,
+                blocks: [
+                    .ProviderItem { provider: "google", kind: "extra_content:g1", item_json: "{\"google\":{\"thought_signature\":\"sig_tail\"}}" },
+                    .ToolUse { id: "g1", name: "read", args_json: "{}" },
+                ],
+            },
+        })
+        let gem_t = sess.tree.append(.Some(gem_a), 6u64, .Message {
+            msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "g1", content: [.Text { text: "ok" }], is_error: false }] },
+        })
+        let cp = sess.tree.append(.Some(gem_t), 7u64, .CompactionCheckpoint {
+            compacted_up_to_id: a1,
+            summary: "compacted old",
+            state_json: std.json.encode(sanguine.compaction.CompactionState {
+                extraction: sanguine.compaction.CompactionExtraction { cut_after_entry_id: "x", goal: "g" },
+            }),
+        })
+        sess.active_leaf = .Some(cp)
+
+        // I10 / Carbon C4: uncompacted tail preserves extra_content:g1
+        let (req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+        assert req.messages.any({ m => m.blocks.any({ b => b is .ProviderItem { kind: "extra_content:g1", .. } }) })
+
+        // M8: tail-skill in uncompacted tail is still known by loaded_skills()
+        assert sess.loaded_skills().contains("tail-skill")
+    }
+}
+
+test "bad decision_model still allows Tier 0, set_model/switch_branch clear brake, and compact_session_now drains extension signals" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let small = spec.clone()
+    small.n_ctx = 4_000u64
+    small.max_output_tokens = 1_024u64
+    small.supports_images = true
+    let ok_json = "{\"cut_after_entry_id\":\"x\",\"goal\":\"g\",\"constraints\":[],\"decisions\":[],\"progress\":[],\"open_questions\":[],\"active_files\":[],\"next_steps\":[],\"narrative_summary\":\"s\"}"
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("after tier0")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn(ok_json)] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let hst = std.sync.Shared.new_mutex(AppendStateHookState {})
+    defer std.sync.Shared.release_mutex(move hst)
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        AppendStateOnCompactHooks(hst),
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_t0_bad_dm", "/w", "/sessions/s_t0_bad_dm.jsonl", small.clone(), lvl, .Auto, "k")
+        sess.decision_model_error = .Some("missing credentials for decision_model `bad/model`")
+        let _ = sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), 1u64)
+        let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("old turn") })
+        let a1 = sess.tree.append(.Some(u1), 3u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c1", name: "read", args_json: "{}" }] } })
+        let t1 = sess.tree.append(.Some(a1), 4u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "c1", content: [.Text { text: std.text.repeat("Q", 14_000) }], is_error: false }] } })
+        let a1b = sess.tree.append(.Some(t1), 5u64, .Message { msg: sanguine.core.Message { role: .Assistant, blocks: [.ToolUse { id: "c2", name: "read", args_json: "{}" }] } })
+        let t2 = sess.tree.append(.Some(a1b), 6u64, .Message { msg: sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "c2", content: [.Text { text: "recent tool ok" }], is_error: false }] } })
+        let a2 = sess.tree.append(.Some(t2), 7u64, .Message { msg: sanguine.core.Message.assistant_text("done old") })
+        sess.active_leaf = .Some(a2.clone())
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        // I15: even above tier1_pct with decision_model_error set, Tier 0 MUST still mask t1!
+        assert sanguine.agent.run_turn(mut sess, "small new turn", inbox, ev_sink, cs.token()) == .Completed
+        assert sess.active_branch().any({ e => e.kind is .ObservationMask { .. } })
+
+        // I16: set_model and switch_branch reset compact_again_at
+        sess.compact_again_at = 3_900u64
+        sess.set_model(spec.clone(), lvl, "k", 10u64)
+        assert sess.compact_again_at == 0u64
+        sess.compact_again_at = 50_000u64
+        assert sess.switch_branch(a2)
+        assert sess.compact_again_at == 0u64
+
+        // Carbon M13: compact_session_now drains AppendState extension signals
+        sess.decision_model_error = .None
+        std.sync.Shared.with_mutex(hst) { mut s => s.arm_emit = true }
+        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+        assert sess.extension_states_on_branch() == [("mem", "{\"compacted\":true}")]
+    }
+}
+
+test "HTTP 200 SSE context_length_exceeded triggers single-shot overflow compaction" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("openai/gpt-6-astra:high")?
+    let sse_overflow = bytes_of("event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"Your input exceeds the context window\"}}}\n\n")
+    let extract_json = "{\"cut_after_entry_id\":\"x\",\"goal\":\"g\",\"constraints\":[],\"decisions\":[],\"progress\":[],\"open_questions\":[],\"active_files\":[],\"next_steps\":[],\"narrative_summary\":\"trimmed\"}"
+    let resp_extract = bytes_of("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":${std.json.encode(extract_json)}}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}}\n\n")
+    let resp_ok = bytes_of("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"recovered from sse overflow\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":10}}}\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [sse_overflow] },
+        sanguine.llm.StubResponse { chunks: [resp_extract] },
+        sanguine.llm.StubResponse { chunks: [resp_ok] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_sse_ov", "/w", "", spec, lvl, .Auto, "k")
+        let u1 = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text("earlier") })
+        let a1 = sess.tree.append(.Some(u1), 2u64, .Message { msg: sanguine.core.Message.assistant_text("reply") })
+        sess.active_leaf = .Some(a1)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(8)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Completed
+        let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.clone() }
+        assert reqs.len() == 3u64
+        // Extraction request (reqs[1]) must be lean standalone without tool list
+        assert !reqs[1].body.contains("\"tools\"")
+    }
+}
+
+priv layer VetoPreCompactHooks(count: std.sync.Shared<std.sync.Mutex<u64>>): sanguine.core.HookBus {
+    fn wants(point: sanguine.core.HookPoint) -> bool { point == .PreCompact }
+    fn fire(point: sanguine.core.HookPoint, _payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .PreCompact {
+            std.sync.Shared.with_mutex(count) { mut n => n += 1u64 }
+            return .Deny { reason: "hold compaction" }
+        }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "vetoed or low-gain auto-compaction engages +10% growth brake across subsequent steps" {
+    let spec = sanguine.llm.ModelSpec {
+        provider: "local",
+        id: "tiny",
+        kind: .LocalOpenAi,
+        base_url: "http://127.0.0.1:1/v1",
+        n_ctx: 4_000u64,
+        max_output_tokens: 1_024u64,
+    }
+    // 1. Vetoed PreCompact sets brake so 3 subsequent tool steps don't re-fire PreCompact
+    let veto_n = std.sync.Shared.new_mutex(0u64)
+    defer std.sync.Shared.release_mutex(move veto_n)
+    let stub_veto = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("v1", "echo", "{\"x\":1}")] },
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("v2", "echo", "{\"x\":2}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("done veto")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub_veto)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        VetoPreCompactHooks(veto_n),
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub_veto),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_veto", "/w", "", spec.clone(), .Off, .Auto, "")
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("w ", 6_400)) })
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text("ok") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Completed
+        assert (std.sync.Shared.with_mutex(veto_n) { n => n }) == 1u64
+        assert sess.compact_again_at > 0u64
+    }
+
+    // 2. Low-gain Tier 2 (huge narrative summary keeps context >= 75%) engages +10% brake
+    let bloated_summary = std.text.repeat("Z", 12_800) // ~3200 tok >= 75% of 4000
+    let low_gain_json = "{\"cut_after_entry_id\":\"\",\"goal\":\"g\",\"narrative_summary\":${std.json.encode(bloated_summary)}}"
+    let stub_lg = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_turn(low_gain_json)] },
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("lg1", "echo", "{\"x\":1}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("done low gain")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub_lg)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub_lg),
+    } {
+        let sess = sanguine.agent.AgentSession.new("s_lg", "/w", "", spec, .Off, .Auto, "")
+        let p = sess.tree.append(.None, 1u64, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("w ", 6_400)) })
+        p = sess.tree.append(.Some(p), 2u64, .Message { msg: sanguine.core.Message.assistant_text("ok") })
+        sess.active_leaf = .Some(p)
+
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn(mut sess, "go", inbox, ev_sink, cs.token()) == .Completed
+        // Only 1 extraction + 2 main model steps (NOT re-compacting before step 2!)
+        assert (std.sync.Shared.with_mutex(stub_lg) { s => s.seen_requests.len() }) == 3u64
+        assert sess.compact_again_at > 0u64
+        let saw_pause = false
+        while ev_ch.try_recv() is .Ok(ev) {
+            if ev is .StatusNotice { text } && text.contains("pausing auto-compact") {
+                saw_pause = true
+            }
+        }
+        assert saw_pause
+    }
+}
+
+test "recall_session is offered only after a compaction" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = sanguine.agent.AgentSession.new("s_offer", "/w", "", spec, lvl, .Auto, "")
+    let tools: Vec<sanguine.core.ToolSpec> = [
+        sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" },
+    ]
+    let _ = sess.sync_context(tools.view_of(), 1u64)
+    let u1 = sess.tree.append(sess.active_leaf.clone(), 2u64, .Message { msg: sanguine.core.Message.user_text("hi") })
+    let a1 = sess.tree.append(.Some(u1), 3u64, .Message { msg: sanguine.core.Message.assistant_text("hello") })
+    sess.active_leaf = .Some(a1.clone())
+
+    let (before_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert !before_req.tools.any({ t => t.name == "recall_session" })
+
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("{\"cut_after_entry_id\":${std.json.encode(a1)},\"goal\":\"g\",\"narrative_summary\":\"s\"}")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        sanguine.core.CheckpointStore.Noop,
+        MockTools,
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+    }
+    let (after_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert after_req.tools.any({ t => t.name == "recall_session" })
+
+    assert sess.select_branch(a1, 10u64)
+    let (pre_branch_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
+    assert !pre_branch_req.tools.any({ t => t.name == "recall_session" })
+}

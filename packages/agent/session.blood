@@ -10,6 +10,7 @@ pub struct AgentSession {
     pub model_spec: sanguine.llm.ModelSpec
     pub thinking: sanguine.llm.ThinkingLevel
     pub mode: sanguine.core.ExecutionMode
+    pub initial_mode: sanguine.core.ExecutionMode
     pub api_key: str
     pub agents_md: Option<str>
     pub tree: sanguine.core.SessionTree
@@ -47,6 +48,7 @@ pub fn AgentSession.new(
         model_spec: move model_spec,
         thinking,
         mode,
+        initial_mode: mode,
         api_key: api_key.clone(),
         agents_md: .None,
         tree: sanguine.core.SessionTree.new(),
@@ -75,6 +77,7 @@ pub fn AgentSession.set_model(
     s.model_spec = move spec
     s.thinking = thinking
     s.api_key = new_api_key.clone()
+    s.compact_again_at = 0u64
     let sel = s.pinned_selector()
     append_entry(mut s, ts_ms, .ModelSwitch { selector: sel })
 }
@@ -86,6 +89,18 @@ pub fn AgentSession.set_mode(mut s: AgentSession, mode: sanguine.core.ExecutionM
     }
     s.mode = mode
     append_entry(mut s, ts_ms, .ModeSwitch { mode })
+}
+
+/// Recomputes `s.mode` from `s.initial_mode` plus all `.ModeSwitch` entries on `s.active_branch()`.
+pub fn AgentSession.replay_mode_from_branch(mut s: AgentSession) -> sanguine.core.ExecutionMode {
+    let m = s.initial_mode
+    for e in s.active_branch() {
+        if e.kind is .ModeSwitch { mode } {
+            m = mode
+        }
+    }
+    s.mode = m
+    m
 }
 
 /// Entries from the root to the active leaf, oldest first.
@@ -105,6 +120,7 @@ priv fn append_entry(mut s: AgentSession, ts_ms: u64, move kind: sanguine.core.E
 pub fn AgentSession.switch_branch(mut s: AgentSession, leaf_id: str) -> bool {
     if s.tree.get_entry(leaf_id) is .Some(_) {
         s.active_leaf = .Some(leaf_id.clone())
+        s.compact_again_at = 0u64
         true
     } else {
         false

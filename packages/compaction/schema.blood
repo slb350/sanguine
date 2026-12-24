@@ -102,11 +102,17 @@ pub struct CompactionState {
     pub tokens_after: u64 = 0
 }
 
-@derive(Eq, Show)
+@derive(Eq)
 pub struct DecisionModelTarget {
     pub spec: sanguine.llm.ModelSpec
     pub thinking: sanguine.llm.ThinkingLevel
     pub api_key: str
+}
+
+impl std.Show for DecisionModelTarget {
+    fn show(x: Self, mut s: str) {
+        s.push("DecisionModelTarget { spec: ${x.spec.qualified()}, thinking: ${x.thinking.label()}, api_key: [REDACTED] }")
+    }
 }
 
 @derive(Eq, Show)
@@ -198,6 +204,27 @@ priv fn image_block_id(b: sanguine.core.ContentBlock) -> Option<str> {
 /// Collects user prompts, user-attached images, and loaded skill names that MUST survive
 /// compaction up through `cut_after_entry_id`, carrying forward everything from any prior
 /// `CompactionCheckpoint` on the branch without duplication.
+priv fn extract_load_skill_name(tool_name: str, args_json: str) -> Option<str> {
+    if tool_name == "load_skill" {
+        let cur = std.json.Cursor.new(args_json)
+        let n = (try { cur.field("name")?.as_str()? }).ok() ?? ""
+        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
+    }
+    if tool_name == "call_tool" {
+        let cur = std.json.Cursor.new(args_json)
+        let inner = (try { cur.field("name")?.as_str()? }).ok() ?? ""
+        if inner != "load_skill" { return .None }
+        let nested = match (try { cur.field("arguments")?.as_str()? }) {
+            .Ok(s) => s
+            .Err(_) => (try { std.text.from_utf8_lossy(cur.field("arguments")?.raw()?) }).ok() ?? ""
+        }
+        let ncur = std.json.Cursor.new(nested)
+        let n = (try { ncur.field("name")?.as_str()? }).ok() ?? ""
+        return if n.trim().is_empty() { .None } else { .Some(n.trim()) }
+    }
+    .None
+}
+
 pub fn collect_survival_bundle(
     branch: [sanguine.core.SessionEntry],
     cut_after_entry_id: str,
@@ -255,6 +282,7 @@ pub fn collect_survival_bundle(
         }
     }
 
+    let pending_load_skills: Map<str, str> = Map.new()
     for i in scan_start..(cut_idx + 1u64) {
         match branch[i].kind {
             .Message { msg } if msg.role == .User => {
@@ -279,6 +307,26 @@ pub fn collect_survival_bundle(
                 let joined = text_acc.to_str() ?? ""
                 if !joined.is_empty() {
                     prompts.push(joined)
+                }
+            }
+            .Message { msg } if msg.role == .Assistant => {
+                for b in msg.blocks {
+                    if b is .ToolUse { id, name, args_json } {
+                        if extract_load_skill_name(name, args_json) is .Some(sname) {
+                            pending_load_skills.insert(id.clone(), sname)
+                        }
+                    }
+                }
+            }
+            .Message { msg } if msg.role == .Tool => {
+                for b in msg.blocks {
+                    if b is .ToolResult { tool_use_id, is_error, .. } && !is_error {
+                        if pending_load_skills.get_cloned(tool_use_id) is .Some(sname) {
+                            if !skills.contains(sname) {
+                                skills.push(sname)
+                            }
+                        }
+                    }
                 }
             }
             .ContextUpdate { parts, .. } => {

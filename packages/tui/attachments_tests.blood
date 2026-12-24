@@ -24,6 +24,8 @@ test "Ctrl+V and /paste dispatch PasteImage, ImageAttached renders pending chip,
     let _ = st.input.paste("/paste")
     let out_slash = handle_terminal_event(mut st, .Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS }, b"")
     assert out_slash == .PasteImage
+    // Complete first Ctrl+V paste before testing ImageAttached
+    let _ = handle_msg(mut st, .PasteDone { block: .None, notice: "" })
 
     // 3. ImageAttached adds pending chip and renders cleanly in TestApp without audit issues
     let img = sanguine.core.ContentBlock.Image {
@@ -100,7 +102,8 @@ test "images go with a prompt queued mid-turn and come back with it on Esc" {
 
     st.stop_everything(inbox_a, jobs_a)
     assert st.input.text() == "pivot with shot"
-    assert st.pending_images == [img_steer.clone(), img_follow]
+    assert st.pending_images == [img_steer.clone()]
+    assert st.transcript.any({ it => it.role == "system" && it.body.contains("not sent: after turn shot") && it.body.contains("20x20") })
 
     // Part B: End-to-end agent turn receives queued steer image AND follow-up image in provider requests
     let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("anthropic/claude-opus-5-6:high")?

@@ -27,7 +27,13 @@ pub enum WorkerCmd {
     SwitchModel { spec: sanguine.llm.ModelSpec, thinking: sanguine.llm.ThinkingLevel }
     SwitchBranch { leaf_id: str }
     PreviewRewind { entry_id: str, oid: str }
-    ExecuteRewind { entry_id: str, oid: str, scope: sanguine.core.RewindScope, saved_prompt: str }
+    ExecuteRewind {
+        entry_id: str
+        oid: str
+        scope: sanguine.core.RewindScope
+        saved_prompt: str
+        saved_images: Vec<sanguine.core.ContentBlock> = []
+    }
     Reload
     Compact { instructions: str }
     PasteImage
@@ -52,10 +58,14 @@ pub struct WorkerCtx {
     pub waker: terminal.Waker
     pub cfg: sanguine.llm.SanguineConfig
     pub extras: InteractiveExtras
+    pub latest_preview_oid: Option<std.sync.Shared<std.sync.Mutex<str>>> = .None
 }
 
 pub fn WorkerCtx.release(move w: WorkerCtx) needs { std.sys.Process } {
-    let WorkerCtx { sess, ext, skills, mcp, jobs, live_mode, ui, .. } = move w
+    let WorkerCtx { sess, ext, skills, mcp, jobs, live_mode, ui, latest_preview_oid, .. } = move w
+    if move latest_preview_oid is .Some(lp) {
+        std.sync.Shared.release_mutex(move lp)
+    }
     std.sync.Shared.release_mutex(move sess)
     std.sync.Shared.release_mutex_with(move ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
     std.sync.Shared.release_mutex(move skills)
@@ -288,6 +298,11 @@ priv fn WorkerCtx.handle(w: WorkerCtx, ask: Ask) -> u64 needs {
     let now = esc_presses(w.jobs)
     match ask.cmd {
         .ExtCommand { .. } | .ExtWidgetEvent { .. } if ask.asked_at != now => w.notice("cancelled before it started")
+        .ExecuteRewind { saved_prompt, saved_images, .. } if ask.asked_at != now => w.tell(.RewindFailed {
+            message: "cancelled before it started",
+            restore_prompt: saved_prompt.clone(),
+            restore_images: saved_images.clone(),
+        })
         // Not a job: a job can't use `AuthResolver`, and a token refresh has to run to its end.
         .SwitchModel { spec, thinking } => w.switch_model(spec, thinking)
         .PasteImage => w.paste_clipboard_image()
@@ -331,19 +346,42 @@ priv fn WorkerCtx.carry_out(w: WorkerCtx, cmd: WorkerCmd, tok: std.tasks.CancelT
         }
         .SwitchBranch { leaf_id } => {
             let ts = sanguine.core.wall_ms()
-            let (rows, ckpts, states) = std.sync.Shared.with_mutex(w.sess) { mut s =>
+            let (rows, ckpts, states, new_mode, transcript, snap) = std.sync.Shared.with_mutex(w.sess) { mut s =>
                 let _ = s.select_branch(leaf_id, ts)
+                let nm = s.replay_mode_from_branch()
                 let _ = s.persist()
-                (sanguine.agent.build_tree_rows(s), build_checkpoint_rows(s), s.extension_states_on_branch())
+                let (_, bud) = sanguine.agent.build_request(s.active_branch().view_of(), s.model_spec.n_ctx)
+                s.last_budget = bud
+                let bsnap = sanguine.core.ContextBudgetSnapshot {
+                    n_ctx: bud.n_ctx,
+                    system_tokens: bud.system_tokens,
+                    tools_tokens: bud.tools_tokens,
+                    history_tokens: bud.history_tokens,
+                    image_tokens: bud.image_tokens,
+                }
+                (
+                    sanguine.agent.build_tree_rows(s),
+                    build_checkpoint_rows(s),
+                    s.extension_states_on_branch(),
+                    nm,
+                    build_branch_transcript(s),
+                    bsnap,
+                )
+            }
+            std.sync.Shared.with(w.live_mode) { a =>
+                std.sync.Atomic.store(a, new_mode.to_u8(), .SeqCst)
             }
             std.sync.Shared.with_mutex(w.ext) { mut h => h.replay_state(states.view_of(), .Some(tok)) }
+            w.tell(.ModeUpdated { mode: new_mode })
+            w.tell(.TranscriptReplaced { items: move transcript })
             w.tell(.AgentEv { ev: .TreeUpdate { rows } })
             w.tell(.CheckpointRows { rows: ckpts })
+            w.tell(.AgentEv { ev: .BudgetUpdate { budget: snap, replace_total: true } })
             w.notice("switched branch to $leaf_id")
         }
         .PreviewRewind { oid, .. } => w.preview_rewind(oid)
-        .ExecuteRewind { entry_id, oid, scope, saved_prompt } => {
-            w.execute_rewind(entry_id, oid, scope, saved_prompt, tok)
+        .ExecuteRewind { entry_id, oid, scope, saved_prompt, saved_images } => {
+            w.execute_rewind(entry_id, oid, scope, saved_prompt, saved_images.view_of(), tok)
         }
         .LoadSkill { name } => w.load_skill(name)
     }

@@ -29,6 +29,7 @@ pub enum UiMsg {
     /// `text` could not be sent; give it back to the user (with any attached images).
     ReturnPrompt { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     ImageAttached { block: sanguine.core.ContentBlock }
+    PasteDone { block: Option<sanguine.core.ContentBlock>, notice: str }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
     ExtWidgetUpdate { update: sanguine.ext.WidgetUpdate }
     ExtToast { ext: str, text: str }
@@ -37,11 +38,23 @@ pub enum UiMsg {
     SystemLine { text: str }
     StatusNotice { text: str }
     ModelUpdated { selector: str, n_ctx: u64, supports_images: bool = true }
+    ModeUpdated { mode: sanguine.core.ExecutionMode }
+    TranscriptReplaced { items: Vec<TranscriptItem> }
     CompactionUpdated { note: str }
     CheckpointRows { rows: Vec<CheckpointRow> }
     RewindDiffLoaded { oid: str, diff: str }
-    RewindApplied { leaf_id: str, scope: sanguine.core.RewindScope, transcript: Vec<TranscriptItem>, prompt: Option<str> }
-    RewindFailed { message: str, restore_prompt: str }
+    RewindApplied {
+        leaf_id: str
+        scope: sanguine.core.RewindScope
+        transcript: Vec<TranscriptItem>
+        prompt: Option<str>
+        prompt_images: Vec<sanguine.core.ContentBlock> = []
+    }
+    RewindFailed {
+        message: str
+        restore_prompt: str
+        restore_images: Vec<sanguine.core.ContentBlock> = []
+    }
     OpenTrustModal { hash: str, reason: str }
     ToggleFullscreen
     Quit
@@ -64,7 +77,9 @@ pub struct AppState {
     pub rewind_picker_idx: u64 = 0
     pub rewind_diff_oid: str = ""
     pub rewind_diff_text: str = ""
+    pub rewind_diff_loaded: bool = false
     pub rewind_saved_prompt: str = ""
+    pub rewind_saved_images: Vec<sanguine.core.ContentBlock> = []
     pub pending_rewind_preview: Option<(str, str)> = .None
     pub fullscreen: bool
     pub overlay: OverlayKind
@@ -98,6 +113,8 @@ pub struct AppState {
     pub pending_reload: bool = false
     pub pending_compact: Option<str> = .None
     pub pending_paste_image: bool = false
+    pub pastes_in_flight: u64 = 0
+    pub held_submit: Option<(str, bool)> = .None
     pub pending_images: Vec<sanguine.core.ContentBlock> = []
     pub model_supports_images: bool = true
     pub pending_skill_load: Option<str> = .None
@@ -355,14 +372,14 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
                 s.budget.total_tokens = total
             }
         }
-        .BudgetUpdate { budget } => {
+        .BudgetUpdate { budget, replace_total } => {
             s.budget.n_ctx = budget.n_ctx
             s.budget.system_tokens = budget.system_tokens
             s.budget.tools_tokens = budget.tools_tokens
             s.budget.history_tokens = budget.history_tokens
             s.budget.image_tokens = budget.image_tokens
             let est_total = budget.system_tokens + budget.tools_tokens + budget.history_tokens + budget.image_tokens
-            if est_total > s.budget.total_tokens || s.budget.total_tokens == 0 {
+            if replace_total || est_total > s.budget.total_tokens || s.budget.total_tokens == 0 {
                 s.budget.total_tokens = est_total
             }
         }

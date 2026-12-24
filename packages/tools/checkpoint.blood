@@ -11,14 +11,18 @@ priv const CKPT_GIT_PATH_ENV: str = "PATH=/opt/homebrew/bin:/usr/local/bin:/usr/
 
 priv struct ShadowPaths {
     pub root: str
+    pub common_dir: str
     pub shadow_dir: str
     pub lock_path: str
+    pub state_dir: str
+    pub global_excludes: str
 }
 
 priv struct NoGitPaths {
     pub canon_cwd: str
     pub store_dir: str
     pub lock_path: str
+    pub state_dir: str
 }
 
 priv fn ckpt_err(message: str) -> sanguine.core.CheckpointError {
@@ -50,7 +54,13 @@ priv fn remove_best_effort(path: str) needs { std.sys.Fs } {
     if (try std.sys.Fs.remove(path)) is .Err(_) {}
 }
 
-priv fn acquire_ckpt_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } fails { sanguine.core.CheckpointError } {
+priv fn acquire_ckpt_lock(
+    lock_path: str,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
+    if cancel is .Some(tok) && tok.is_cancelled() {
+        fail ckpt_err("checkpoint cancelled")
+    }
     if (try std.path.parent(lock_path)) is .Ok(parent) && !parent.is_empty() {
         if (try std.sys.Fs.make_dir_all(parent)) is .Err(e) {
             fail ckpt_err("failed to create checkpoint dir: ${std.text.show(e.kind)}")
@@ -62,6 +72,10 @@ priv fn acquire_ckpt_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.F
     }
     let start = std.sys.Clock.now()
     loop {
+        if cancel is .Some(tok) && tok.is_cancelled() {
+            std.sys.Fs.close_quiet(move fd)
+            fail ckpt_err("checkpoint cancelled")
+        }
         match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
             .Ok(_) => return .Some(move fd)
             .Err(e) => {
@@ -74,7 +88,12 @@ priv fn acquire_ckpt_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.F
                     std.sys.Fs.close_quiet(move fd)
                     fail ckpt_err("timed out waiting 10s for checkpoint lock `$lock_path`")
                 }
-                std.sys.Clock.sleep(std.time.millis(CKPT_LOCK_POLL_MS))
+                match cancel {
+                    .Some(tok) => {
+                        let _ = tok.wait_timeout(20_000_000u64)
+                    }
+                    .None => std.sys.Clock.sleep(std.time.millis(CKPT_LOCK_POLL_MS))
+                }
             }
         }
     }
@@ -170,10 +189,12 @@ priv fn escape_gitignore_path(rel: str) -> str {
 priv fn scan_nested_git_repos(
     abs_dir: str,
     rel_dir: str,
+    state_dir: str,
     depth: u64,
     mut nested: Vec<str>,
 ) needs { std.sys.Fs } {
     if depth > CKPT_MAX_DEPTH { return }
+    if is_inside_dir(abs_dir, state_dir) { return }
     let entries = match (try std.sys.Fs.list(abs_dir)) {
         .Ok(es) => move es
         .Err(_) => return
@@ -194,20 +215,43 @@ priv fn scan_nested_git_repos(
             continue
         }
         let child_abs = std.path.join(abs_dir, de.name)
+        if is_inside_dir(child_abs, state_dir) {
+            continue
+        }
         let child_rel = if rel_dir.is_empty() { de.name.clone() } else { "${rel_dir}/${de.name}" }
-        scan_nested_git_repos(child_abs, child_rel, depth + 1u64, mut nested)
+        scan_nested_git_repos(child_abs, child_rel, state_dir, depth + 1u64, mut nested)
+    }
+}
+
+priv fn append_exclude_file_bytes(mut buf: std.bytes.Bytes, path: str) needs { std.sys.Fs } {
+    if path.is_empty() { return }
+    if (try std.sys.Fs.read_regular_bounded(path, CKPT_MAX_IGNORE_BYTES)) is .Ok(raw) {
+        if !raw.is_empty() {
+            buf.push_str("\n")
+            buf.push_bytes(raw.view_of())
+            buf.push_str("\n")
+        }
     }
 }
 
 priv fn write_shadow_excludes(paths: ShadowPaths) needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
     let nested: Vec<str> = []
-    scan_nested_git_repos(paths.root, "", 0u64, mut nested)
+    scan_nested_git_repos(paths.root, "", paths.state_dir, 0u64, mut nested)
     let buf = std.bytes.Bytes.new()
     buf.push_str("/.git\n/.git/\n")
+    // Exclude Sanguine's own state directory if the repository contains it (e.g. git-tracked $HOME).
+    let root_prefix = if paths.root.ends_with("/") { paths.root.clone() } else { "${paths.root}/" }
+    if !paths.state_dir.is_empty() && paths.state_dir.starts_with(root_prefix) {
+        let rel_state = paths.state_dir[root_prefix.len()..paths.state_dir.len()].clone()
+        let esc = escape_gitignore_path(rel_state)
+        buf.push_str("/${esc}\n/${esc}/\n")
+    }
     for rel in nested {
         let esc = escape_gitignore_path(rel)
         buf.push_str("/${esc}\n/${esc}/\n")
     }
+    append_exclude_file_bytes(mut buf, std.path.join(std.path.join(paths.common_dir, "info"), "exclude"))
+    append_exclude_file_bytes(mut buf, paths.global_excludes)
     let info_dir = std.path.join(paths.shadow_dir, "info")
     if (try std.sys.Fs.make_dir_all(info_dir)) is .Err(e) {
         fail ckpt_err("failed to create shadow info dir: ${std.text.show(e.kind)}")
@@ -218,17 +262,62 @@ priv fn write_shadow_excludes(paths: ShadowPaths) needs { std.sys.Fs } fails { s
     }
 }
 
+priv fn drop_newly_excluded_from_index(paths: ShadowPaths) needs { std.sys.Fs, std.sys.Process } fails { sanguine.core.CheckpointError } {
+    let raw_ignored = (try run_git_shadow(paths.shadow_dir, paths.root, ["ls-files", "-c", "-i", "--exclude-standard"])).ok() ?? ""
+    if raw_ignored.trim().is_empty() {
+        return
+    }
+    let to_drop: Vec<str> = []
+    for line in raw_ignored.split("\n") {
+        let p = line.trim()
+        if !p.is_empty() {
+            to_drop.push(p)
+        }
+    }
+    if to_drop.len() > 256u64 {
+        remove_best_effort(std.path.join(paths.shadow_dir, "index"))
+        let _ = run_git_shadow(paths.shadow_dir, paths.root, ["add", "-A"])?
+        return
+    }
+    let args: Vec<str> = ["update-index", "--force-remove", "--"]
+    for p in move to_drop { args.push(move p) }
+    let _ = run_git_shadow(paths.shadow_dir, paths.root, args.view_of())?
+}
+
 priv fn create_git_snapshot_locked(
     paths: ShadowPaths,
     ref_scope: str,
     note: str,
+    force_add: [str],
 ) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { sanguine.core.CheckpointError } {
     ensure_shadow_repo(paths.shadow_dir)?
     write_shadow_excludes(paths)?
-    remove_best_effort(std.path.join(paths.shadow_dir, "index"))
+    // Clear any stale index.lock left by a killed git subprocess now that <shadow>.lock is held.
+    remove_best_effort(std.path.join(paths.shadow_dir, "index.lock"))
 
-    let _ = run_git_shadow(paths.shadow_dir, paths.root, ["add", "-A"])?
+    // Keep <shadow>/index stat cache across snapshots; drop only newly excluded cached entries.
+    if (try run_git_shadow(paths.shadow_dir, paths.root, ["add", "-A"])) is .Err(_) {
+        remove_best_effort(std.path.join(paths.shadow_dir, "index"))
+        let _ = run_git_shadow(paths.shadow_dir, paths.root, ["add", "-A"])?
+    } else {
+        drop_newly_excluded_from_index(paths)?
+    }
+
+    if !force_add.is_empty() {
+        let add_args: Vec<str> = ["add", "-f", "--"]
+        for p in force_add { add_args.push(p.clone()) }
+        let _ = run_git_shadow(paths.shadow_dir, paths.root, add_args.view_of())?
+    }
+
     let tree_oid = run_git_shadow(paths.shadow_dir, paths.root, ["write-tree"])?.trim()
+
+    if !force_add.is_empty() {
+        // Remove force-added ignored paths from the shadow index so future snapshots don't track them.
+        let rm_args: Vec<str> = ["update-index", "--force-remove", "--"]
+        for p in force_add { rm_args.push(p.clone()) }
+        if (try run_git_shadow(paths.shadow_dir, paths.root, rm_args.view_of())) is .Err(_) {}
+    }
+
     if tree_oid.is_empty() {
         fail ckpt_err("git write-tree returned empty OID")
     }
@@ -245,7 +334,11 @@ priv fn create_git_snapshot_locked(
     commit_oid
 }
 
-priv fn git_repo_paths(checkpoints_root: str, cwd: str) -> Option<(git.Repo, ShadowPaths)> needs { std.sys.Fs } {
+priv fn git_repo_paths(
+    checkpoints_root: str,
+    global_excludes: str,
+    cwd: str,
+) -> Option<(git.Repo, ShadowPaths)> needs { std.sys.Fs } {
     let repo_opt: Option<git.Repo> = try git.discover(cwd)
     let .Some(repo) = move repo_opt else {
         return .None
@@ -257,8 +350,11 @@ priv fn git_repo_paths(checkpoints_root: str, cwd: str) -> Option<(git.Repo, Sha
     let hash = sha256_hex_prefix(canon, 8u64)
     let paths = ShadowPaths {
         root: canon,
+        common_dir: repo.common_dir.clone(),
         shadow_dir: std.path.join(checkpoints_root, "${hash}.git"),
         lock_path: std.path.join(checkpoints_root, "${hash}.git.lock"),
+        state_dir: state_dir_for_checkpoints(checkpoints_root),
+        global_excludes: global_excludes.clone(),
     }
     .Some((move repo, move paths))
 }
@@ -270,76 +366,146 @@ priv fn nogit_store_paths(checkpoints_root: str, cwd: str) -> NoGitPaths needs {
         canon_cwd: canon,
         store_dir: std.path.join(checkpoints_root, "nogit-${hash}"),
         lock_path: std.path.join(checkpoints_root, "nogit-${hash}.lock"),
+        state_dir: state_dir_for_checkpoints(checkpoints_root),
     }
 }
 
-/// Live workspace checkpoint store: shadow-git commits with byte-exact attributes and GC-pinned
-/// refs inside git repositories, and content-addressed per-file backup blobs outside git.
+priv struct LiveCkptCfg {
+    pub checkpoints_root: str
+    pub global_excludes: str
+}
+
+priv fn live_snapshot_impl(
+    cfg: LiveCkptCfg,
+    req: sanguine.core.SnapshotRequest,
+    cancel: Option<std.tasks.CancelToken>,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
+    match git_repo_paths(cfg.checkpoints_root, cfg.global_excludes, req.cwd) {
+        .Some((_, paths)) => {
+            let lock = acquire_ckpt_lock(paths.lock_path, cancel)?
+            defer release_ckpt_lock(move lock)
+            let oid = create_git_snapshot_locked(paths, req.session_id, req.note, [])?
+            .Some(oid)
+        }
+        .None => {
+            let paths = nogit_store_paths(cfg.checkpoints_root, req.cwd)
+            nogit_snapshot_before_mutation(paths, NoGitSnapshotReq {
+                session_id: req.session_id.clone(),
+                turn_key: req.turn_key.clone(),
+                tool_name: req.tool_name.clone(),
+                args_json: req.args_json.clone(),
+                note: req.note.clone(),
+            }, cancel)?
+        }
+    }
+}
+
+priv fn live_diff_impl(
+    cfg: LiveCkptCfg,
+    cwd: str,
+    oid: str,
+) -> str needs { std.sys.Fs } fails { sanguine.core.CheckpointError } {
+    if oid.starts_with(NOGIT_OID_PREFIX) {
+        let paths = nogit_store_paths(cfg.checkpoints_root, cwd)
+        return nogit_diff_preview(paths, oid)?
+    }
+    match git_repo_paths(cfg.checkpoints_root, cfg.global_excludes, cwd) {
+        .Some((repo, paths)) => git_diff_preview(paths, repo, oid)?
+        .None => fail ckpt_err("cannot diff git checkpoint `$oid` outside a git repository")
+    }
+}
+
+priv fn live_restore_impl(
+    cfg: LiveCkptCfg,
+    cwd: str,
+    oid: str,
+) -> sanguine.core.RestoreResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
+    if oid.starts_with(NOGIT_OID_PREFIX) {
+        let paths = nogit_store_paths(cfg.checkpoints_root, cwd)
+        return nogit_restore_with_rollback(paths, oid)?
+    }
+    match git_repo_paths(cfg.checkpoints_root, cfg.global_excludes, cwd) {
+        .Some((_, paths)) => git_restore_with_rollback(paths, oid)?
+        .None => fail ckpt_err("cannot restore git checkpoint `$oid` outside a git repository")
+    }
+}
+
+priv fn live_rollback_impl(
+    cfg: LiveCkptCfg,
+    cwd: str,
+    safety_oid: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { sanguine.core.CheckpointError } {
+    if safety_oid.is_empty() { return }
+    if safety_oid.starts_with(NOGIT_OID_PREFIX) {
+        let paths = nogit_store_paths(cfg.checkpoints_root, cwd)
+        let _ = nogit_restore_with_rollback(paths, safety_oid)?
+        return
+    }
+    match git_repo_paths(cfg.checkpoints_root, cfg.global_excludes, cwd) {
+        .Some((_, paths)) => {
+            let _ = git_restore_with_rollback(paths, safety_oid)?
+        }
+        .None => fail ckpt_err("cannot roll back git safety checkpoint `$safety_oid` outside a git repository")
+    }
+}
+
+/// Live workspace checkpoint store with an explicit global git excludes path (resolved once at startup).
+pub layer LiveCheckpointsWithExcludes(
+    checkpoints_root: str,
+    global_excludes: str,
+): sanguine.core.CheckpointStore needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    fn snapshot_before_mutation(
+        req: sanguine.core.SnapshotRequest,
+        cancel: Option<std.tasks.CancelToken>,
+    ) -> Option<str> fails { sanguine.core.CheckpointError } {
+        live_snapshot_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: global_excludes.clone() }, req, cancel)?
+    }
+
+    fn diff_preview(cwd: str, oid: str) -> str fails { sanguine.core.CheckpointError } {
+        live_diff_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: global_excludes.clone() }, cwd, oid)?
+    }
+
+    fn restore_with_rollback(cwd: str, oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        live_restore_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: global_excludes.clone() }, cwd, oid)?
+    }
+
+    fn rollback_to_safety(cwd: str, safety_oid: str) fails { sanguine.core.CheckpointError } {
+        live_rollback_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: global_excludes.clone() }, cwd, safety_oid)?
+    }
+}
+
+/// Live workspace checkpoint store deriving global git excludes from `checkpoints_root`'s parent home.
 pub layer LiveCheckpoints(checkpoints_root: str): sanguine.core.CheckpointStore needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.tasks.Tasks,
 } {
     fn snapshot_before_mutation(
-        session_id: str,
-        cwd: str,
-        tool_name: str,
-        args_json: str,
-        note: str,
+        req: sanguine.core.SnapshotRequest,
+        cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { sanguine.core.CheckpointError } {
-        match git_repo_paths(checkpoints_root, cwd) {
-            .Some((_, paths)) => {
-                let lock = acquire_ckpt_lock(paths.lock_path)?
-                defer release_ckpt_lock(move lock)
-                let oid = create_git_snapshot_locked(paths, session_id, note)?
-                .Some(oid)
-            }
-            .None => {
-                let paths = nogit_store_paths(checkpoints_root, cwd)
-                nogit_snapshot_before_mutation(paths, NoGitSnapshotReq {
-                    session_id: session_id.clone(),
-                    tool_name: tool_name.clone(),
-                    args_json: args_json.clone(),
-                    note: note.clone(),
-                })?
-            }
-        }
+        let gx = derive_global_excludes_from_root(checkpoints_root)
+        live_snapshot_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: gx }, req, cancel)?
     }
 
     fn diff_preview(cwd: str, oid: str) -> str fails { sanguine.core.CheckpointError } {
-        if oid.starts_with(NOGIT_OID_PREFIX) {
-            let paths = nogit_store_paths(checkpoints_root, cwd)
-            return nogit_diff_preview(paths, oid)?
-        }
-        match git_repo_paths(checkpoints_root, cwd) {
-            .Some((repo, paths)) => git_diff_preview(paths, repo, oid)?
-            .None => fail ckpt_err("cannot diff git checkpoint `$oid` outside a git repository")
-        }
+        let gx = derive_global_excludes_from_root(checkpoints_root)
+        live_diff_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: gx }, cwd, oid)?
     }
 
-    fn restore_with_rollback(cwd: str, oid: str) -> str fails { sanguine.core.CheckpointError } {
-        if oid.starts_with(NOGIT_OID_PREFIX) {
-            let paths = nogit_store_paths(checkpoints_root, cwd)
-            return nogit_restore_with_rollback(paths, oid)?
-        }
-        match git_repo_paths(checkpoints_root, cwd) {
-            .Some((_, paths)) => git_restore_with_rollback(paths, oid)?
-            .None => fail ckpt_err("cannot restore git checkpoint `$oid` outside a git repository")
-        }
+    fn restore_with_rollback(cwd: str, oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        let gx = derive_global_excludes_from_root(checkpoints_root)
+        live_restore_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: gx }, cwd, oid)?
     }
 
     fn rollback_to_safety(cwd: str, safety_oid: str) fails { sanguine.core.CheckpointError } {
-        if safety_oid.is_empty() { return }
-        if safety_oid.starts_with(NOGIT_OID_PREFIX) {
-            let paths = nogit_store_paths(checkpoints_root, cwd)
-            let _ = nogit_restore_with_rollback(paths, safety_oid)?
-            return
-        }
-        match git_repo_paths(checkpoints_root, cwd) {
-            .Some((_, paths)) => {
-                let _ = git_restore_with_rollback(paths, safety_oid)?
-            }
-            .None => fail ckpt_err("cannot roll back git safety checkpoint `$safety_oid` outside a git repository")
-        }
+        let gx = derive_global_excludes_from_root(checkpoints_root)
+        live_rollback_impl(LiveCkptCfg { checkpoints_root: checkpoints_root.clone(), global_excludes: gx }, cwd, safety_oid)?
     }
 }

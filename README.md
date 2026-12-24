@@ -87,7 +87,7 @@ packages/
 ├── auth/       # Env/cmd credential resolver, file-locked 0600 auth.json, RFC 7636 PKCE OAuth 2.0/2.1
 ├── llm/        # Fail-closed ModelRegistry, TOML config, WHATWG SSE parser, Anthropic & OpenAI/OpenRouter/Local codecs, retries (caps: [])
 ├── curl/       # Audited system libcurl C11 FFI shim implementing LlmTransport + header capture
-├── compaction/ # Three-tier reversible compaction: Tier 0 masking, Tier 1 pre_compact + decision model, Tier 2 briefings & recall (caps: [])
+├── compaction/ # Three-tier reversible compaction: Tier 0 masking, Tier 1 pre_compact + decision model, Tier 2 briefings & recall (caps: [.Clock, .Scheduler])
 ├── ext/        # SHA-256 repo trust gate, lazy SKILL.md index, Tier A JSON-RPC extension host, widget AST, lazy MCP client
 ├── interop/    # Strictly read-only Antigravity, pi, and Codex config discovery (caps: [.Fs, .Env])
 ├── tools/      # read (text + images), read_artifact, write, edit (pkg/diff), bash (pkg/pty), grep, find, LiveCheckpoints, MacOsClipboardImage

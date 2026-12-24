@@ -146,3 +146,55 @@ test "pre_compact hook merges pinned_items and guidance across extensions and su
         assert veto == .Deny { reason: "busy deploying" }
     }
 }
+
+test "pre_compact accepts documented compact_hints action under fail_closed and malformed manifest guards pre_compact" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks } {
+        let dir = "/tmp/sanguine-pre-compact-hints-doc"
+        let _ = try std.sys.Fs.remove_tree(dir)
+        defer { if (try std.sys.Fs.remove_tree(dir)) is .Err(_) {} }
+        let ext_ok = std.path.join(dir, "doc_hints")
+        let ext_bad = std.path.join(dir, "broken_ext")
+        std.sys.Fs.make_dir_all(ext_ok)?
+        std.sys.Fs.make_dir_all(ext_bad)?
+        std.sys.write_text(
+            std.path.join(ext_ok, "extension.toml"),
+            "name = \"doc_hints\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 5000\n\n[hooks]\npre_compact = \"fail_closed\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(ext_ok, "main.py"),
+            "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{}}), flush=True)\n    elif m['method'] == 'hook.fire':\n        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'action':'compact_hints','pinned_items':['keep-schema'],'guidance':'preserve invariants'}}), flush=True)\n",
+        )?
+        std.sys.write_text(std.path.join(ext_bad, "extension.toml"), "not valid toml [[[")?
+
+        let (host, _) = sanguine.ext.ExtensionHost.load([dir.clone()], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host)
+        // Broken manifest must deny pre_compact too!
+        assert host.has_failed_guards()
+        let blocked = host.fire_hook(.PreCompact, "{\"trigger\":\"auto\"}", .None)
+        assert blocked is .Deny { .. }
+
+        // Separate host with only doc_hints verifies compact_hints succeeds under fail_closed
+        let dir2 = "/tmp/sanguine-pre-compact-hints-only"
+        let _ = try std.sys.Fs.remove_tree(dir2)
+        defer { if (try std.sys.Fs.remove_tree(dir2)) is .Err(_) {} }
+        let ext2 = std.path.join(dir2, "doc_hints")
+        std.sys.Fs.make_dir_all(ext2)?
+        std.sys.write_text(
+            std.path.join(ext2, "extension.toml"),
+            "name = \"doc_hints\"\ncommand = \"python3\"\nargs = [\"-u\", \"main.py\"]\ntimeout_ms = 5000\n\n[hooks]\npre_compact = \"fail_closed\"\n",
+        )?
+        std.sys.write_text(
+            std.path.join(ext2, "main.py"),
+            "import sys, json\nfor line in sys.stdin:\n    m = json.loads(line)\n    if m['method'] == 'initialize':\n        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{}}), flush=True)\n    elif m['method'] == 'hook.fire':\n        print(json.dumps({'jsonrpc':'2.0','id':m['id'],'result':{'action':'compact_hints','pinned_items':['keep-schema'],'guidance':'preserve invariants'}}), flush=True)\n",
+        )?
+        let (host2, _) = sanguine.ext.ExtensionHost.load([dir2.clone()], true)
+        defer sanguine.ext.ExtensionHost.shutdown(move host2)
+        match host2.fire_hook(.PreCompact, "{\"trigger\":\"manual\"}", .None) {
+            .CompactHints { pinned_items, guidance } => {
+                assert pinned_items == ["keep-schema"]
+                assert guidance == "preserve invariants"
+            }
+            _ => assert false
+        }
+    }
+}

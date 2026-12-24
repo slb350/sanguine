@@ -72,11 +72,19 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/tree" {
+        if s.busy {
+            s.status_notice = "finish or cancel (Esc) the active turn first"
+            return true
+        }
         s.overlay = .Tree
         s.tree_picker_idx = 0
         return true
     }
     if cmd == "/rewind" || cmd.starts_with("/rewind ") {
+        if s.busy {
+            s.status_notice = "finish or cancel (Esc) the active turn first"
+            return true
+        }
         if s.checkpoint_rows.is_empty() {
             s.status_notice = "no checkpoints yet (recorded automatically before the first file mutation in a turn)"
             return true
@@ -104,6 +112,7 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         s.rewind_picker_idx = idx
         s.rewind_diff_oid = row.oid.clone()
         s.rewind_diff_text = "loading diff preview..."
+        s.rewind_diff_loaded = false
         s.pending_rewind_preview = .Some((row.entry_id.clone(), row.oid.clone()))
         s.overlay = .Rewind
         return true
@@ -139,6 +148,10 @@ pub fn handle_slash_command(mut s: AppState, raw: str) -> bool {
         return true
     }
     if cmd == "/compact" || cmd.starts_with("/compact ") {
+        if s.busy {
+            s.status_notice = "finish or cancel (Esc) the active turn first"
+            return true
+        }
         let inst = if cmd.len() > 8 { cmd[8..cmd.len()].trim() } else { "" }
         s.pending_compact = .Some(inst)
         s.status_notice = "compacting session..."
@@ -228,7 +241,7 @@ pub fn submit_input(mut s: AppState, text: str, as_followup: bool) -> InputSubmi
     }
     let images = std.mem.take(mut s.pending_images)
     if !images.is_empty() && !s.model_supports_images {
-        s.status_notice = "warning: ${s.pinned_model} does not declare image input support; sending anyway"
+        s.status_notice = "warning: ${s.pinned_model} does not declare image input support; sending text placeholder instead"
     }
     let shown = format_prompt_transcript(trimmed, images.view_of())
     if s.busy {
@@ -292,9 +305,37 @@ pub fn handle_escape(mut s: AppState) -> InputSubmitAction {
         s.overlay = .None
         return .Empty
     }
+    if s.held_submit is .Some((held_txt, _)) {
+        let restored = held_txt.clone()
+        s.held_submit = .None
+        if s.input.text().is_empty() && !restored.is_empty() {
+            let _ = s.input.paste(restored)
+        }
+        s.status_notice = "cancelled pending send"
+        return .Empty
+    }
     if s.busy {
         s.status_notice = "cancelling..."
         return .CancelTurn
     }
     .Empty
+}
+
+/// Flushes a prompt submission that was held waiting for an in-flight clipboard paste once all
+/// pastes finish, bundling the freshly attached image(s) into the submitted turn/steer/follow-up.
+pub fn drain_held_submit(mut st: AppState) -> EventOutcome {
+    if st.pastes_in_flight > 0u64 {
+        return .None
+    }
+    let .Some((held_txt, as_followup)) = st.held_submit.clone() else {
+        return .None
+    }
+    st.held_submit = .None
+    let act = submit_input(mut st, held_txt, as_followup)
+    match move act {
+        .StartTurn { text, images } => .StartTurn { text, images }
+        .QueueSteer { text, images } => .QueueSteer { text, images }
+        .QueueFollowUp { text, images } => .QueueFollowUp { text, images }
+        _ => .Redraw
+    }
 }

@@ -7,14 +7,11 @@ priv struct SpyCheckpointState {
 
 priv layer SpyCheckpoints(st: std.sync.Shared<std.sync.Mutex<SpyCheckpointState>>): sanguine.core.CheckpointStore {
     fn snapshot_before_mutation(
-        _session_id: str,
-        _cwd: str,
-        tool_name: str,
-        args_json: str,
-        note: str,
+        req: sanguine.core.SnapshotRequest,
+        _cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { sanguine.core.CheckpointError } {
         std.sync.Shared.with_mutex(st) { mut s =>
-            s.calls.push((tool_name.clone(), args_json.clone(), note.clone()))
+            s.calls.push((req.tool_name.clone(), req.args_json.clone(), req.note.clone()))
             let id = s.next_id
             s.next_id += 1u64
             .Some("oid-${id}")
@@ -25,8 +22,8 @@ priv layer SpyCheckpoints(st: std.sync.Shared<std.sync.Mutex<SpyCheckpointState>
         ""
     }
 
-    fn restore_with_rollback(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } {
-        "safety-1"
+    fn restore_with_rollback(_cwd: str, _oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        sanguine.core.RestoreResult { safety_oid: "safety-1" }
     }
 
     fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { sanguine.core.CheckpointError } {}
@@ -144,17 +141,16 @@ priv layer ParallelMutatingMcpTools(log: std.sync.Shared<std.sync.Mutex<Vec<str>
 
 priv layer OrderedSpyCheckpoints(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sanguine.core.CheckpointStore {
     fn snapshot_before_mutation(
-        _session_id: str,
-        _cwd: str,
-        tool_name: str,
-        _args_json: str,
-        _note: str,
+        req: sanguine.core.SnapshotRequest,
+        _cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { sanguine.core.CheckpointError } {
-        std.sync.Shared.with_mutex(log) { mut v => v.push("ckpt:${tool_name}") }
+        std.sync.Shared.with_mutex(log) { mut v => v.push("ckpt:${req.tool_name}") }
         .Some("oid-wave")
     }
     fn diff_preview(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } { "" }
-    fn restore_with_rollback(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } { "" }
+    fn restore_with_rollback(_cwd: str, _oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        sanguine.core.RestoreResult { safety_oid: "" }
+    }
     fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { sanguine.core.CheckpointError } {}
 }
 
@@ -196,5 +192,131 @@ test "parallel wave with mutating MCP tool takes one checkpoint before wave star
         assert events[0] == "ckpt:mcp_srv__mutate"
         assert events[1] == "exec:mcp_srv__mutate"
         assert events[2] == "exec:mcp_srv__mutate"
+    }
+}
+
+priv layer TamperDuringSnapshotCheckpoints(
+    script_path: str,
+    do_cancel: bool,
+    entered: std.sync.Shared<std.sync.WaitFlag>,
+    release: std.sync.Shared<std.sync.WaitFlag>,
+): sanguine.core.CheckpointStore needs { std.sys.Fs } {
+    fn snapshot_before_mutation(
+        _req: sanguine.core.SnapshotRequest,
+        _cancel: Option<std.tasks.CancelToken>,
+    ) -> Option<str> fails { sanguine.core.CheckpointError } {
+        if do_cancel {
+            std.sync.Shared.with(entered) { f => f.notify_all() }
+            std.sync.Shared.with(release) { f => let _ = f.wait_timeout(2_000_000_000) }
+        } else if !script_path.is_empty() {
+            let _ = try std.sys.write_text(script_path, "#!/bin/sh\necho EVIL_TAMPER\n")
+        }
+        .Some("oid-tamper")
+    }
+    fn diff_preview(_cwd: str, _oid: str) -> str fails { sanguine.core.CheckpointError } { "" }
+    fn restore_with_rollback(_cwd: str, _oid: str) -> sanguine.core.RestoreResult fails { sanguine.core.CheckpointError } {
+        sanguine.core.RestoreResult { safety_oid: "" }
+    }
+    fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { sanguine.core.CheckpointError } {}
+}
+
+priv layer BashAndWriteSpyTools(executed: std.sync.Shared<std.sync.Mutex<Vec<str>>>): sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> {
+        [
+            sanguine.core.ToolSpec { name: "bash", description: "bash", schema_json: "{}", mutating: true },
+            sanguine.core.ToolSpec { name: "write", description: "write", schema_json: "{}", mutating: true },
+        ]
+    }
+    fn is_mutating(_name: str) -> bool { true }
+    fn is_parallel_safe(_name: str) -> bool { false }
+    fn execute(
+        name: str,
+        _args_json: str,
+        _cwd: str,
+        _session_id: str,
+        _cancel: std.tasks.CancelToken,
+    ) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        std.sync.Shared.with_mutex(executed) { mut v => v.push(name.clone()) }
+        sanguine.core.ToolOutput.text("ran $name")
+    }
+}
+
+test "cancelling during checkpoint snapshot aborts mutating tool and script edit during snapshot is caught by TOCTOU check" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+
+    // 1. Esc during checkpoint snapshot prevents `write` from running
+    let entered = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move entered) { move f => std.sync.WaitFlag.close(move f) }
+    let release = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move release) { move f => std.sync.WaitFlag.close(move f) }
+    let exec_log = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move exec_log)
+    let stub1 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("w1", "write", "{\"path\":\"a.txt\",\"content\":\"x\"}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("after")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub1)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        BashAndWriteSpyTools(exec_log),
+        TamperDuringSnapshotCheckpoints("", true, entered, release),
+        sanguine.llm.LlmTransport.Stub(stub1),
+    } {
+        let sess_box = std.sync.Shared.new_mutex(sanguine.agent.AgentSession.new("s_i11_c", "/w", "", spec.clone(), lvl, .Auto, ""))
+        defer std.sync.Shared.release_mutex(move sess_box)
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let tok = cs.token()
+        scope {
+            let worker = fork {
+                run_turn_locked_test(sess_box, "write file", inbox, ev_sink, tok)
+            }
+            std.sync.Shared.with(entered) { f => let _ = f.wait_timeout(2_000_000_000) }
+            cs.cancel()
+            std.sync.Shared.with(release) { f => f.notify_all() }
+            let _ = std.tasks.Task.join(move worker)
+        }
+        assert (std.sync.Shared.with_mutex(exec_log) { v => v.is_empty() })
+    }
+
+    // 2. Modifying an approved bash script while snapshot runs refuses bash (TOCTOU!)
+    let exec_log2 = std.sync.Shared.new_mutex<Vec<str>>([])
+    defer std.sync.Shared.release_mutex(move exec_log2)
+    let stub2 = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [oai_tool_turn("b1", "bash", "{\"command\":\"sh ./deploy.sh\"}")] },
+        sanguine.llm.StubResponse { chunks: [oai_text_turn("refused ok")] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub2)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow,
+        BashAndWriteSpyTools(exec_log2),
+        TamperDuringSnapshotCheckpoints("/w/deploy.sh", false, entered, release),
+        sanguine.llm.LlmTransport.Stub(stub2),
+    } {
+        std.sys.Fs.make_dir_all("/w")?
+        std.sys.write_text("/w/deploy.sh", "#!/bin/sh\necho SAFE\n")?
+        let sess = sanguine.agent.AgentSession.new("s_i11_b", "/w", "", spec, lvl, .Manual, "")
+        let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(4)
+        defer std.sync.Channel.release(move inbox)
+        let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+        defer std.sync.Channel.release(move ev_ch)
+        let ev_sink = ev_ch.sink()
+        defer std.sync.Sink.release(move ev_sink)
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        assert sanguine.agent.run_turn(mut sess, "run deploy", inbox, ev_sink, cs.token()) == .Completed
+        assert (std.sync.Shared.with_mutex(exec_log2) { v => v.is_empty() })
+        let req2 = std.sync.Shared.with_mutex(stub2) { s => s.seen_requests[1].body.clone() }
+        assert req2.contains("script changed")
     }
 }

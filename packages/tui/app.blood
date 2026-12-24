@@ -1,5 +1,9 @@
 namespace sanguine.tui
 
+priv fn set_latest_preview(latest: std.sync.Shared<std.sync.Mutex<str>>, oid: str) {
+    std.sync.Shared.with_mutex(latest) { mut cur => cur = oid.clone() }
+}
+
 /// Renders one frame and explicitly sets keyboard focus onto `"prompt_input"` so extension
 /// `Button` widgets declared above the prompt never intercept `Space` or `Enter` by default.
 pub fn focus_prompt_input(mut rt: tui.Runtime<UiMsg>, mut st: AppState) {
@@ -59,10 +63,14 @@ pub fn run_interactive(
 
     let cmd_ch = std.sync.Channel.new<Ask>(0)
     defer std.sync.Channel.release(move cmd_ch)
+    let paste_ch = std.sync.Channel.unbounded<u64>()
+    defer std.sync.Channel.release(move paste_ch)
     let inbox = std.sync.Channel.new<sanguine.core.InboxEvent>(0)
     defer std.sync.Channel.release(move inbox)
     let answers = std.sync.Channel.unbounded<ApprovalAnswer>()
     defer std.sync.Channel.release(move answers)
+    let latest_preview = std.sync.Shared.new_mutex("")
+    defer std.sync.Shared.release_mutex(move latest_preview)
 
     let jobs = new_job_state()
     defer release_job_state(move jobs)
@@ -103,19 +111,8 @@ pub fn run_interactive(
             h.replay_state(init_states.view_of(), .None)
         }
     }
-    for e in sess.active_branch() {
-        if e.kind is .Message { msg } {
-            let role_s = match msg.role {
-                .User => "user"
-                .Assistant => "assistant"
-                .Tool => "tool"
-                .System => "system"
-            }
-            let txt = msg.first_text()
-            if !txt.is_empty() {
-                state.push_transcript_line(role_s, txt)
-            }
-        }
+    for it in build_branch_transcript(sess) {
+        state.push_transcript_line(it.role, it.body)
     }
     state.flushed_transcript_count = state.transcript.len()
     state.flushed_display_line_count = state.display_lines.len()
@@ -131,6 +128,7 @@ pub fn run_interactive(
     state.last_compaction_note = sess.last_compaction_note.clone()
     state.model_supports_images = sess.model_spec.supports_images
 
+    let session_id = sess.id.clone()
     let shared_sess = std.sync.Shared.new_mutex(move sess)
     defer std.sync.Shared.release_mutex(move shared_sess)
 
@@ -145,6 +143,7 @@ pub fn run_interactive(
         waker,
         cfg: s_cfg.clone(),
         extras: extras.clone(),
+        latest_preview_oid: .Some(latest_preview.share()),
     }
     defer WorkerCtx.release(move ctx)
 
@@ -155,6 +154,7 @@ pub fn run_interactive(
     } {
         scope {
             let worker = fork { run_worker(ctx, cmd_ch, inbox, quit.token()) }
+            let paster = fork { run_paste_worker(session_id, paste_ch, rx_sink, waker) }
 
             loop {
                 let was_fullscreen = state.fullscreen
@@ -188,7 +188,23 @@ pub fn run_interactive(
                             })
                             return .Redraw
                         }
+                        let is_paste_done = m is .PasteDone { .. }
                         let act = handle_msg(mut st, move m)
+                        if is_paste_done {
+                            match drain_held_submit(mut st) {
+                                .StartTurn { text, images } => {
+                                    st.busy = true
+                                    ask(cmd_ch, jobs, .RunTurn { text, images })
+                                }
+                                .QueueSteer { text, images } => {
+                                    let _ = inbox.send(.UserSteer { text, typed: true, images })
+                                }
+                                .QueueFollowUp { text, images } => {
+                                    let _ = inbox.send(.UserFollowUp { text, typed: true, images })
+                                }
+                                _ => {}
+                            }
+                        }
                         if is_worker_idle && !st.fullscreen && st.flushed_transcript_count < st.transcript.len() {
                             flush_inline = true
                             .Quit
@@ -213,7 +229,7 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .PasteImage => {
-                                ask(cmd_ch, jobs, .PasteImage)
+                                let _ = paste_ch.send(1u64)
                                 .Redraw
                             }
                             .LoadSkill { name } => {
@@ -269,12 +285,13 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .PreviewRewind { entry_id, oid } => {
+                                set_latest_preview(latest_preview, oid)
                                 ask(cmd_ch, jobs, .PreviewRewind { entry_id, oid })
                                 .Redraw
                             }
-                            .ConfirmRewind { entry_id, oid, scope, saved_prompt } => {
+                            .ConfirmRewind { entry_id, oid, scope, saved_prompt, saved_images } => {
                                 st.busy = true
-                                ask(cmd_ch, jobs, .ExecuteRewind { entry_id, oid, scope, saved_prompt })
+                                ask(cmd_ch, jobs, .ExecuteRewind { entry_id, oid, scope, saved_prompt, saved_images })
                                 .Redraw
                             }
                             .StartTurn { text, images } => {
@@ -331,7 +348,9 @@ pub fn run_interactive(
             quit.cancel()
             ask(cmd_ch, jobs, .Shutdown)
             std.sync.Channel.close(cmd_ch)
+            std.sync.Channel.close(paste_ch)
             let _ = std.tasks.Task.join(move worker)
+            let _ = std.tasks.Task.join(move paster)
         }
     }
     if rc == 0 { 0u8 } else { 1u8 }

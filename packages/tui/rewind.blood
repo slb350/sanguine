@@ -26,7 +26,7 @@ pub fn build_checkpoint_rows(sess: sanguine.agent.AgentSession) -> Vec<Checkpoin
     rows
 }
 
-/// Rebuilds visible transcript items from `sess.active_branch()`.
+/// Rebuilds visible transcript items from `sess.active_branch()`, including user image chips.
 pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<TranscriptItem> {
     let out: Vec<TranscriptItem> = []
     for e in sess.active_branch() {
@@ -38,7 +38,16 @@ pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<Transcr
                 .System => "system"
             }
             let txt = msg.first_text()
-            if !txt.is_empty() {
+            if msg.role == .User {
+                let imgs: Vec<sanguine.core.ContentBlock> = []
+                for b in msg.blocks {
+                    if b is .Image { .. } { imgs.push(b.clone()) }
+                }
+                let shown = format_prompt_transcript(txt, imgs.view_of())
+                if !shown.is_empty() {
+                    out.push(TranscriptItem { role: role_s, body: sanitize_display_text(shown) })
+                }
+            } else if !txt.is_empty() {
                 out.push(TranscriptItem { role: role_s, body: sanitize_display_text(txt) })
             }
         }
@@ -68,9 +77,12 @@ pub fn extract_diff_paths(diff_text: str) -> Vec<str> {
     out
 }
 
-/// Returns the first user message text strictly after `before_id` on `branch` (the turn's original
-/// prompt, never a later mid-turn steer).
-priv fn find_turn_prompt_after(branch: [sanguine.core.SessionEntry], before_id: str) -> Option<str> {
+/// Returns the first user message's `(text, images)` strictly after `before_id` on `branch` (the
+/// turn's original prompt — stopping even on image-only prompts so a mid-turn steer is never grabbed).
+priv fn find_turn_prompt_after(
+    branch: [sanguine.core.SessionEntry],
+    before_id: str,
+) -> Option<(str, Vec<sanguine.core.ContentBlock>)> {
     let start_idx: u64 = if before_id.is_empty() {
         0u64
     } else {
@@ -86,8 +98,12 @@ priv fn find_turn_prompt_after(branch: [sanguine.core.SessionEntry], before_id: 
     for i in start_idx..branch.len() {
         if branch[i].kind is .Message { msg } && msg.role == .User {
             let txt = msg.first_text()
-            if !txt.is_empty() {
-                return .Some(txt)
+            let imgs: Vec<sanguine.core.ContentBlock> = []
+            for b in msg.blocks {
+                if b is .Image { .. } { imgs.push(b.clone()) }
+            }
+            if !txt.is_empty() || !imgs.is_empty() {
+                return .Some((txt, move imgs))
             }
         }
     }
@@ -115,7 +131,7 @@ priv struct RewindPrep {
     pub prev_leaf: Option<str>
     pub prev_mode: sanguine.core.ExecutionMode
     pub prev_len: u64
-    pub turn_prompt: Option<str>
+    pub turn_prompt: Option<(str, Vec<sanguine.core.ContentBlock>)>
 }
 
 priv enum RewindPrepResult {
@@ -126,6 +142,7 @@ priv enum RewindPrepResult {
 priv enum RewindCommitResult {
     Ok {
         leaf_id: str
+        mode: sanguine.core.ExecutionMode
         tree_rows: Vec<sanguine.core.TreeRowSnapshot>
         ckpt_rows: Vec<CheckpointRow>
         transcript: Vec<TranscriptItem>
@@ -135,7 +152,8 @@ priv enum RewindCommitResult {
     Failed { message: str }
 }
 
-/// Computes unified diff preview for `oid` off the UI thread and sends `RewindDiffLoaded`.
+/// Computes unified diff preview for `oid` off the UI thread and sends `RewindDiffLoaded`,
+/// skipping superseded previews when rapid arrow-key navigation moved to a newer `oid`.
 pub fn WorkerCtx.preview_rewind(
     w: WorkerCtx,
     oid: str,
@@ -143,6 +161,12 @@ pub fn WorkerCtx.preview_rewind(
     terminal.TermWakeSys,
     sanguine.core.CheckpointStore,
 } {
+    if w.latest_preview_oid is .Some(latest) {
+        let wanted = std.sync.Shared.with_mutex(latest) { cur => cur.clone() }
+        if !wanted.is_empty() && wanted != oid {
+            return
+        }
+    }
     let cwd = std.sync.Shared.with_mutex(w.sess) { s => s.cwd.clone() }
     let diff_text = match (try sanguine.core.CheckpointStore.diff_preview(cwd, oid)) {
         .Ok(d) => if d.trim().is_empty() { "(no workspace file differences from this checkpoint)" } else { d }
@@ -154,16 +178,18 @@ pub fn WorkerCtx.preview_rewind(
 /// Transactionally executes `/rewind`:
 /// - Restores files (for `FilesOnly` / `Both`) without cancelling mid-restore.
 /// - Moves the session branch (for `ConversationOnly` / `Both`) or records `<context-update>`
-///   naming restored files (for `FilesOnly`) and persists.
+///   naming restored files (for `FilesOnly`), records the pre-rewind `safety_oid` as an undoable
+///   checkpoint, syncs `live_mode`, and persists.
 /// - On ANY file-restore or `persist()` failure, rolls back files via `rollback_to_safety`,
 ///   restores `active_leaf` / `mode` / uncommitted tree entries, skips `state.restore`, and
-///   emits `UiMsg.RewindFailed { restore_prompt }`.
+///   emits `UiMsg.RewindFailed { restore_prompt, restore_images }`.
 pub fn WorkerCtx.execute_rewind(
     w: WorkerCtx,
     entry_id: str,
     oid: str,
     scope: sanguine.core.RewindScope,
     saved_prompt: str,
+    saved_images: [sanguine.core.ContentBlock],
     tok: std.tasks.CancelToken,
 ) needs {
     terminal.TermWakeSys,
@@ -172,6 +198,7 @@ pub fn WorkerCtx.execute_rewind(
     std.tasks.Tasks,
     sanguine.core.CheckpointStore,
 } {
+    let saved_imgs_vec = saved_images.to_vec()
     let prep_res = std.sync.Shared.with_mutex(w.sess) { s =>
         let .Some(entry) = s.tree.get_entry(entry_id) else {
             return RewindPrepResult.Err { message: "checkpoint entry `$entry_id` not found" }
@@ -203,24 +230,21 @@ pub fn WorkerCtx.execute_rewind(
     let prep = match move prep_res {
         .Ready { prep: p } => move p
         .Err { message } => {
-            w.tell(.RewindFailed { message, restore_prompt: saved_prompt.clone() })
+            w.tell(.RewindFailed { message, restore_prompt: saved_prompt.clone(), restore_images: move saved_imgs_vec })
             return
         }
     }
 
-    let restored_files: Vec<str> = if scope == .FilesOnly {
-        let diff_txt = (try sanguine.core.CheckpointStore.diff_preview(prep.cwd, prep.target_oid)).ok() ?? ""
-        extract_diff_paths(diff_txt)
-    } else {
-        []
-    }
-
+    let restored_files: Vec<str> = []
     let safety_oid = ""
     if scope == .FilesOnly || scope == .Both {
         match (try sanguine.core.CheckpointStore.restore_with_rollback(prep.cwd, prep.target_oid)) {
-            .Ok(soid) => safety_oid = soid
+            .Ok(r) => {
+                safety_oid = r.safety_oid
+                restored_files = move r.files
+            }
             .Err(e) => {
-                w.tell(.RewindFailed { message: e.message, restore_prompt: saved_prompt.clone() })
+                w.tell(.RewindFailed { message: e.message, restore_prompt: saved_prompt.clone(), restore_images: move saved_imgs_vec })
                 return
             }
         }
@@ -232,9 +256,7 @@ pub fn WorkerCtx.execute_rewind(
             if !s.select_branch(prep.before_id, ts) {
                 return RewindCommitResult.Failed { message: "target branch node `${prep.before_id}` not found" }
             }
-            for e in s.active_branch() {
-                if e.kind is .ModeSwitch { mode } { s.mode = mode }
-            }
+            let _ = s.replay_mode_from_branch()
         } else {
             let short = short_oid_label(prep.target_oid)
             let files_desc = if restored_files.is_empty() {
@@ -244,6 +266,17 @@ pub fn WorkerCtx.execute_rewind(
             }
             let body = "The user rewound workspace files to checkpoint `${short}` (${prep.note}). Restored files: ${files_desc}. Re-read affected files before assuming earlier edits are still on disk."
             s.append_context_note(body, ts)
+        }
+
+        // Record pre-rewind safety snapshot as an undoable checkpoint when files were restored.
+        if (scope == .FilesOnly || scope == .Both) && !safety_oid.is_empty() {
+            let undo_before = prep.prev_leaf.clone() ?? ""
+            let undo_id = s.tree.append(s.active_leaf.clone(), ts, .Checkpoint {
+                oid: safety_oid.clone(),
+                before_id: undo_before,
+                note: "pre-rewind safety snapshot (undo ${short_oid_label(prep.target_oid)})",
+            })
+            s.active_leaf = .Some(undo_id)
         }
 
         if s.persist() is .Some(err_warn) {
@@ -265,6 +298,7 @@ pub fn WorkerCtx.execute_rewind(
         }
         RewindCommitResult.Ok {
             leaf_id: s.active_leaf.clone() ?? "",
+            mode: s.mode,
             tree_rows: sanguine.agent.build_tree_rows(s),
             ckpt_rows: build_checkpoint_rows(s),
             transcript: build_branch_transcript(s),
@@ -275,27 +309,42 @@ pub fn WorkerCtx.execute_rewind(
 
     match move commit_res {
         .Failed { message } => {
+            let final_msg = message
             if (scope == .FilesOnly || scope == .Both) && !safety_oid.is_empty() {
-                if (try sanguine.core.CheckpointStore.rollback_to_safety(prep.cwd, safety_oid)) is .Err(_) {}
+                if (try sanguine.core.CheckpointStore.rollback_to_safety(prep.cwd, safety_oid)) is .Err(rb_err) {
+                    final_msg = "${final_msg}; rollback failed (${rb_err.message}) — safety snapshot saved at `${safety_oid}`"
+                }
             }
-            w.tell(.RewindFailed { message, restore_prompt: saved_prompt.clone() })
+            w.tell(.RewindFailed { message: final_msg, restore_prompt: saved_prompt.clone(), restore_images: move saved_imgs_vec })
         }
-        .Ok { leaf_id, tree_rows, ckpt_rows, transcript, budget, ext_states } => {
+        .Ok { leaf_id, mode, tree_rows, ckpt_rows, transcript, budget, ext_states } => {
             if scope != .FilesOnly {
+                std.sync.Shared.with(w.live_mode) { a =>
+                    std.sync.Atomic.store(a, mode.to_u8(), .SeqCst)
+                }
+                w.tell(.ModeUpdated { mode })
                 std.sync.Shared.with_mutex(w.ext) { mut h =>
                     h.replay_state(ext_states.view_of(), .Some(tok))
                 }
             }
-            let given_prompt: Option<str> = if scope == .FilesOnly { .None } else { prep.turn_prompt }
+            let (given_prompt, given_images): (Option<str>, Vec<sanguine.core.ContentBlock>) = if scope == .FilesOnly {
+                (.None, [])
+            } else {
+                match prep.turn_prompt {
+                    .Some((t, imgs)) => (.Some(t), imgs)
+                    .None => (.None, [])
+                }
+            }
             w.tell(.RewindApplied {
                 leaf_id,
                 scope,
                 transcript: move transcript,
                 prompt: given_prompt,
+                prompt_images: move given_images,
             })
             w.tell(.AgentEv { ev: .TreeUpdate { rows: move tree_rows } })
             w.tell(.CheckpointRows { rows: move ckpt_rows })
-            w.tell(.AgentEv { ev: .BudgetUpdate { budget } })
+            w.tell(.AgentEv { ev: .BudgetUpdate { budget, replace_total: true } })
             w.tell(.StatusNotice { text: "rewound (${scope_label(scope)}) to ${short_oid_label(prep.target_oid)}" })
         }
     }

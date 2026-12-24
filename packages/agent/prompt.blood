@@ -112,9 +112,12 @@ priv fn sendable(msg: sanguine.core.Message, keep_reasoning: bool) -> sanguine.c
                 content: output_blocks(content.view_of()),
                 is_error,
             })
-            // OpenAI refuses an output item whose reasoning is missing. The text and tool calls it
-            // stands for are blocks of their own and are sent without it.
-            .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => if keep_reasoning {
+            // OpenAI refuses an output item whose reasoning is missing; Gemini requires per-tool-call
+            // `extra_content:*` thought signatures whenever those tool calls stay in the request.
+            .Thinking { .. } | .RedactedThinking { .. } => if keep_reasoning {
+                kept.push(b.clone())
+            }
+            .ProviderItem { kind, .. } => if keep_reasoning || kind.starts_with("extra_content:") {
                 kept.push(b.clone())
             }
             _ => kept.push(b.clone())

@@ -78,20 +78,21 @@ priv fn compact_summary_line(ex: CompactionExtraction) -> str {
     single_line_preview(base, 140u64)
 }
 
-/// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline.
-/// - When `in_tool_loop` is true, nothing runs below `cfg.tier1_pct` so active turn reasoning is preserved.
-/// - Calls `apply_tier0` to append any `ObservationMask` and rebuild the post-mask branch, request,
-///   and token count so Tier 1 sees the exact current bytes.
-pub fn run_auto_compaction(
+/// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline with notice forwarding and fail-closed
+/// `decision_error` gating only for Tier 1 (so zero-LLM Tier 0 still runs when `decision_model`
+/// is misconfigured).
+pub fn run_auto_compaction_with_notice(
     session_id: str,
     cfg: sanguine.llm.CompactionConfig,
     in_tool_loop: bool,
     session: DecisionModelTarget,
     decision: Option<DecisionModelTarget>,
+    decision_error: Option<str>,
     move branch: Vec<sanguine.core.SessionEntry>,
     move req: sanguine.llm.ChatRequest,
     total_tokens: u64,
     apply_tier0: |Vec<sanguine.core.MaskedPart>, str, u64| -> (Vec<sanguine.core.SessionEntry>, sanguine.llm.ChatRequest, u64),
+    on_notice: |str| -> (),
     cancel: std.tasks.CancelToken,
 ) -> CompactionRunOutcome needs {
     sanguine.llm.LlmTransport,
@@ -133,8 +134,12 @@ pub fn run_auto_compaction(
     if pct < cfg.tier1_pct {
         return .NotNeeded
     }
+    if decision_error is .Some(err_msg) {
+        return .Failed { message: err_msg.clone() }
+    }
 
-    match run_tier1_extract(
+    on_notice("compacting context (${pct}% of ${n_ctx} tokens)...")
+    match run_tier1_extract_with_notice(
         session_id,
         "auto",
         branch.view_of(),
@@ -144,6 +149,7 @@ pub fn run_auto_compaction(
         cur_tokens,
         "",
         cancel,
+        on_notice,
     ) {
         .Vetoed { reason } => .Vetoed { reason }
         .Cancelled => .Cancelled
@@ -164,16 +170,17 @@ pub fn run_auto_compaction(
     }
 }
 
-/// Runs Tier 1 + Tier 2 compaction unconditionally (for manual `/compact` or overflow recovery).
-pub fn run_manual_compaction(
+/// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline with silent notices.
+pub fn run_auto_compaction(
     session_id: str,
-    trigger: str,
-    branch: [sanguine.core.SessionEntry],
-    request: sanguine.llm.ChatRequest,
+    cfg: sanguine.llm.CompactionConfig,
+    in_tool_loop: bool,
     session: DecisionModelTarget,
     decision: Option<DecisionModelTarget>,
+    move branch: Vec<sanguine.core.SessionEntry>,
+    move req: sanguine.llm.ChatRequest,
     total_tokens: u64,
-    instructions: str,
+    apply_tier0: |Vec<sanguine.core.MaskedPart>, str, u64| -> (Vec<sanguine.core.SessionEntry>, sanguine.llm.ChatRequest, u64),
     cancel: std.tasks.CancelToken,
 ) -> CompactionRunOutcome needs {
     sanguine.llm.LlmTransport,
@@ -183,7 +190,33 @@ pub fn run_manual_compaction(
     std.sys.Clock,
     std.tasks.Tasks,
 } {
-    match run_tier1_extract(
+    run_auto_compaction_with_notice(
+        session_id, cfg, in_tool_loop, session, decision, .None,
+        move branch, move req, total_tokens, apply_tier0, { _ => {} }, cancel,
+    )
+}
+
+/// Runs Tier 1 + Tier 2 compaction unconditionally with notice forwarding.
+pub fn run_manual_compaction_with_notice(
+    session_id: str,
+    trigger: str,
+    branch: [sanguine.core.SessionEntry],
+    request: sanguine.llm.ChatRequest,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    total_tokens: u64,
+    instructions: str,
+    cancel: std.tasks.CancelToken,
+    on_notice: |str| -> (),
+) -> CompactionRunOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    match run_tier1_extract_with_notice(
         session_id,
         trigger,
         branch,
@@ -193,6 +226,7 @@ pub fn run_manual_compaction(
         total_tokens,
         instructions,
         cancel,
+        on_notice,
     ) {
         .Vetoed { reason } => .Vetoed { reason }
         .Cancelled => .Cancelled
@@ -211,4 +245,29 @@ pub fn run_manual_compaction(
             }
         }
     }
+}
+
+/// Runs Tier 1 + Tier 2 compaction unconditionally with silent notices.
+pub fn run_manual_compaction(
+    session_id: str,
+    trigger: str,
+    branch: [sanguine.core.SessionEntry],
+    request: sanguine.llm.ChatRequest,
+    session: DecisionModelTarget,
+    decision: Option<DecisionModelTarget>,
+    total_tokens: u64,
+    instructions: str,
+    cancel: std.tasks.CancelToken,
+) -> CompactionRunOutcome needs {
+    sanguine.llm.LlmTransport,
+    sanguine.core.ArtifactStore,
+    sanguine.core.HookBus,
+    std.sys.Random,
+    std.sys.Clock,
+    std.tasks.Tasks,
+} {
+    run_manual_compaction_with_notice(
+        session_id, trigger, branch, request, session, decision, total_tokens, instructions, cancel,
+        { _ => {} },
+    )
 }

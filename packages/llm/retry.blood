@@ -15,7 +15,7 @@ pub enum RetryDecision {
 pub enum StreamOutcome {
     Completed
     Cancelled
-    Failed { message: str, transport_err: Option<TransportError> = .None }
+    Failed { message: str, transport_err: Option<TransportError> = .None, sse_error_code: Option<str> = .None }
 }
 
 priv fn is_non_retryable_code(code: str) -> bool {
@@ -206,33 +206,18 @@ pub fn is_retryable_sse_error(kind: str, message: str) -> bool {
     m.contains("overloaded") || m.contains("rate limit") || m.contains("temporarily unavailable")
 }
 
-/// True when the provider rejected the request because it exceeds the model's context window.
-pub fn is_context_overflow(err: TransportError) -> bool {
-    let .HttpStatus { status, body, error_code, .. } = err else {
-        return false
-    }
-    if status == 413u16 {
+/// True when an error code or provider error message indicates context window overflow
+/// (works for both HTTP error responses and HTTP 200 SSE stream errors).
+pub fn is_context_overflow_error(code: str, message: str) -> bool {
+    let lc = std.text.ascii_lower_str(code.trim())
+    if !lc.is_empty() && (lc.contains("context_length_exceeded")
+        || lc.contains("model_context_window_exceeded")
+        || lc.contains("exceed_context_size")
+        || lc.contains("prompt_too_long")
+        || lc.contains("request_too_large")) {
         return true
     }
-    let code_opt: Option<str> = match error_code {
-        .Some(c) if !c.trim().is_empty() => .Some(c.trim())
-        _ => extract_provider_error_code(body)
-    }
-    if code_opt is .Some(code) {
-        let lc = std.text.ascii_lower_str(code)
-        if lc.contains("context_length_exceeded")
-            || lc.contains("model_context_window_exceeded")
-            || lc.contains("exceed_context_size")
-            || lc.contains("prompt_too_long")
-            || lc.contains("request_too_large")
-        {
-            return true
-        }
-    }
-    if status != 400u16 && status != 422u16 && status != 500u16 {
-        return false
-    }
-    let low = std.text.ascii_lower_str(body)
+    let low = std.text.ascii_lower_str(message)
     low.contains("prompt is too long")
         || low.contains("maximum context length")
         || low.contains("context_length_exceeded")
@@ -244,6 +229,27 @@ pub fn is_context_overflow(err: TransportError) -> bool {
         || (low.contains("input token count") && low.contains("exceeds"))
         || low.contains("reduce the length of the messages")
         || low.contains("request exceeds the maximum size")
+}
+
+/// True when the provider rejected the request because it exceeds the model's context window.
+pub fn is_context_overflow(err: TransportError) -> bool {
+    let .HttpStatus { status, body, error_code, .. } = err else {
+        return false
+    }
+    if status == 413u16 {
+        return true
+    }
+    let code = match error_code {
+        .Some(c) if !c.trim().is_empty() => c.trim()
+        _ => extract_provider_error_code(body) ?? ""
+    }
+    if !code.is_empty() && is_context_overflow_error(code, "") {
+        return true
+    }
+    if status != 400u16 && status != 422u16 && status != 500u16 {
+        return false
+    }
+    is_context_overflow_error("", body)
 }
 
 priv fn sample_jitter_u16() -> u16 needs { std.sys.Random } {
@@ -398,7 +404,8 @@ pub fn stream_with_retry(
                 continue
             }
             let msg = if ek.is_empty() { em } else { "${ek}: ${em}" }
-            return .Failed { message: msg, transport_err: .None }
+            let code_opt: Option<str> = if ek.is_empty() { .None } else { .Some(ek) }
+            return .Failed { message: msg, transport_err: .None, sse_error_code: code_opt }
         }
         if !saw_done {
             return .Failed {

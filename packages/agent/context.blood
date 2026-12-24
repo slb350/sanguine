@@ -21,8 +21,8 @@ priv fn dispatch_spec() -> sanguine.core.ToolSpec {
 pub fn recall_spec() -> sanguine.core.ToolSpec {
     sanguine.core.ToolSpec {
         name: RECALL_TOOL,
-        description: "Search (`query`) or expand (`around_id`, `limit`) earlier compacted turns on the active session branch without mutating history.",
-        schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive substring to search in earlier turns\"},\"around_id\":{\"type\":\"string\",\"description\":\"Session entry ID to expand surrounding turns around\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to return (default 8, max 50)\"}}}",
+        description: "Search (`query`) or expand (`around_id`, `limit`, `offset`) earlier compacted turns on the active session branch without mutating history.",
+        schema_json: "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Case-insensitive substring to search in earlier turns\"},\"around_id\":{\"type\":\"string\",\"description\":\"Session entry ID to expand surrounding turns around\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum entries to return (default 8, max 50)\"},\"offset\":{\"type\":\"integer\",\"description\":\"Byte offset into a single long entry when expanding around_id (default 0)\"}}}",
         mutating: false,
         parallel_safe: true,
     }
@@ -144,8 +144,24 @@ priv fn known_digests(branch: [sanguine.core.SessionEntry]) -> Map<str, str> {
         found
     }
     if latest_ckpt is .Some(ci) {
-        // Pre-compaction ContextUpdates (including loaded skill bodies) were compacted away; only
-        // ContextUpdates strictly after the CompactionCheckpoint still apply live.
+        // Pre-compaction ContextUpdates (including loaded skill bodies) were compacted away,
+        // except skills loaded in the uncompacted tail strictly between compacted_up_to_id and ci.
+        if branch[ci].kind is .CompactionCheckpoint { compacted_up_to_id, .. } {
+            let tail_start: Option<u64> = for k in 0..ci {
+                if branch[k].id == compacted_up_to_id { break .Some(k + 1u64) }
+            } else { .None }
+            if tail_start is .Some(ts) {
+                for k in ts..ci {
+                    if branch[k].kind is .ContextUpdate { parts, .. } {
+                        for p in parts {
+                            if p.key.starts_with("skill:") {
+                                known.insert(p.key.clone(), p.digest.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
         scan_from = ci + 1u64
     }
     for i in scan_from..branch.len() {

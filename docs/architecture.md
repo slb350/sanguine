@@ -10,7 +10,7 @@ sanguine.core      (caps: []) — messages, .jsonl SessionTree (ObservationMask,
   │     └── env/cmd resolver, file-locked 0600 auth.json, RFC 7636 PKCE OAuth 2.0/2.1
   ├── sanguine.llm     (caps: []) — ModelRegistry, TOML config, WHATWG SSE, Anthropic & OpenAI/Local codecs, Retry-After pre-stream retries
   │     └── sanguine.curl (FFI: system libcurl) — audited OS TLS streaming + response header capture
-  ├── sanguine.compaction (deps: core, llm; caps: []) — Tier 0 lossless masking, Tier 1 pre_compact + decision-model extraction, Tier 2 briefings & recall_branch
+  ├── sanguine.compaction (deps: core, llm; caps: [.Clock, .Scheduler]) — Tier 0 lossless masking, Tier 1 pre_compact + decision-model extraction, Tier 2 briefings & recall_branch
   ├── sanguine.ext     (deps: core, auth, llm, curl, jsonrpc, toml)
   │     ├── trust.blood          — SHA-256 ~/.sanguine/trusted-repos.json gate (trust_refs.blood finds the files configs run)
   │     ├── credentials.blood    — API key lookup and OAuth token refresh
@@ -32,7 +32,7 @@ sanguine.core      (caps: []) — messages, .jsonl SessionTree (ObservationMask,
 
 1. **Zero `unsafe` in `.blood`:** The only C code in the repository is the minimal C11 `libcurl` wrapper in `packages/curl/c/sanguine_curl.c`, ensuring all real cloud API keys, OAuth exchanges, and remote MCP requests travel over audited OS TLS.
 2. **Compile-time capability isolation:**
-   - `sanguine.core`, `sanguine.llm`, and `sanguine.compaction` declare `caps: []` — pure logic, 100% deterministic (with `LlmTransport`/`ArtifactStore`/`HookBus` threaded purely through Blood `needs` effects).
+   - `sanguine.core` and `sanguine.llm` declare `caps: []` — pure logic, 100% deterministic; `sanguine.compaction` declares only `caps: [.Clock, .Scheduler]` (for retry backoff/jitter and cancellation waits), with `LlmTransport`/`ArtifactStore`/`HookBus` threaded purely through Blood `needs` effects.
    - `sanguine.interop` declares `caps: [.Fs, .Env]` — Blood proves at compile time it cannot spawn processes or open sockets.
    - `run_read`, `run_bash`, and MCP decoders carry no `ArtifactStore` effect, enforcing at compile time that raw tool images are deferred until after `tool_result` hooks approve them.
 3. **Linear resource cleanup:** `CurlTransfer`, `pty.Pty`, `std.sys.IoChild`, `RpcProc`, `ExtensionHost`, and `McpManager` are linear types (released via `defer` or `Shared.release_mutex_with`), preventing leaked file descriptors, orphaned subprocesses, or lingering `SIGPIPE` guards.
@@ -78,7 +78,7 @@ Quitting cancels the scope that `worker_loop` runs in. Every RPC wait checks `st
 
 - **Tier 0 — Lossless observation & image masking (`tier0.blood`, default 55% of `n_ctx`):** Runs zero LLM calls. Preserves the newest 20% of `n_ctx`, unified diffs, and user-attached images; offloads oversized older tool outputs (`>2 KiB`) and tool images to `ArtifactStore` and records a reversible `EntryKind.ObservationMask` without altering the frozen `PromptPrefix` (dropping stale signed reasoning from the first edited turn forward). Inside an active tool loop, Tier 0 stays silent below `tier1_pct` so active reasoning is never disturbed.
 - **Tier 1 — `pre_compact` hooks & structured `decision` model extraction (`tier1.blood`, default 75% of `n_ctx`):** Fires awaited `pre_compact` hooks (supporting `deny` vetoes and merged `compact_hints` `pinned_items`/`guidance`), snaps valid cut points only at clean turn/checkpoint boundaries (never mid tool-use/result pair), and invokes either the configured `decision_model` (fail-closed if credentials are missing) or the active session model (reusing prompt cache prefix) to extract structured `CompactionExtraction` JSON with zero artificial `max_tokens` cap.
-- **Tier 2 — Reversible tree checkpoints & `recall_session` (`pipeline.blood`, `recall.blood`, `agent/compact.blood`):** Appends an `EntryKind.CompactionCheckpoint` + fresh `PromptPrefix` (exposing the parallel-safe `recall_session` tool only after compaction). The briefing preserves verbatim user prompts (newest first, up to 20% of `n_ctx`), user image attachments, loaded skill names (`load_skill` reload hint), and `pre_compact` pins. Auto-compaction enforces a +10% growth brake after failure/veto/low gain, recovers once on provider context overflow, and `/tree` branching to any pre-compaction node restores raw verbatim history.
+- **Tier 2 — Reversible tree checkpoints & `recall_session` (`pipeline.blood`, `recall.blood`, `agent/compact.blood`):** Appends an `EntryKind.CompactionCheckpoint` + fresh `PromptPrefix` (exposing the parallel-safe `recall_session` tool only after compaction). The briefing preserves verbatim user prompts chronologically via proportional water-filling (`4 KiB`–`32 KiB`, keeping short prompts verbatim), user image attachments, loaded skill names (`load_skill` reload hint), and `pre_compact` pins. Auto-compaction enforces a +10% growth brake after failure/veto/low gain, recovers once on provider context overflow, and `/tree` branching to any pre-compaction node restores raw verbatim history.
 
 ## Shadow-Git Checkpoints & Transactional `/rewind`
 

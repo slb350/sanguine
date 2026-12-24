@@ -23,7 +23,13 @@ pub enum EventOutcome {
     SwitchModel { selector: str }
     SwitchBranch { leaf_id: str }
     PreviewRewind { entry_id: str, oid: str }
-    ConfirmRewind { entry_id: str, oid: str, scope: sanguine.core.RewindScope, saved_prompt: str }
+    ConfirmRewind {
+        entry_id: str
+        oid: str
+        scope: sanguine.core.RewindScope
+        saved_prompt: str
+        saved_images: Vec<sanguine.core.ContentBlock> = []
+    }
     Approval { id: u64, decision: sanguine.core.ApprovalDecision }
 }
 
@@ -73,7 +79,22 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             .Redraw
         }
         .ImageAttached { block } => {
+            if s.pastes_in_flight > 0u64 {
+                s.pastes_in_flight -= 1u64
+            }
             s.attach_pending_image(move block)
+            .Redraw
+        }
+        .PasteDone { block, notice } => {
+            if s.pastes_in_flight > 0u64 {
+                s.pastes_in_flight -= 1u64
+            }
+            match move block {
+                .Some(b) => s.attach_pending_image(move b)
+                .None => if !notice.is_empty() {
+                    s.status_notice = sanitize_display_text(notice)
+                }
+            }
             .Redraw
         }
         .ExtWidgetUpdate { update } => {
@@ -106,6 +127,14 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.model_supports_images = supports_images
             .Redraw
         }
+        .ModeUpdated { mode } => {
+            s.mode = mode
+            .Redraw
+        }
+        .TranscriptReplaced { items } => {
+            s.replace_transcript(move items)
+            .Redraw
+        }
         .CompactionUpdated { note } => {
             s.last_compaction_note = sanitize_display_text(note)
             .Redraw
@@ -117,22 +146,28 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
         .RewindDiffLoaded { oid, diff } => {
             if s.rewind_diff_oid == oid {
                 s.rewind_diff_text = diff
+                s.rewind_diff_loaded = true
             }
             .Redraw
         }
-        .RewindApplied { scope, transcript, prompt, .. } => {
+        .RewindApplied { scope, transcript, prompt, prompt_images, .. } => {
+            s.rewind_saved_prompt = ""
+            s.rewind_saved_images.clear()
             if scope != .FilesOnly {
                 s.replace_transcript(move transcript)
             }
-            if prompt is .Some(p) && !p.is_empty() {
-                s.take_back(p)
+            let p_txt = prompt ?? ""
+            if !p_txt.is_empty() || !prompt_images.is_empty() {
+                s.take_back_with_images(p_txt, prompt_images.view_of())
             }
             .Redraw
         }
-        .RewindFailed { message, restore_prompt } => {
+        .RewindFailed { message, restore_prompt, restore_images } => {
+            s.rewind_saved_prompt = ""
+            s.rewind_saved_images.clear()
             s.status_notice = "rewind failed: ${sanitize_display_text(message)}"
-            if !restore_prompt.is_empty() {
-                s.take_back(restore_prompt)
+            if !restore_prompt.is_empty() || !restore_images.is_empty() {
+                s.take_back_with_images(restore_prompt, restore_images.view_of())
             }
             .Redraw
         }
@@ -266,6 +301,7 @@ pub fn handle_terminal_event(
                             let row = st.checkpoint_rows[st.rewind_picker_idx]
                             st.rewind_diff_oid = row.oid.clone()
                             st.rewind_diff_text = "loading diff preview..."
+                            st.rewind_diff_loaded = false
                             return .PreviewRewind { entry_id: row.entry_id.clone(), oid: row.oid.clone() }
                         }
                         return .Redraw
@@ -276,6 +312,7 @@ pub fn handle_terminal_event(
                             let row = st.checkpoint_rows[st.rewind_picker_idx]
                             st.rewind_diff_oid = row.oid.clone()
                             st.rewind_diff_text = "loading diff preview..."
+                            st.rewind_diff_loaded = false
                             return .PreviewRewind { entry_id: row.entry_id.clone(), oid: row.oid.clone() }
                         }
                         return .Redraw
@@ -290,16 +327,28 @@ pub fn handle_terminal_event(
                         .None
                     }
                     if chosen_scope is .Some(scope) {
+                        if !st.rewind_diff_loaded {
+                            return .Redraw
+                        }
                         st.overlay = .None
                         if st.rewind_picker_idx < st.checkpoint_rows.len() {
                             let row = st.checkpoint_rows[st.rewind_picker_idx]
-                            let saved = st.rewind_saved_prompt.clone()
-                            st.rewind_saved_prompt = ""
+                            let (saved_p, saved_imgs): (str, Vec<sanguine.core.ContentBlock>) = if scope == .FilesOnly {
+                                ("", [])
+                            } else {
+                                let draft_txt = st.input.text()
+                                st.input.clear()
+                                let draft_imgs = std.mem.take(mut st.pending_images)
+                                st.rewind_saved_prompt = draft_txt.clone()
+                                st.rewind_saved_images = draft_imgs.clone()
+                                (draft_txt, move draft_imgs)
+                            }
                             return .ConfirmRewind {
                                 entry_id: row.entry_id.clone(),
                                 oid: row.oid.clone(),
                                 scope,
-                                saved_prompt: saved,
+                                saved_prompt: saved_p,
+                                saved_images: move saved_imgs,
                             }
                         }
                         return .Redraw
@@ -345,6 +394,7 @@ pub fn handle_terminal_event(
                 return .ToggleFullscreen
             }
             if code == 'v' && (mods & 4u8) != 0 {
+                st.pastes_in_flight += 1u64
                 st.status_notice = "reading clipboard image..."
                 return .PasteImage
             }
@@ -375,6 +425,11 @@ pub fn handle_terminal_event(
                 st.input.clear()
                 let was_fs = st.fullscreen
                 let as_followup = (mods & 2u8) != 0
+                if st.pastes_in_flight > 0u64 && !is_slash_command_candidate(txt.trim()) {
+                    st.held_submit = .Some((txt, as_followup))
+                    st.status_notice = "waiting for clipboard image before sending..."
+                    return .Redraw
+                }
                 let act = submit_input(mut st, txt, as_followup)
                 if st.pending_unknown_slash {
                     st.pending_unknown_slash = false
@@ -392,6 +447,7 @@ pub fn handle_terminal_event(
                 }
                 if st.pending_paste_image {
                     st.pending_paste_image = false
+                    st.pastes_in_flight += 1u64
                     return .PasteImage
                 }
                 if st.pending_rewind_preview is .Some(pair) {

@@ -1,0 +1,344 @@
+namespace sanguine.compaction.tests
+
+test "Tier 0 masks oversized ArtifactRef previews, preserves Gemini extra_content signatures, and redacts DecisionModelTarget Show" {
+    // M1: DecisionModelTarget Show must never leak api_key
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let target = sanguine.compaction.DecisionModelTarget {
+        spec: spec.clone(),
+        thinking: lvl,
+        api_key: "sk-secret-decision-token-42",
+    }
+    let shown = std.text.show(target)
+    assert !shown.contains("sk-secret-decision-token-42")
+    assert shown.contains("[REDACTED]")
+
+    // I10 / Carbon C4: strip_reasoning_blocks preserves Gemini extra_content:* ProviderItem
+    let msg = sanguine.core.Message {
+        role: .Assistant,
+        blocks: [
+            .Thinking { text: "t", signature: .Some("sig") },
+            .RedactedThinking { data: "red" },
+            .ProviderItem { provider: "openai", kind: "reasoning", item_json: "{}" },
+            .ProviderItem { provider: "google", kind: "extra_content:call_1", item_json: "{\"google\":{\"thought_signature\":\"gem_sig_1\"}}" },
+            .ToolUse { id: "call_1", name: "read", args_json: "{}" },
+        ],
+    }
+    let stripped = sanguine.compaction.strip_reasoning_blocks(msg)
+    assert stripped.blocks.len() == 2u64
+    assert stripped.blocks[0] is .ProviderItem { kind: "extra_content:call_1", .. }
+    assert stripped.blocks[1] is .ToolUse { id: "call_1", .. }
+
+    // I3: Tier 0 masks oversized ArtifactRef preview keeping its existing artifact_id
+    provide { std.sys.MemFs, sanguine.core.ArtifactStore.Fs("/sessions") } {
+        let tree = sanguine.core.SessionTree.new()
+        let u1 = tree.append(.None, 1u64, user_msg("run big command"))
+        let a1 = tree.append(.Some(u1), 2u64, assistant_msg([.ToolUse { id: "b1", name: "bash", args_json: "{}" }]))
+        let big_preview = std.text.repeat("X", 28_000)
+        let t1 = tree.append(.Some(a1), 3u64, tool_msg("b1", [
+            .ArtifactRef { artifact_id: "existing-art.txt", preview: big_preview, byte_len: 90_000u64 },
+        ]))
+        let u2 = tree.append(.Some(t1), 4u64, user_msg(std.text.repeat("r", 8_000)))
+        let a2 = tree.append(.Some(u2), 5u64, assistant_msg([.ToolUse { id: "b2", name: "read", args_json: "{}" }]))
+        let t2 = tree.append(.Some(a2), 6u64, tool_msg("b2", [.Text { text: "recent tool ok" }]))
+        let a3 = tree.append(.Some(t2), 7u64, assistant_msg([.Text { text: "recent" }]))
+        let branch = tree.branch_path(a3)?
+
+        match sanguine.compaction.run_tier0_mask("s_artref", branch.view_of(), 10_000u64) {
+            .Masked { masks, tokens_freed, .. } => {
+                assert masks.len() == 1u64
+                assert tokens_freed > 1_000u64
+                assert masks[0].replacement is .ArtifactRef { artifact_id, preview, byte_len }
+                    && artifact_id == "existing-art.txt"
+                    && preview.len() <= sanguine.compaction.TIER0_PREVIEW_BYTES
+                    && byte_len == 90_000u64
+            }
+            .NoOp => assert false
+        }
+    }
+}
+
+test "cut_candidates closes interrupted tool calls and excludes trailing unanswered prompt on auto trigger" {
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("turn 1"))
+    // Interrupted tool call (no matching ToolResult!)
+    let a1 = tree.append(.Some(u1), 2u64, assistant_msg([.ToolUse { id: "orphan_1", name: "read", args_json: "{}" }]))
+    let u2 = tree.append(.Some(a1.clone()), 3u64, user_msg("turn 2 after crash"))
+    let a2 = tree.append(.Some(u2), 4u64, assistant_msg([.Text { text: "recovered answer" }]))
+    let u3 = tree.append(.Some(a2.clone()), 5u64, user_msg("new unanswered prompt"))
+    let branch = tree.branch_path(u3)?
+
+    // I4: interrupted tool call a1 is closed when u2 arrives, so u2 and a2 ARE valid candidates!
+    let all_cands = sanguine.compaction.cut_candidates(branch.view_of())
+    assert all_cands.any({ c => c.entry_id == a2 })
+    assert !all_cands.any({ c => c.entry_id == a1 })
+
+    // I17 / Carbon I12: auto trigger excludes trailing unanswered user prompt u3
+    let auto_cands = sanguine.compaction.cut_candidates_for_trigger(branch.view_of(), "auto")
+    assert !auto_cands.any({ c => c.entry_id == u3 })
+    assert auto_cands.any({ c => c.entry_id == a2 })
+}
+
+test "collect_survival_bundle preserves load_skill tool calls across two consecutive compactions" {
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("help me with blood"))
+    let a1 = tree.append(.Some(u1), 2u64, assistant_msg([
+        .ToolUse { id: "sk1", name: "load_skill", args_json: "{\"name\":\"blood-idioms\"}" },
+    ]))
+    let t1 = tree.append(.Some(a1), 3u64, tool_msg("sk1", [.Text { text: "skill body" }]))
+    let a2 = tree.append(.Some(t1), 4u64, assistant_msg([.Text { text: "loaded" }]))
+    let b1 = tree.branch_path(a2)?
+    let (p1, att1, sk1) = sanguine.compaction.collect_survival_bundle(b1.view_of(), a2, 64_000u64)
+    assert sk1.contains("blood-idioms")
+
+    // Compaction #1 checkpoint, then model calls call_tool -> load_skill for a second skill
+    let cp1 = tree.append(.Some(a2.clone()), 5u64, .CompactionCheckpoint {
+        compacted_up_to_id: a2,
+        summary: "cp1",
+        state_json: std.json.encode(sanguine.compaction.CompactionState {
+            extraction: sanguine.compaction.CompactionExtraction { cut_after_entry_id: "x", goal: "g" },
+            preserved_user_prompts: move p1,
+            preserved_attachments: move att1,
+            loaded_skills: move sk1,
+        }),
+    })
+    let u2 = tree.append(.Some(cp1), 6u64, user_msg("now do tui"))
+    let a3 = tree.append(.Some(u2), 7u64, assistant_msg([
+        .ToolUse { id: "sk2", name: "call_tool", args_json: "{\"name\":\"load_skill\",\"arguments\":{\"name\":\"tui-guide\"}}" },
+    ]))
+    let t2 = tree.append(.Some(a3), 8u64, tool_msg("sk2", [.Text { text: "tui body" }]))
+    let a4 = tree.append(.Some(t2), 9u64, assistant_msg([.Text { text: "loaded 2" }]))
+    let b2 = tree.branch_path(a4)?
+    let (_, _, sk2) = sanguine.compaction.collect_survival_bundle(b2.view_of(), a4, 64_000u64)
+    assert sk2.contains("blood-idioms") && sk2.contains("tui-guide")
+}
+
+test "recall_branch finds keywords past byte 5000 and pages long entries via offset" {
+    let tree = sanguine.core.SessionTree.new()
+    let prefix = std.text.repeat("a", 5_500)
+    let suffix = std.text.repeat("z", 1_000)
+    let u1 = tree.append(.None, 1u64, user_msg("${prefix}NEEDLE_AT_BYTE_5500${suffix}"))
+    let a1 = tree.append(.Some(u1.clone()), 2u64, assistant_msg([.Text { text: "noted" }]))
+    let branch = tree.branch_path(a1)?
+
+    let found = sanguine.compaction.recall_branch(branch.view_of(), .Some("NEEDLE_AT_BYTE_5500"), .None, 5u64)
+    assert found.contains(u1) && found.contains("NEEDLE_AT_BYTE_5500")
+
+    let paged = sanguine.compaction.recall_branch_paged(branch.view_of(), .None, .Some(u1), 1u64, 5_450u64)
+    assert paged.contains("NEEDLE_AT_BYTE_5500")
+}
+
+priv struct Tier1AuditHookState {
+    pub pre_compact_payloads: Vec<str> = []
+    pub pre_req: u64 = 0u64
+    pub post_req: u64 = 0u64
+    pub cancel_on_pre_compact: bool = false
+}
+
+priv layer Tier1AuditHooks(
+    st: std.sync.Shared<std.sync.Mutex<Tier1AuditHookState>>,
+    hook_entered: std.sync.Shared<std.sync.WaitFlag>,
+    hook_release: std.sync.Shared<std.sync.WaitFlag>,
+): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { true }
+    fn fire(point: sanguine.core.HookPoint, payload_json: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        match point {
+            .PreCompact => {
+                let do_cancel = std.sync.Shared.with_mutex(st) { mut s =>
+                    s.pre_compact_payloads.push(payload_json.clone())
+                    s.cancel_on_pre_compact
+                }
+                if do_cancel {
+                    std.sync.Shared.with(hook_entered) { f => f.notify_all() }
+                    std.sync.Shared.with(hook_release) { f => let _ = f.wait_timeout(2_000_000_000) }
+                    return .Deny { reason: "fail_closed cancelled" }
+                }
+                .Continue
+            }
+            .PreRequest => {
+                std.sync.Shared.with_mutex(st) { mut s => s.pre_req += 1u64 }
+                .Continue
+            }
+            .PostRequest => {
+                std.sync.Shared.with_mutex(st) { mut s => s.post_req += 1u64 }
+                .Continue
+            }
+            _ => .Continue
+        }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+test "run_tier1_extract uses standalone lean request on overflow, fires PreRequest/PostRequest, sends instructions, and treats Esc during PreCompact as Cancelled" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("initial prompt"))
+    let a1 = tree.append(.Some(u1), 2u64, assistant_msg([.Text { text: "reply 1" }]))
+    let u2 = tree.append(.Some(a1.clone()), 3u64, user_msg("second prompt"))
+    let branch = tree.branch_path(u2)?
+
+    let ok_json = "{\"cut_after_entry_id\":\"${a1}\",\"goal\":\"g\",\"constraints\":[],\"decisions\":[],\"progress\":[],\"open_questions\":[],\"active_files\":[],\"next_steps\":[],\"narrative_summary\":\"sum\"}"
+    let ok_sse = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(ok_json)}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        sanguine.llm.StubResponse { chunks: [ok_sse] },
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+
+    let audit = std.sync.Shared.new_mutex(Tier1AuditHookState {})
+    defer std.sync.Shared.release_mutex(move audit)
+    let entered = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move entered) { move f => std.sync.WaitFlag.close(move f) }
+    let release = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release_with(move release) { move f => std.sync.WaitFlag.close(move f) }
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        Tier1AuditHooks(audit, entered, release),
+        sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let big_req = sanguine.llm.ChatRequest {
+            system: "sys",
+            messages: [sanguine.core.Message.user_text(std.text.repeat("B", 20_000))],
+            tools: [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" }],
+        }
+        let target = sanguine.compaction.DecisionModelTarget { spec: spec.clone(), thinking: lvl, api_key: "k" }
+        let out = sanguine.compaction.run_tier1_extract(
+            "s_ov",
+            "overflow",
+            branch.view_of(),
+            big_req,
+            target,
+            .None,
+            8_000u64,
+            "focus on TLS",
+            cs.token(),
+        )
+        assert out is .Extracted { .. }
+
+        // Overflow MUST use lean standalone request (no tools!) and fire PreRequest + PostRequest
+        let sent_body = std.sync.Shared.with_mutex(stub) { s => s.seen_requests[0].body.clone() }
+        assert !sent_body.contains("\"tools\"")
+        assert !sent_body.contains(std.text.repeat("B", 5_000))
+        let (pre_n, post_n, pre_c) = std.sync.Shared.with_mutex(audit) { s => (s.pre_req, s.post_req, s.pre_compact_payloads.clone()) }
+        assert pre_n == 1u64 && post_n == 1u64
+        assert pre_c[0].contains("\"instructions\":\"focus on TLS\"")
+
+        // M4: Esc during fail_closed PreCompact returns .Cancelled (not .Vetoed)
+        std.sync.Shared.with_mutex(audit) { mut s => s.cancel_on_pre_compact = true }
+        let cs2 = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs2)
+        let tok2 = cs2.token()
+        scope {
+            let worker = fork {
+                sanguine.compaction.run_tier1_extract(
+                    "s_ov",
+                    "auto",
+                    branch.view_of(),
+                    sanguine.llm.ChatRequest { system: "sys", messages: [], tools: [] },
+                    target.clone(),
+                    .None,
+                    8_000u64,
+                    "",
+                    tok2,
+                )
+            }
+            std.sync.Shared.with(entered) { f => let _ = f.wait_timeout(2_000_000_000) }
+            cs2.cancel()
+            std.sync.Shared.with(release) { f => f.notify_all() }
+            let joined = std.tasks.Task.join(move worker)
+            assert joined is .Ok(.Cancelled)
+        }
+    }
+}
+
+priv struct SizeCapTransportState {
+    pub limit_bytes: u64
+    pub ok_sse: Vec<u8>
+    pub seen_sizes: Vec<u64> = []
+    pub seen_had_tools: Vec<bool> = []
+}
+
+priv layer MaxBodySizeTransport(
+    st: std.sync.Shared<std.sync.Mutex<SizeCapTransportState>>,
+): sanguine.llm.LlmTransport {
+    fn stream_into(
+        req: sanguine.llm.StreamRequest,
+        _cancel: std.tasks.CancelToken,
+        sink: std.sync.Sink<Vec<u8>>,
+    ) fails { sanguine.llm.TransportError } {
+        let (too_big, sse) = std.sync.Shared.with_mutex(st) { mut s =>
+            s.seen_sizes.push(req.body.len())
+            s.seen_had_tools.push(req.body.contains("\"tools\""))
+            (req.body.len() > s.limit_bytes, s.ok_sse.clone())
+        }
+        if too_big {
+            fail sanguine.llm.TransportError.HttpStatus {
+                status: 400u16,
+                body: "{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"request exceeds true server window\"}}",
+                error_code: .Some("context_length_exceeded"),
+            }
+        }
+        let _ = sink.send(move sse)
+    }
+}
+
+test "same-model cached extraction that overflows true provider limit retries once with lean standalone transcript" {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let tree = sanguine.core.SessionTree.new()
+    let u1 = tree.append(.None, 1u64, user_msg("inspect huge log"))
+    let a1 = tree.append(.Some(u1), 2u64, assistant_msg([.ToolUse { id: "c1", name: "read", args_json: "{}" }]))
+    let t1 = tree.append(.Some(a1), 3u64, tool_msg("c1", [.Text { text: std.text.repeat("L", 16_000) }]))
+    let a2 = tree.append(.Some(t1), 4u64, assistant_msg([.Text { text: "analyzed" }]))
+    let u2 = tree.append(.Some(a2.clone()), 5u64, user_msg("next"))
+    let branch = tree.branch_path(u2)?
+
+    let ok_json = "{\"cut_after_entry_id\":\"${a2}\",\"goal\":\"g\",\"constraints\":[],\"decisions\":[],\"progress\":[],\"open_questions\":[],\"active_files\":[],\"next_steps\":[],\"narrative_summary\":\"shrunk\"}"
+    let ok_sse = std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":${std.json.encode(ok_json)}},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+    // True server window rejects the 16 KB cached request, accepts the lean standalone transcript!
+    let cap_st = std.sync.Shared.new_mutex(SizeCapTransportState {
+        limit_bytes: 8_000u64,
+        ok_sse: move ok_sse,
+    })
+    defer std.sync.Shared.release_mutex(move cap_st)
+
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop,
+        MaxBodySizeTransport(cap_st),
+    } {
+        let cs = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move cs)
+        let big_cached_req = sanguine.llm.ChatRequest {
+            system: "sys",
+            messages: [
+                sanguine.core.Message.user_text("inspect huge log"),
+                sanguine.core.Message { role: .Tool, blocks: [.ToolResult { tool_use_id: "c1", content: [.Text { text: std.text.repeat("L", 16_000) }], is_error: false }] },
+            ],
+            tools: [sanguine.core.ToolSpec { name: "read", description: "read", schema_json: "{\"type\":\"object\"}" }],
+        }
+        let target = sanguine.compaction.DecisionModelTarget { spec: spec.clone(), thinking: lvl, api_key: "k" }
+        let notices: Vec<str> = []
+        let out = sanguine.compaction.run_tier1_extract_with_notice(
+            "s_cap",
+            "auto",
+            branch.view_of(),
+            big_cached_req,
+            target,
+            .None,
+            6_000u64,
+            "",
+            cs.token(),
+            { n => notices.push(n.clone()) },
+        )
+        assert out is .Extracted { .. }
+        let (sizes, had_tools) = std.sync.Shared.with_mutex(cap_st) { s => (s.seen_sizes.clone(), s.seen_had_tools.clone()) }
+        // Attempt 1 = large cached request (overflowed); Attempt 2 = lean standalone without tools (succeeded)!
+        assert sizes.len() == 2u64
+        assert sizes[0] > 8_000u64 && had_tools[0]
+        assert sizes[1] <= 8_000u64 && !had_tools[1]
+        assert notices.any({ n => n.contains("retrying with compact standalone") })
+    }
+}

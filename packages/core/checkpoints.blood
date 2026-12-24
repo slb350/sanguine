@@ -14,33 +14,47 @@ pub struct CheckpointError {
     pub message: str
 }
 
+/// Parameters describing a pre-mutation workspace checkpoint request.
+@derive(Eq, Show)
+pub struct SnapshotRequest {
+    pub session_id: str
+    pub cwd: str
+    pub turn_key: str = ""
+    pub tool_name: str
+    pub args_json: str
+    pub note: str
+}
+
+/// Result of a transactional workspace restore: the pre-rewind `safety_oid` plus the exact sorted
+/// list of workspace-relative paths restored, updated, or deleted.
+@derive(Eq, Show)
+pub struct RestoreResult {
+    pub safety_oid: str
+    pub files: Vec<str> = []
+}
+
 /// Workspace checkpoint backend: shadow-git snapshots in git repositories, per-file backup blobs
 /// outside git, or `Noop` in non-interactive/test runs.
 pub shareable service CheckpointStore default CheckpointStore.Noop {
     fn snapshot_before_mutation(
-        session_id: str,
-        cwd: str,
-        tool_name: str,
-        args_json: str,
-        note: str,
+        req: SnapshotRequest,
+        cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { CheckpointError };
 
     fn diff_preview(cwd: str, oid: str) -> str fails { CheckpointError };
 
-    /// Restores the workspace to `oid` and returns the `safety_oid` snapshot taken right before
-    /// modifying any file, so callers can roll back files if subsequent session persistence fails.
-    fn restore_with_rollback(cwd: str, oid: str) -> str fails { CheckpointError };
+    /// Restores the workspace to `oid` and returns the pre-rewind `safety_oid` plus exact restored
+    /// paths, so callers can roll back files if subsequent session persistence fails and record
+    /// accurate `<context-update>` notes.
+    fn restore_with_rollback(cwd: str, oid: str) -> RestoreResult fails { CheckpointError };
 
     fn rollback_to_safety(cwd: str, safety_oid: str) fails { CheckpointError };
 }
 
 pub layer CheckpointStore.Noop: CheckpointStore {
     fn snapshot_before_mutation(
-        _session_id: str,
-        _cwd: str,
-        _tool_name: str,
-        _args_json: str,
-        _note: str,
+        _req: SnapshotRequest,
+        _cancel: Option<std.tasks.CancelToken>,
     ) -> Option<str> fails { CheckpointError } {
         .None
     }
@@ -49,8 +63,8 @@ pub layer CheckpointStore.Noop: CheckpointStore {
         ""
     }
 
-    fn restore_with_rollback(_cwd: str, _oid: str) -> str fails { CheckpointError } {
-        ""
+    fn restore_with_rollback(_cwd: str, _oid: str) -> RestoreResult fails { CheckpointError } {
+        RestoreResult { safety_oid: "" }
     }
 
     fn rollback_to_safety(_cwd: str, _safety_oid: str) fails { CheckpointError } {}

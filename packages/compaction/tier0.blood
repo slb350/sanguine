@@ -1,12 +1,16 @@
 namespace sanguine.compaction
 
-/// Drops all provider-bound reasoning blocks (`.Thinking`, `.RedactedThinking`, `.ProviderItem`)
-/// while preserving text, tool calls, tool results, images, and artifact refs verbatim.
+/// Drops provider-bound reasoning blocks (`.Thinking`, `.RedactedThinking`, and non-signature
+/// `.ProviderItem`) while preserving text, tool calls, tool results, images, artifact refs, and
+/// Gemini per-tool-call `extra_content:*` thought signatures verbatim.
 pub fn strip_reasoning_blocks(msg: sanguine.core.Message) -> sanguine.core.Message {
     let blocks: Vec<sanguine.core.ContentBlock> = []
     for b in msg.blocks {
         match b {
-            .Thinking { .. } | .RedactedThinking { .. } | .ProviderItem { .. } => {}
+            .Thinking { .. } | .RedactedThinking { .. } => {}
+            .ProviderItem { kind, .. } => if kind.starts_with("extra_content:") {
+                blocks.push(b.clone())
+            }
             _ => blocks.push(b.clone())
         }
     }
@@ -82,6 +86,15 @@ priv enum MaskCandidate {
         block: u64
         part: u64
         raw_text: str
+        preview: str
+        saved_tokens: u64
+    }
+    ArtifactPreview {
+        entry_id: str
+        block: u64
+        part: u64
+        artifact_id: str
+        byte_len: u64
         preview: str
         saved_tokens: u64
     }
@@ -200,6 +213,27 @@ pub fn run_tier0_mask(
                             }
                         }
                     }
+                    .ArtifactRef { artifact_id, preview, byte_len } => {
+                        if preview.len() > TIER0_MASK_TEXT_BYTES && !is_diff_text(preview) {
+                            let cut = preview.floor_char_boundary(std.num.min<u64>(preview.len(), TIER0_PREVIEW_BYTES))
+                            let short_prev = preview[0..cut].clone()
+                            let old_tok = approx_tokens(preview)
+                            let new_tok = approx_tokens(short_prev)
+                            let saved = if old_tok > new_tok { old_tok - new_tok } else { 0u64 }
+                            if saved > 0u64 {
+                                est_saved += saved
+                                candidates.push(.ArtifactPreview {
+                                    entry_id: entry.id.clone(),
+                                    block: bi,
+                                    part: pi,
+                                    artifact_id: artifact_id.clone(),
+                                    byte_len,
+                                    preview: short_prev,
+                                    saved_tokens: saved,
+                                })
+                            }
+                        }
+                    }
                     .Image { media_type, artifact_id, width, height } => {
                         let repl = "[image ${width}x${height} ${media_type.mime()} -> artifact:${artifact_id}; call read_artifact to re-inspect]"
                         let old_tok = estimate_image_tokens(width, height)
@@ -244,6 +278,15 @@ pub fn run_tier0_mask(
                         },
                     })
                 }
+            }
+            .ArtifactPreview { entry_id, block, part, artifact_id, byte_len, preview, saved_tokens } => {
+                actual_saved += saved_tokens
+                masks.push(sanguine.core.MaskedPart {
+                    entry_id,
+                    block,
+                    part,
+                    replacement: .ArtifactRef { artifact_id, preview, byte_len },
+                })
             }
             .Image { entry_id, block, part, replacement_text, saved_tokens } => {
                 actual_saved += saved_tokens

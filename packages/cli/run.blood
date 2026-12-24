@@ -320,11 +320,12 @@ priv fn run_interactive(fullscreen: bool, opts: RunOptions, place: RunPlace) -> 
     let shared_ext = std.sync.Shared.new_mutex(move ext)
     defer std.sync.Shared.release_mutex_with(move shared_ext, { move h => sanguine.ext.ExtensionHost.shutdown(move h) })
     let checkpoints_root = std.path.join(std.path.join(place.home, ".sanguine"), "checkpoints")
+    let global_excludes = sanguine.tools.resolve_global_git_excludes()
     let clipboard_tmp = std.path.join(std.path.join(place.home, ".sanguine"), "tmp")
     provide {
         CompositeTools(shared_skills, shared_mcp, shared_ext, tool_flags(opts.flags)),
         sanguine.ext.ExtensionHookBus(shared_ext),
-        sanguine.tools.LiveCheckpoints(checkpoints_root),
+        sanguine.tools.LiveCheckpointsWithExcludes(checkpoints_root, global_excludes),
         sanguine.tools.MacOsClipboardImage(clipboard_tmp),
     } {
         // The worker fires `session_end` itself, while the session can still be saved.

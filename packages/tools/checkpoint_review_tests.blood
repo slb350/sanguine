@@ -1,0 +1,291 @@
+namespace sanguine.tools.tests
+
+test "restore refuses symlinked ancestor directories and non-empty directories holding ignored files without wiping them" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-c1-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let outside = std.path.join(tmp.path(), "outside")
+        let ckpt_root = std.path.join(tmp.path(), "checkpoints")
+        init_test_git_repo(repo)?
+        std.sys.Fs.make_dir_all(outside)?
+        std.sys.write_text(std.path.join(outside, "keep.txt"), "OUTSIDE_SECRET\n")?
+
+        // 1. Git symlinked ancestor traversal check
+        let sub = std.path.join(repo, "sub")
+        std.sys.Fs.make_dir_all(sub)?
+        std.sys.write_text(std.path.join(sub, "keep.txt"), "repo-v1\n")?
+        std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
+        std.sys.write_text(std.path.join(repo, "slot"), "slot-file-v1\n")?
+
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root.clone()) } {
+            let .Some(oid) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-c1", cwd: repo.clone(), turn_key: "t1", tool_name: "edit", args_json: "{}", note: "t1",
+                },
+                .None,
+            )? else { assert false; return }
+
+            // Replace `sub` with a symlink pointing outside the repo (and ignore `sub` so safety snapshot doesn't track it)
+            std.sys.Fs.remove_tree(sub)?
+            std.sys.Fs.symlink(outside, sub)?
+            std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\nsub\n")?
+
+            let res_sym = try sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)
+            assert res_sym is .Err(_)
+            assert std.sys.Fs.read_text(std.path.join(outside, "keep.txt"))? == "OUTSIDE_SECRET\n"
+
+            // Restore normal `sub` so we can test non-empty dir at `slot` containing git-ignored `.env`
+            std.sys.Fs.remove(sub)?
+            std.sys.Fs.make_dir_all(sub)?
+            std.sys.write_text(std.path.join(sub, "keep.txt"), "repo-v1\n")?
+            std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
+
+            std.sys.Fs.remove(std.path.join(repo, "slot"))?
+            std.sys.Fs.make_dir_all(std.path.join(repo, "slot"))?
+            std.sys.write_text(std.path.join(std.path.join(repo, "slot"), ".env"), "API_KEY=keep\n")?
+
+            let res_dir = try sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)
+            assert res_dir is .Err(_)
+            assert std.sys.Fs.read_text(std.path.join(std.path.join(repo, "slot"), ".env"))? == "API_KEY=keep\n"
+        }
+
+        // 2. Non-git symlinked ancestor traversal check
+        let plain = std.path.join(tmp.path(), "plain")
+        let psub = std.path.join(plain, "sub")
+        std.sys.Fs.make_dir_all(psub)?
+        std.sys.write_text(std.path.join(psub, "keep.txt"), "plain-v1\n")?
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root) } {
+            let .Some(oid_ng) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-c1-ng", cwd: plain.clone(), turn_key: "t1", tool_name: "edit", args_json: "{\"path\":\"sub/keep.txt\"}", note: "t1",
+                },
+                .None,
+            )? else { assert false; return }
+            std.sys.Fs.remove_tree(psub)?
+            std.sys.Fs.symlink(outside, psub)?
+            let res_ng = try sanguine.core.CheckpointStore.restore_with_rollback(plain, oid_ng)
+            assert res_ng is .Err(_)
+            assert std.sys.Fs.read_text(std.path.join(outside, "keep.txt"))? == "OUTSIDE_SECRET\n"
+        }
+    }
+}
+
+test "shadow git honors info/exclude, preserves ignored files across .gitignore changes, and backs up overwritten ignored paths" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-c2-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let ckpt_root = std.path.join(tmp.path(), "checkpoints")
+        init_test_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, ".git/info/exclude"), "local-secret.txt\n")?
+        std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\n")?
+        std.sys.write_text(std.path.join(repo, ".env"), "MY_ENV=1\n")?
+        std.sys.write_text(std.path.join(repo, "cfg.txt"), "cfg-v1\n")?
+        let locked_dir = std.path.join(repo, "locked")
+        std.sys.Fs.make_dir_all(locked_dir)?
+        std.sys.write_text(std.path.join(locked_dir, "z.txt"), "z-v1\n")?
+
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root) } {
+            let .Some(oid) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-c2", cwd: repo.clone(), turn_key: "t1", tool_name: "edit", args_json: "{}", note: "t1",
+                },
+                .None,
+            )? else { assert false; return }
+
+            // 1. Create file excluded via .git/info/exclude and remove .env from .gitignore
+            std.sys.write_text(std.path.join(repo, "local-secret.txt"), "KEEP_LOCAL\n")?
+            std.sys.write_text(std.path.join(repo, ".gitignore"), "")?
+            let _ = sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)?
+            assert std.sys.Fs.read_text(std.path.join(repo, "local-secret.txt"))? == "KEEP_LOCAL\n"
+            assert std.sys.Fs.read_text(std.path.join(repo, ".env"))? == "MY_ENV=1\n"
+
+            // 2. Turn adds tracked cfg.txt to .gitignore and edits it, then restore hits unwritable locked/z.txt -> rollback MUST preserve cfg-v2-ignored (not delete it!)
+            std.sys.write_text(std.path.join(repo, ".gitignore"), ".env\ncfg.txt\n")?
+            std.sys.write_text(std.path.join(repo, "cfg.txt"), "cfg-v2-ignored\n")?
+            std.sys.write_text(std.path.join(locked_dir, "z.txt"), "z-v2\n")?
+            let _ = assert_proc_ok(repo, "chmod", ["0555", locked_dir.clone()])?
+            defer { let _ = try run_proc(repo, "chmod", ["0755", locked_dir.clone()]) }
+
+            let failed = try sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)
+            assert failed is .Err(_)
+            assert std.sys.Fs.read_text(std.path.join(repo, "cfg.txt"))? == "cfg-v2-ignored\n"
+        }
+    }
+}
+
+test "two-pass rollback survives dir-to-file replacement and case-only renames, and restore preserves 0600 permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-c3-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let repo = std.path.join(tmp.path(), "repo")
+        let ckpt_root = std.path.join(tmp.path(), "checkpoints")
+        init_test_git_repo(repo)?
+
+        std.sys.write_text(std.path.join(repo, "d"), "file-d\n")?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "e"))?
+        std.sys.write_text(std.path.join(repo, "e/y.txt"), "nested-y\n")?
+        std.sys.write_text(std.path.join(repo, "Foo.txt"), "upper-foo\n")?
+        let priv_key = std.path.join(repo, "private.key")
+        std.sys.write_text(priv_key, "secret-v1\n")?
+        let _ = assert_proc_ok(repo, "chmod", ["0600", priv_key.clone()])?
+        let locked_dir = std.path.join(repo, "locked")
+        std.sys.Fs.make_dir_all(locked_dir)?
+        std.sys.write_text(std.path.join(locked_dir, "z.txt"), "z-v1\n")?
+
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root) } {
+            let .Some(oid) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-c3", cwd: repo.clone(), turn_key: "t1", tool_name: "edit", args_json: "{}", note: "t1",
+                },
+                .None,
+            )? else { assert false; return }
+
+            // M2: restore preserves existing 0600 permissions
+            std.sys.write_text(priv_key, "secret-v2\n")?
+            let _ = assert_proc_ok(repo, "chmod", ["0600", priv_key.clone()])?
+            let res_ok = sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)?
+            assert std.sys.Fs.read_text(priv_key)? == "secret-v1\n"
+            let st_priv = std.sys.Fs.lstat(priv_key)?
+            assert (st_priv.mode & 0o777u16) == 0o600u16
+            assert res_ok.files.contains("private.key")
+
+            // C3: dir<->file both directions + case-only rename rolled back cleanly when locked/z.txt fails!
+            std.sys.Fs.remove(std.path.join(repo, "d"))?
+            std.sys.Fs.make_dir_all(std.path.join(repo, "d"))?
+            std.sys.write_text(std.path.join(repo, "d/x.txt"), "nested-x\n")?
+
+            std.sys.Fs.remove_tree(std.path.join(repo, "e"))?
+            std.sys.write_text(std.path.join(repo, "e"), "file-e\n")?
+
+            std.sys.Fs.rename(std.path.join(repo, "Foo.txt"), std.path.join(repo, "foo.txt"))?
+            std.sys.write_text(std.path.join(repo, "foo.txt"), "lower-foo\n")?
+
+            std.sys.write_text(std.path.join(locked_dir, "z.txt"), "z-v2\n")?
+            let _ = assert_proc_ok(repo, "chmod", ["0555", locked_dir.clone()])?
+            defer { let _ = try run_proc(repo, "chmod", ["0755", locked_dir.clone()]) }
+
+            let failed = try sanguine.core.CheckpointStore.restore_with_rollback(repo, oid)
+            assert failed is .Err(_)
+            assert std.sys.Fs.read_text(std.path.join(repo, "d/x.txt"))? == "nested-x\n"
+            assert std.sys.Fs.read_text(std.path.join(repo, "e"))? == "file-e\n"
+            assert std.sys.Fs.read_text(std.path.join(repo, "foo.txt"))? == "lower-foo\n"
+        }
+    }
+}
+
+test "stale index.lock does not block snapshots, sanguine state dir inside repo is excluded, and RestoreResult lists exact touched files" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-i20-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // Simulate a git-tracked home directory containing .sanguine/checkpoints and .sanguine/auth.json
+        let repo = std.path.join(tmp.path(), "home-repo")
+        let state_dir = std.path.join(repo, ".sanguine")
+        let ckpt_root = std.path.join(state_dir, "checkpoints")
+        init_test_git_repo(repo)?
+        std.sys.Fs.make_dir_all(state_dir)?
+        std.sys.write_text(std.path.join(state_dir, "auth.json"), "token-v1\n")?
+        std.sys.write_text(std.path.join(repo, "a.txt"), "a1\n")?
+        std.sys.write_text(std.path.join(repo, "b.txt"), "b1\n")?
+
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root.clone()) } {
+            let .Some(oid1) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-home", cwd: repo.clone(), turn_key: "t1", tool_name: "edit", args_json: "{}", note: "t1",
+                },
+                .None,
+            )? else { assert false; return }
+
+            // Leave a stale index.lock in shadow repo -> next snapshot MUST still succeed (I20)
+            let shadow = shadow_repo_dir(ckpt_root, repo)
+            std.sys.write_text(std.path.join(shadow, "index.lock"), "stale")?
+            let .Some(oid2) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-home", cwd: repo.clone(), turn_key: "t2", tool_name: "edit", args_json: "{}", note: "t2",
+                },
+                .None,
+            )? else { assert false; return }
+            assert !oid2.is_empty()
+
+            // Verify .sanguine/auth.json was excluded from snapshot (I22) and untouched by restore
+            std.sys.write_text(std.path.join(state_dir, "auth.json"), "token-v2-refreshed\n")?
+            std.sys.write_text(std.path.join(repo, "a.txt"), "a2\n")?
+            std.sys.write_text(std.path.join(repo, "c.txt"), "c-new\n")?
+
+            let res = sanguine.core.CheckpointStore.restore_with_rollback(repo, oid1)?
+            assert std.sys.Fs.read_text(std.path.join(state_dir, "auth.json"))? == "token-v2-refreshed\n"
+            // I13: RestoreResult.files contains exact changed paths (a.txt, c.txt), not unchanged b.txt
+            assert res.files.contains("a.txt") && res.files.contains("c.txt") && !res.files.contains("b.txt")
+        }
+    }
+}
+
+test "non-git checkpoints key turns by turn_key, follow in-workspace symlinks, and report outside-workspace symlink targets" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-ckpt-ng-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "plain")
+        let outside = std.path.join(tmp.path(), "outside")
+        let ckpt_root = std.path.join(tmp.path(), "checkpoints")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.make_dir_all(outside)?
+        let f = std.path.join(dir, "f.txt")
+        let real_t = std.path.join(dir, "real.txt")
+        let link_in = std.path.join(dir, "link.txt")
+        let out_file = std.path.join(outside, "ext.txt")
+        let link_out = std.path.join(dir, "escape.txt")
+        std.sys.write_text(f, "v0\n")?
+        std.sys.write_text(real_t, "real-v0\n")?
+        std.sys.write_text(out_file, "outside-v0\n")?
+        std.sys.Fs.symlink("real.txt", link_in)?
+        std.sys.Fs.symlink(out_file, link_out)?
+
+        provide { sanguine.tools.LiveCheckpoints(ckpt_root) } {
+            // I7 / Carbon I9: two consecutive turns with identical note "continue" get distinct checkpoints via turn_key
+            let .Some(oid1) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-ng", cwd: dir.clone(), turn_key: "e1", tool_name: "edit", args_json: "{\"path\":\"f.txt\"}", note: "continue",
+                },
+                .None,
+            )? else { assert false; return }
+            std.sys.write_text(f, "v1\n")?
+
+            let .Some(oid2) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-ng", cwd: dir.clone(), turn_key: "e2", tool_name: "edit", args_json: "{\"path\":\"f.txt\"}", note: "continue",
+                },
+                .None,
+            )? else { assert false; return }
+            assert oid1 != oid2
+            std.sys.write_text(f, "v2\n")?
+
+            let res2 = sanguine.core.CheckpointStore.restore_with_rollback(dir, oid2)?
+            assert std.sys.Fs.read_text(f)? == "v1\n"
+            assert res2.files.contains("f.txt")
+
+            // I8: writing through in-workspace symlink link.txt backs up and restores real.txt!
+            let .Some(oid3) = sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-ng", cwd: dir.clone(), turn_key: "e3", tool_name: "write", args_json: "{\"path\":\"link.txt\"}", note: "edit link",
+                },
+                .None,
+            )? else { assert false; return }
+            std.sys.write_text(real_t, "real-v1\n")?
+            let prev = sanguine.core.CheckpointStore.diff_preview(dir, oid3)?
+            assert prev.contains("real.txt") && prev.contains("real-v0")
+            let _ = sanguine.core.CheckpointStore.restore_with_rollback(dir, oid3)?
+            assert std.sys.Fs.read_text(real_t)? == "real-v0\n"
+
+            // I8: symlink resolving outside workspace reports explicit error instead of silent skip
+            let ext_res = try sanguine.core.CheckpointStore.snapshot_before_mutation(
+                sanguine.core.SnapshotRequest {
+                    session_id: "s-ng", cwd: dir.clone(), turn_key: "e4", tool_name: "write", args_json: "{\"path\":\"escape.txt\"}", note: "escape",
+                },
+                .None,
+            )
+            assert ext_res is .Err(_)
+        }
+    }
+}
