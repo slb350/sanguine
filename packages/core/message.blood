@@ -56,8 +56,8 @@ pub enum ContentBlock {
     Thinking { text: str, signature: Option<str> = .None }
     RedactedThinking { data: str }
     ToolUse { id: str, name: str, args_json: str }
-    /// `diff` is what an edit changed. It is kept for the user and never sent.
-    ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false, diff: Option<str> = .None }
+    /// `diff` is what an edit changed, and `ran_args` are the arguments that a hook put in place of those in the call. Both are kept for the user and never sent.
+    ToolResult { tool_use_id: str, content: Vec<ContentBlock>, is_error: bool = false, diff: Option<str> = .None, ran_args: Option<str> = .None }
     Image { media_type: ImageMediaType, artifact_id: str, width: u32, height: u32 }
     ArtifactRef { artifact_id: str, preview: str, byte_len: u64 }
     /// A provider's own output item, kept verbatim so it can be replayed to that provider: OpenAI

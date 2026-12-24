@@ -50,7 +50,7 @@ pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<Transcr
                     let (ran, args) = sanguine.core.resolve_call(name, args_json)
                     calls.push((id.clone(), ToolTitle { name: ran, detail: tool_detail(ran, args) }))
                 }
-                .ToolResult { tool_use_id, content, is_error, diff } => {
+                .ToolResult { tool_use_id, content, is_error, diff, ran_args } => {
                     let shown = sanguine.core.tool_display(content.view_of())
                     let title = ToolTitle { name: "tool" }
                     for i in 0..open.len() {
@@ -60,6 +60,7 @@ pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<Transcr
                             break
                         }
                     }
+                    if ran_args is .Some(args) { title.detail = tool_detail(title.name, args) }
                     title.failed = is_error
                     title.note = shown.note
                     out.push(TranscriptItem { role: "tool", body: diff.clone() ?? shown.text, tool: .Some(title) })

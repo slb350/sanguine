@@ -142,6 +142,7 @@ priv fn run_turn_locked(
 priv fn run_compact_locked(
     w: WorkerCtx,
     instructions: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
     tok: std.tasks.CancelToken,
 ) needs {
@@ -155,7 +156,7 @@ priv fn run_compact_locked(
     sanguine.core.HookBus,
 } {
     std.sync.Shared.with_mutex(w.sess) { mut s =>
-        let _ = sanguine.agent.compact_session_now(mut s, instructions, ev_sink, tok)
+        let _ = sanguine.agent.compact_session_now(mut s, instructions, inbox, ev_sink, tok)
     }
 }
 
@@ -163,6 +164,7 @@ pub fn WorkerCtx.run_compact(
     w: WorkerCtx,
     instructions: str,
     asked_at: u64,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
 ) needs {
     terminal.TermWakeSys,
     std.sys.Fs,
@@ -189,7 +191,7 @@ pub fn WorkerCtx.run_compact(
     defer std.sync.Sink.release(move ev_sink)
     scope {
         let shown = fork { forward_events(ev_ch, w.ui, w.waker) }
-        run_job(w.jobs, asked_at) { tok => run_compact_locked(w, instructions, ev_sink, tok) }
+        run_job(w.jobs, asked_at) { tok => run_compact_locked(w, instructions, inbox, ev_sink, tok) }
         std.sync.Sink.close(ev_sink)
         let _ = std.tasks.Task.join(move shown)
     }

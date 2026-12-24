@@ -314,7 +314,7 @@ priv fn run_guarded_extraction_stream(
     chat_req: sanguine.llm.ChatRequest,
     images: Map<str, Vec<u8>>,
     cancel: std.tasks.CancelToken,
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
 ) -> (sanguine.llm.StreamOutcome, str) needs {
     sanguine.llm.LlmTransport,
     sanguine.core.HookBus,
@@ -348,7 +348,7 @@ priv fn run_guarded_extraction_stream(
         sreq,
         target.spec.kind,
         cancel,
-        on_notice,
+        { notice => on_notice(notice, .Warning) },
         { ev => if ev is .TextDelta { text } { raw_out.push_str(text) } },
     )
     (move outcome, raw_out.to_str() ?? "")
@@ -379,7 +379,7 @@ pub fn run_tier1_extract_with_notice(
     total_tokens: u64,
     instructions: str,
     cancel: std.tasks.CancelToken,
-    on_notice: |str| -> (),
+    on_notice: |str, sanguine.core.NoticeLevel| -> (),
 ) -> Tier1Outcome needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
@@ -390,9 +390,7 @@ pub fn run_tier1_extract_with_notice(
 } {
     let effective = apply_masks(branch.to_vec())
     let cands = cut_candidates_for_trigger(effective.view_of(), trigger)
-    if cands.is_empty() {
-        return .Failed { message: "no clean compaction cut point available on branch" }
-    }
+    if cands.is_empty() { return .NothingToCut }
 
     let last_cand_id = cands[cands.len() - 1u64].entry_id.clone()
     let pre_payload = "{\"trigger\":${std.json.encode(trigger)},\"tokens_before\":${total_tokens},\"n_ctx\":${session.spec.n_ctx},\"instructions\":${std.json.encode(instructions)},\"candidate_count\":${cands.len()},\"latest_cut_id\":${std.json.encode(last_cand_id)}}"
@@ -454,7 +452,7 @@ pub fn run_tier1_extract_with_notice(
 
     let (outcome, raw_text) = run_guarded_extraction_stream(target, chat_req, images, cancel, on_notice)
     if used_cache_reuse && stream_outcome_is_overflow(outcome) && !cancel.is_cancelled() {
-        on_notice("compaction request exceeded context; retrying with compact standalone transcript...")
+        on_notice("compaction request exceeded context; retrying with compact standalone transcript...", .Warning)
         let transcript = serialize_branch_for_standalone(effective.view_of(), TIER0_PREVIEW_BYTES)
         let lean_inst = format_extract_instruction(cands.view_of(), instructions, guidance, pinned_items.view_of(), false)
         let lean_req = sanguine.llm.ChatRequest {
@@ -535,6 +533,6 @@ pub fn run_tier1_extract(
 } {
     run_tier1_extract_with_notice(
         session_id, trigger, branch, request, session, decision, total_tokens, instructions, cancel,
-        { _ => {} },
+        { _, _ => {} },
     )
 }

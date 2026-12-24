@@ -78,6 +78,8 @@ priv struct ToolRequest {
     priv name: str
     priv args_json: str
     priv problem: Option<str>
+    /// Whether a hook put `args_json` in place of what the model wrote.
+    priv rewritten: bool = false
 }
 
 /// Everything one response has produced so far, with blocks in the order they were streamed.
@@ -92,8 +94,9 @@ priv struct StepDraft {
 
 priv enum StepResult {
     Finished { blocks: Vec<sanguine.core.ContentBlock>, tool_requests: Vec<ToolRequest>, stop_reason: sanguine.core.StopReason }
-    Cancelled
-    Failed { message: str, overflow: bool = false }
+    /// `said` is the text that came before the reply broke off.
+    Cancelled { said: Vec<sanguine.core.ContentBlock> = [] }
+    Failed { message: str, overflow: bool = false, said: Vec<sanguine.core.ContentBlock> = [] }
 }
 
 priv fn push_draft(mut d: StepDraft, kind: DraftKind, id: str, name: str, body: str) {
@@ -166,27 +169,53 @@ priv fn apply_stream_event(
     }
 }
 
+/// The first key that one object in `v` has twice.
+priv fn repeated_key(v: std.json.Value) -> Option<str> {
+    match v {
+        .Object { keys, values } => {
+            let seen: Set<str> = Set.new()
+            for i in 0..keys.len() {
+                if !seen.insert(keys[i].clone()) { return .Some(keys[i].clone()) }
+                if repeated_key(values[i]) is .Some(k) { return .Some(k.clone()) }
+            }
+        }
+        .List { items } => for i in 0..items.len() {
+            if repeated_key(items[i]) is .Some(k) { return .Some(k.clone()) }
+        }
+        _ => {}
+    }
+    .None
+}
+
 /// Turns streamed arguments into a runnable request, or one that explains why it can't run.
 priv fn tool_request(id: str, name: str, raw_args: str, cut_off: bool) -> ToolRequest {
     let raw = raw_args.trim()
-    let parsed = try std.json.Value.parse(raw)
-    let is_object = match parsed {
-        .Ok(v) => v.is_object()
-        .Err(_) => raw.is_empty() && !cut_off
-    }
-    let problem: Option<str> = if is_object {
-        .None
-    } else if cut_off {
-        .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")
-    } else {
-        .Some("`$name` was not run: its arguments were not a JSON object.")
+    let problem: Option<str> = match (try std.json.Value.parse(raw)) {
+        // JSON readers differ in which of two values they take, so a guard extension could pass one while the tool runs the other.
+        .Ok(v) if v.is_object() => match repeated_key(v) {
+            .Some(key) => .Some("`$name` was not run: its arguments give `$key` twice. Send the call again with every key once.")
+            .None => .None
+        }
+        _ if cut_off => .Some("`$name` was not run: its arguments were cut off by the model's output limit. Send a shorter call or split the work.")
+        _ if raw.is_empty() => .None
+        _ => .Some("`$name` was not run: its arguments were not a JSON object.")
     }
     ToolRequest {
         id: id.clone(),
         name: name.clone(),
-        args_json: if is_object && !raw.is_empty() { raw.clone() } else { "{}" },
+        args_json: if problem is .None && !raw.is_empty() { raw.clone() } else { "{}" },
         problem,
     }
+}
+
+/// The text of a reply that broke off. Its reasoning and calls are left out: they are not complete, and providers refuse them.
+priv fn said_so_far(d: StepDraft) -> Vec<sanguine.core.ContentBlock> {
+    let out: Vec<sanguine.core.ContentBlock> = []
+    for b in d.blocks {
+        let text = b.body.to_str() ?? ""
+        if b.kind is .Text && !text.trim().is_empty() { out.push(.Text { text }) }
+    }
+    out
 }
 
 priv fn finish_step(move d: StepDraft, provider: str) -> StepResult {
@@ -243,7 +272,7 @@ priv fn run_model_step(
 
     // First, because a guard that was cut off denies the request.
     if cancel.is_cancelled() {
-        return .Cancelled
+        return .Cancelled {}
     }
     if pre is .Deny { reason } {
         return .Failed { message: "pre_request denied: $reason" }
@@ -270,22 +299,22 @@ priv fn run_model_step(
         { ev => apply_stream_event(mut draft, ev.clone(), out_events) },
     )
     match outcome {
-        .Cancelled => return .Cancelled
+        .Cancelled => return .Cancelled { said: said_so_far(draft) }
         .Failed { message, transport_err, sse_error_code } => {
             let http_ov = match transport_err {
                 .Some(te) => sanguine.llm.is_context_overflow(te)
                 .None => false
             }
             let overflow = http_ov || sanguine.llm.is_context_overflow_error(sse_error_code ?? "", message)
-            return .Failed { message: redact_secret(message, sess.api_key), overflow }
+            return .Failed { message: redact_secret(message, sess.api_key), overflow, said: said_so_far(draft) }
         }
         .Completed => {}
     }
     if draft.err_msg is .Some(em) {
-        return .Failed { message: redact_secret(em, sess.api_key) }
+        return .Failed { message: redact_secret(em, sess.api_key), said: said_so_far(draft) }
     }
     if !draft.saw_done {
-        return .Failed { message: "incomplete response stream (EOF before terminal event)" }
+        return .Failed { message: "incomplete response stream (EOF before terminal event)", said: said_so_far(draft) }
     }
     finish_step(move draft, sess.model_spec.provider)
 }

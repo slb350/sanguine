@@ -35,16 +35,6 @@ priv fn decision_api_key(sess: AgentSession) -> str {
     }
 }
 
-priv fn drain_compact_signals(
-    mut sess: AgentSession,
-    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
-) needs { sanguine.core.HookBus, std.sys.Fs, std.sys.Clock } {
-    let asked = sess.apply_signals(sanguine.core.HookBus.drain_signals(), sanguine.core.wall_ms())
-    if asked.saved {
-        persist_and_sync_tree(mut sess, out_events)
-    }
-}
-
 /// Appends a `CompactionCheckpoint`, freezes a fresh `PromptPrefix` (including `recall_session`),
 /// persists the tree, fires `post_compact`, and updates UI budget + tree state.
 priv fn apply_tier2_checkpoint(
@@ -192,7 +182,7 @@ priv fn maybe_auto_compact(
             latest_tokens = bud.total_tokens
             (move br, move req, bud.total_tokens)
         },
-        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
+        { notice, level => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key), level }) },
         cancel,
     )
 
@@ -274,7 +264,8 @@ priv fn try_overflow_compaction(
         }
         .NoOp => {}
     }
-    if sess.decision_model_error is .Some(_) {
+    if sess.decision_model_error is .Some(why) {
+        emit(out_events, .StatusNotice { text: "compaction failed: ${why}", level: .Error })
         return tier0_freed_any
     }
     let api_key = sess.api_key.clone()
@@ -289,7 +280,7 @@ priv fn try_overflow_compaction(
         budget.total_tokens,
         "",
         cancel,
-        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
+        { notice, level => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key), level }) },
     ) {
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let _ = apply_tier2_checkpoint(
@@ -304,14 +295,27 @@ priv fn try_overflow_compaction(
             sess.compact_again_at = 0u64
             true
         }
-        _ => tier0_freed_any
+        .Failed { message } => {
+            emit(out_events, .StatusNotice { text: "compaction failed: ${redact_compact_error(message, api_key, dm_key)}", level: .Error })
+            tier0_freed_any
+        }
+        .Vetoed { reason } => {
+            emit(out_events, .StatusNotice { text: "compaction vetoed by hook: ${reason}", level: .Warning })
+            tier0_freed_any
+        }
+        .NotNeeded => {
+            emit(out_events, .StatusNotice { text: "compaction failed: nothing in the session can be left out", level: .Error })
+            tier0_freed_any
+        }
+        .Cancelled | .Tier0Applied { .. } => tier0_freed_any
     }
 }
 
-/// Runs manual `/compact [instructions]` (ignoring the auto-compaction brake).
+/// Runs manual `/compact [instructions]` (ignoring the auto-compaction brake). Prompts that extensions queue meanwhile go to `inbox`.
 pub fn compact_session_now(
     mut sess: AgentSession,
     instructions: str,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
 ) -> TurnOutcome needs {
@@ -343,7 +347,7 @@ pub fn compact_session_now(
         budget.total_tokens,
         instructions,
         cancel,
-        { notice => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key) }) },
+        { notice, level => emit(out_events, .StatusNotice { text: redact_compact_error(notice, api_key, dm_key), level }) },
     ) {
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let _ = apply_tier2_checkpoint(
@@ -363,14 +367,21 @@ pub fn compact_session_now(
             emit(out_events, .StatusNotice { text: msg.clone(), level: .Warning })
             TurnOutcome.Failed { message: msg }
         }
-        .Cancelled => TurnOutcome.Cancelled
+        .Cancelled => {
+            emit(out_events, .StatusNotice { text: "compaction cancelled" })
+            TurnOutcome.Cancelled
+        }
         .Failed { message } => {
             let clean = redact_compact_error(message, api_key, dm_key)
             emit(out_events, .StatusNotice { text: "compaction failed: ${clean}", level: .Error })
             TurnOutcome.Failed { message: clean }
         }
-        .NotNeeded | .Tier0Applied { .. } => TurnOutcome.Completed
+        .NotNeeded => {
+            emit(out_events, .StatusNotice { text: "nothing to compact yet" })
+            TurnOutcome.Completed
+        }
+        .Tier0Applied { .. } => TurnOutcome.Completed
     }
-    drain_compact_signals(mut sess, out_events)
+    drain_hook_signals(mut sess, inbox, out_events, cancel)
     out
 }

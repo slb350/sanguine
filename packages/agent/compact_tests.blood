@@ -384,7 +384,7 @@ test "a compaction that fails, is vetoed, or frees too little is not repeated at
         assert sess.compact_again_at > 0u64
 
         // Manual /compact ignores the brake and runs immediately!
-        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+        assert sanguine.agent.compact_session_now(mut sess, "", inbox, ev_sink, cs.token()) == .Completed
         let count_after_manual = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }
         assert count_after_manual == 8
     }

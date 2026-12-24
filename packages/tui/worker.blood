@@ -443,7 +443,7 @@ priv fn worker_loop(
                         images: images.clone(),
                     })
                     .Compact { instructions } => {
-                        w.run_compact(instructions, ask.asked_at)
+                        w.run_compact(instructions, ask.asked_at, inbox)
                         asked_at = esc_presses(w.jobs)
                     }
                     _ => asked_at = w.handle(ask)

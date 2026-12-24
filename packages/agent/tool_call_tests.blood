@@ -1,0 +1,144 @@
+namespace sanguine.agent
+
+/// An extension that has every call run with other arguments.
+priv layer Rewrites(args_json: str): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(point: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .ToolCall { .RewriteArgs { args_json: args_json.clone() } } else { .Continue }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+/// `Esc` while the first call runs. `wave` says whether calls may run at the same time.
+priv layer EscDuringCall(wave: bool): sanguine.core.ToolRunner needs { std.tasks.Tasks } {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { wave }
+    fn is_mutating(_name: str) -> bool { false }
+    fn execute(_name: str, args: str, _cwd: str, _sid: str, cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        cancel.cancel()
+        sanguine.core.ToolOutput.text("ran ${args}")
+    }
+}
+
+priv fn calls(name: str, args: [str]) -> sanguine.llm.StubResponse {
+    let each: Vec<str> = []
+    for i in 0..args.len() {
+        each.push("{\"index\":${i},\"id\":\"c${i}\",\"function\":{\"name\":\"${name}\",\"arguments\":${std.json.encode(args[i])}}}")
+    }
+    chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[${std.text.join(each, ",")}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+}
+
+/// The results on record: the id, the text and the arguments that a hook put in place.
+priv fn results_of(sess: AgentSession) -> Vec<(str, str, Option<str>)> {
+    let out: Vec<(str, str, Option<str>)> = []
+    for e in sess.active_branch() {
+        let .Message { msg } = e.kind else { continue }
+        for b in msg.blocks {
+            if b is .ToolResult { tool_use_id, content, ran_args, .. } {
+                out.push((tool_use_id.clone(), sanguine.core.tool_display(content.view_of()).text, ran_args.clone()))
+            }
+        }
+    }
+    out
+}
+
+test "a call that gives a key twice is refused, because a guard may read the other value" {
+    let twice = "{\"command\":\"touch x\",\"command\":\"ls\"}"
+    for args in [
+        twice.clone(),
+        "{\"command\":\"touch x\",\"\\u0063ommand\":\"ls\"}",
+        "{\"edits\":[{\"a\":1},{\"command\":1,\"b\":2,\"command\":1}]}",
+        "{\"env\":{\"x\":{\"command\":1,\"command\":1}}}",
+    ] {
+        assert tool_request("t", "bash", args, false).problem is .Some(why) && why.contains("`bash`") && why.contains("`command` twice")
+    }
+    for nested in [twice.clone(), std.json.encode(twice)] {
+        let call = unwrap_dispatch(tool_request("t", "call_tool", "{\"name\":\"bash\",\"arguments\":${nested}}", false))
+        assert call.problem is .Some(why) && why.contains("`command` twice")
+    }
+    assert tool_request("t", "call_tool", "{\"name\":\"read\",\"name\":\"bash\",\"arguments\":{}}", false).problem is .Some(_)
+    // The same key in another object is something else.
+    assert tool_request("t", "edit", "{\"path\":\"a\",\"edits\":[{\"path\":\"b\"},{\"path\":\"c\"}]}", false).problem is .None
+}
+
+test "the arguments that a hook put in place are kept for the user and never sent" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls("edit", ["{\"path\":\"a\"}"]), says("a1")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), Rewrites("{\"path\":\"b\"}"),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut _sess, _inbox => {} })?
+        assert run.outcome == .Completed
+        assert results_of(run.sess)[0].2 == .Some("{\"path\":\"b\"}")
+        // The model's own call stays as it was sent.
+        let (req, _) = build_request(run.sess.active_branch().view_of(), 100_000)
+        for m in req.messages {
+            for b in m.blocks {
+                assert !(b is .ToolResult { ran_args: .Some(_), .. })
+                if b is .ToolUse { args_json, .. } { assert args_json == "{\"path\":\"a\"}" }
+            }
+        }
+        // It survives the session file.
+        let again = sanguine.core.SessionTree.from_jsonl(run.sess.tree.to_jsonl())?
+        assert again.tree.to_jsonl().contains("ran_args")
+    }
+}
+
+test "calls that Esc kept from running show with the words the model gets" {
+    for wave in [false, true] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls("read", ["{\"path\":\"a\"}", "{\"path\":\"b\"}", "{\"path\":\"c\"}"])]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, EscDuringCall(wave), sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut _sess, _inbox => {} })?
+            assert run.outcome == .Cancelled
+            let stored = results_of(run.sess)
+            assert stored.len() == 3
+            for (id, text, _) in stored {
+                assert run.trace.contains("start ${id}")
+                assert run.trace.contains("failed ${id}") || run.trace.contains("done ${id}")
+                assert run.trace.contains(text)
+            }
+            // At least one of them never ran.
+            assert run.trace.any({ l => l.starts_with("failed") })
+        }
+    }
+}
+
+test "a refused call shows with the words the model gets" {
+    for deny in [false, true] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls("write", ["{}"]), says("a1")]))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), DeniesCalls(deny),
+            sanguine.core.ApprovalGate.DenyManual, sanguine.core.CheckpointStore.Noop, WriteTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut sess, _inbox => sess.set_mode(.Manual, 1) })?
+            let stored = results_of(run.sess)
+            assert stored.len() == 1 && run.trace.contains(stored[0].1) && run.trace.contains("failed c0")
+        }
+    }
+}
+
+priv layer DeniesCalls(deny: bool): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(point: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if point == .ToolCall && deny { .Deny { reason: "not here" } } else { .Continue }
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+priv layer WriteTool: sanguine.core.ToolRunner {
+    fn specs() -> Vec<sanguine.core.ToolSpec> { [] }
+    fn is_parallel_safe(_name: str) -> bool { false }
+    fn is_mutating(_name: str) -> bool { true }
+    fn execute(_name: str, _args: str, _cwd: str, _sid: str, _cancel: std.tasks.CancelToken) -> sanguine.core.ToolOutput fails { sanguine.core.ToolError } {
+        sanguine.core.ToolOutput.text("wrote it")
+    }
+}

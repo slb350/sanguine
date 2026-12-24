@@ -123,6 +123,8 @@ pub struct CutCandidate {
 
 @derive(Eq, Show)
 pub enum Tier1Outcome {
+    /// The branch has no finished turn that could be left out.
+    NothingToCut
     Vetoed { reason: str }
     Cancelled
     Failed { message: str }

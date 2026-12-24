@@ -31,6 +31,8 @@ pub struct QueuedPrompt {
     pub text: str
     pub typed: bool
     pub images: Vec<sanguine.core.ContentBlock> = []
+    /// Whether it goes into the turn of the prompt before it instead of one of its own.
+    pub joins: bool = false
 }
 
 priv fn blocks_for_prompt(text: str, images: [sanguine.core.ContentBlock]) -> Vec<sanguine.core.ContentBlock> {
@@ -139,7 +141,10 @@ priv fn fail_turn(
     end_turn(mut sess, inbox, out_events, cancel, .Error, label)
     // `Esc` during that hook is for the prompts after this one.
     if cancel.is_cancelled() { return drop_unrun(out_events, mut unrun) }
-    // The caller runs or reports the prompts this turn never reached.
+    // The caller runs or reports the prompts this turn never reached. Those that came in since the last step go behind the ones that already waited.
+    for p in drain_steers(inbox, mut unrun) {
+        let _ = inbox.send(.UserSteer { text: p.text.clone(), typed: p.typed, images: p.images.clone() })
+    }
     while unrun.pop_front() is .Some(p) {
         let _ = inbox.send(.UserFollowUp { text: p.text.clone(), typed: p.typed, images: p.images.clone() })
     }
@@ -171,6 +176,29 @@ priv fn take_prompt(
 ) needs { std.sys.Fs, std.sys.Clock } {
     emit(out_events, .PromptTaken { text: p.text.clone(), images: p.images.clone() })
     append_message(mut sess, sanguine.core.Message { role: .User, blocks: blocks_for_prompt(p.text, p.images.view_of()) }, out_events)
+}
+
+/// Has the model read the steers that came in, and returns whether there were any. Follow-ups wait in `pending`. What is in the inbox after a cancel was typed since, and is not for this turn.
+priv fn take_steers(
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    mut pending: std.VecDeque<QueuedPrompt>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+    cancel: std.tasks.CancelToken,
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    if cancel.is_cancelled() { return false }
+    let steers = drain_steers(inbox, mut pending)
+    for steer in steers { take_prompt(mut sess, steer, out_events) }
+    !steers.is_empty()
+}
+
+/// Keeps the text of a reply that broke off. The user has seen it, and may ask the model to go on from there.
+priv fn keep_partial_reply(
+    mut sess: AgentSession,
+    move said: Vec<sanguine.core.ContentBlock>,
+    out_events: std.sync.Sink<sanguine.core.AgentEvent>,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if !said.is_empty() { append_message(mut sess, sanguine.core.Message { role: .Assistant, blocks: move said }, out_events) }
 }
 
 /// Takes over the mode the user last chose. Called before every step and tool call, so that
@@ -224,6 +252,9 @@ pub fn run_turn_live_blocks(
             note: checkpoint_note_for_prompt(note_src),
         }
         take_prompt(mut sess, prompt, out_events)
+        while pending.front() is .Some(next) && next.joins {
+            if pending.pop_front() is .Some(steer) { take_prompt(mut sess, steer, out_events) }
+        }
 
         let step_num: u64 = 0
         loop {
@@ -239,29 +270,30 @@ pub fn run_turn_live_blocks(
             if sess.sync_context(sanguine.core.ToolRunner.specs().view_of(), sanguine.core.wall_ms()) {
                 persist_and_sync_tree(mut sess, out_events)
             }
+            let _ = take_steers(mut sess, inbox, mut pending, out_events, cancel)
             let (chat_req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
             sess.last_budget = budget
             emit_budget(out_events, budget)
 
             // Auto-compaction: Tier 0 from tier0_pct (outside tool loop), Tier 1/2 from tier1_pct.
-            match maybe_auto_compact(mut sess, step_num > 1u64, budget.total_tokens, out_events, cancel) {
-                .Compacted => {
-                    let (rebuilt_req, rebuilt_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
-                    chat_req = move rebuilt_req
-                    budget = rebuilt_budget
-                    sess.last_budget = budget
-                    emit_budget(out_events, budget)
-                }
-                .Cancelled => {
-                    end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
-                    return drop_unrun(out_events, mut pending)
-                }
-                .Unchanged => {}
+            let compacted = maybe_auto_compact(mut sess, step_num > 1u64, budget.total_tokens, out_events, cancel)
+            if compacted is .Cancelled {
+                end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
+                return drop_unrun(out_events, mut pending)
+            }
+            // A compaction takes long enough to type something in.
+            let steered = take_steers(mut sess, inbox, mut pending, out_events, cancel)
+            if steered || compacted is .Compacted {
+                let (rebuilt_req, rebuilt_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+                chat_req = move rebuilt_req
+                sess.last_budget = rebuilt_budget
+                emit_budget(out_events, rebuilt_budget)
             }
 
             let step = run_model_step(sess, chat_req, out_events, cancel)
             if step is .Failed { overflow: true, .. } && !cancel.is_cancelled() {
                 if try_overflow_compaction(mut sess, out_events, cancel) {
+                    let _ = take_steers(mut sess, inbox, mut pending, out_events, cancel)
                     let (ov_req, ov_budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
                     sess.last_budget = ov_budget
                     emit_budget(out_events, ov_budget)
@@ -271,11 +303,13 @@ pub fn run_turn_live_blocks(
             drain_hook_signals(mut sess, inbox, out_events, cancel)
             let (blocks, tool_requests, stop_reason) = match move step {
                 .Finished { blocks, tool_requests, stop_reason } => (move blocks, move tool_requests, stop_reason)
-                .Cancelled => {
+                .Cancelled { said } => {
+                    keep_partial_reply(mut sess, move said, out_events)
                     end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
                     return drop_unrun(out_events, mut pending)
                 }
-                .Failed { message, .. } => {
+                .Failed { message, said, .. } => {
+                    keep_partial_reply(mut sess, move said, out_events)
                     if cancel.is_cancelled() {
                         end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
                         return drop_unrun(out_events, mut pending)
@@ -294,9 +328,12 @@ pub fn run_turn_live_blocks(
                 if cancel.is_cancelled() {
                     return drop_unrun(out_events, mut pending)
                 }
-                // What was meant to steer this reply came too late for it, but still goes before the follow-ups.
+                // What was meant to steer this reply came too late for it. It goes into a turn before the follow-ups, all of it into the same one.
                 let steers = drain_steers(inbox, mut pending)
-                while (try steers.pop()) is .Ok(steer) { pending.push_front(move steer) }
+                while (try steers.pop()) is .Ok(steer) {
+                    steer.joins = !steers.is_empty()
+                    pending.push_front(move steer)
+                }
                 break
             }
 
@@ -309,9 +346,6 @@ pub fn run_turn_live_blocks(
                 end_turn(mut sess, inbox, out_events, cancel, .Cancelled, "cancelled")
                 return drop_unrun(out_events, mut pending)
             }
-
-            // Inject any queued mid-turn steering right before the next model step!
-            for steer in drain_steers(inbox, mut pending) { take_prompt(mut sess, steer, out_events) }
         }
     }
     .Completed

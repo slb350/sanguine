@@ -1,0 +1,202 @@
+namespace sanguine.agent
+
+/// Extensions that queue the same signals every time `point` fires, `times` times at most.
+priv layer QueueAt(point: sanguine.core.HookPoint, signals: Vec<sanguine.core.ExtensionSignal>, skip: u64, times: u64, fired: std.sync.Shared<std.sync.Atomic<u64>>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(at: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if at == point { let _ = std.sync.Shared.with(fired) { a => a.fetch_add(1, .SeqCst) } }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> {
+        // The upper half counts what was sent.
+        let n = std.sync.Shared.with(fired) { a => a.load(.SeqCst) }
+        let (seen, sent) = (n % 1_000, n / 1_000)
+        if seen <= skip + sent || sent >= times { return [] }
+        let _ = std.sync.Shared.with(fired) { a => a.fetch_add(1_000, .SeqCst) }
+        signals.clone()
+    }
+}
+
+/// Types a steer while `point` runs.
+priv layer TypeAt(point: sanguine.core.HookPoint, inbox: std.sync.Sink<sanguine.core.InboxEvent>): sanguine.core.HookBus {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(at: sanguine.core.HookPoint, _payload: str, _cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if at == point { let _ = inbox.send(.UserSteer { text: "typed", typed: true }) }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
+priv fn calls_edit() -> sanguine.llm.StubResponse {
+    chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
+}
+
+/// What the user sees happen: prompts as they are read, text, calls and errors.
+priv fn trace_of(events: std.sync.Channel<sanguine.core.AgentEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    while events.try_recv() is .Ok(ev) {
+        match move ev {
+            .PromptTaken { text, .. } => out.push("> ${text}")
+            .TextDelta { text } => out.push(text)
+            .ToolCallStart { id, .. } => out.push("start ${id}")
+            .ToolOutputDelta { chunk: text, .. } => out.push(text)
+            .ToolCallEnd { id, is_error, .. } => out.push("${if is_error { "failed" } else { "done" }} ${id}")
+            .StatusNotice { text, level } => {
+                let name = match level {
+                    .Info => "Info"
+                    .Warning => "Warning"
+                    .Error => "Error"
+                }
+                out.push("${name}: ${text}")
+            }
+            .Error { message } => out.push("error: ${message}")
+            _ => {}
+        }
+    }
+    out
+}
+
+priv struct TurnRun {
+    pub outcome: TurnOutcome
+    pub trace: Vec<str>
+    /// The prompts left in the inbox, in the order they would run.
+    pub left: Vec<str>
+    pub sess: AgentSession
+}
+
+/// Runs a turn for "go" with the services of the test around it.
+priv fn run_go(before: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEvent>| -> ()) -> TurnRun needs {
+    sanguine.llm.LlmTransport, sanguine.core.ArtifactStore, sanguine.core.ToolRunner, sanguine.core.HookBus,
+    sanguine.core.ApprovalGate, sanguine.core.CheckpointStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    let sess = AgentSession.new("s1", "/w", "/sessions/s1.jsonl", move spec, lvl, .Auto, "")
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let events = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    before(mut sess, inbox)
+    let outcome = run_turn(mut sess, "go", inbox, sink, cs.token())
+    let left = [p.text.clone() for p in take_inbox(inbox)]
+    TurnRun { outcome, trace: trace_of(events), left: move left, sess: move sess }
+}
+
+test "after a failed turn the prompts behind it still run in the order they were typed" {
+    let refused = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 401u16, body: "no", error_code: .None }) }
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls_edit(), move refused]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let fired = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move fired)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(.PostRequest, [.FollowUp { text: "second" }, .Steer { text: "now" }], 1, 1, fired),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut _sess, inbox => let _ = inbox.send(.UserFollowUp { text: "first", typed: true }) })?
+        assert run.outcome is .Failed
+        assert run.left == ["now", "first", "second"]
+    }
+}
+
+test "steers that come too late for a reply go into the next turn together" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1"), says("a2"), says("a3")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let fired = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move fired)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(.PostRequest, [.Steer { text: "x" }, .FollowUp { text: "later" }, .Steer { text: "but not y" }], 0, 1, fired),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut _sess, _inbox => {} })?
+        assert run.outcome == .Completed
+        assert run.trace == ["> go", "a1", "> x", "> but not y", "a2", "> later", "a3"]
+    }
+}
+
+test "a steer from the hooks that start a turn is part of its first request" {
+    for point in [sanguine.core.HookPoint.TurnStart, sanguine.core.HookPoint.ContextBuild] {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1"), says("a2"), says("a3")]))
+        defer std.sync.Shared.release_mutex(move stub)
+        let fired = std.sync.Shared.new_atomic<u64>(0)
+        defer std.sync.Shared.release_atomic(move fired)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(point, [.Steer { text: "mind the tests" }], 0, 100, fired),
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_go({ mut _sess, _inbox => {} })?
+            assert run.outcome == .Completed && run.trace == ["> go", "> mind the tests", "a1"]
+        }
+    }
+}
+
+test "a steer typed during a compaction is part of the request that follows" {
+    let shrunk = says("{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\",\\\"narrative_summary\\\":\\\"s\\\"}")
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([move shrunk, says("a1"), says("a2")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+    defer std.sync.Channel.release(move inbox)
+    let typing = inbox.sink()
+    defer std.sync.Sink.release(move typing)
+    let events = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
+    defer std.sync.Channel.release(move events)
+    let sink = events.sink()
+    defer std.sync.Sink.release(move sink)
+    let cs = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move cs)
+    let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
+    spec.n_ctx = 4_000
+    spec.max_output_tokens = 1_024
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), TypeAt(.PreCompact, typing),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let sess = AgentSession.new("s1", "/w", "", move spec, lvl, .Auto, "")
+        append_entry(mut sess, 1, .Message { msg: sanguine.core.Message.user_text(std.text.repeat("earlier words ", 1_200)) })
+        append_entry(mut sess, 2, .Message { msg: sanguine.core.Message.assistant_text("an earlier reply") })
+        assert run_turn(mut sess, "go", inbox, sink, cs.token()) == .Completed
+        let shown = trace_of(events)
+        shown.retain({ l => !l.starts_with("Info: ") && !l.starts_with("Warning: ") })
+        assert shown == ["> go", "> typed", "a1"]
+    }
+}
+
+test "the last step a turn may take leaves a steer for the next turn" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([calls_edit(), says("a1")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    let fired = std.sync.Shared.new_atomic<u64>(0)
+    defer std.sync.Shared.release_atomic(move fired)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), QueueAt(.PostRequest, [.Steer { text: "stop and do x" }], 0, 1, fired),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut sess, _inbox => sess.max_steps_per_turn = 1 })?
+        assert run.outcome is .Failed && run.left == ["stop and do x"] && !run.trace.contains("> stop and do x")
+    }
+}
+
+test "a reply that broke off stays in the session, and the next request has it" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([
+        chunk("data: {\"choices\":[{\"delta\":{\"content\":\"The first half\"}}]}\n\n"),
+        says("a2"),
+    ]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_go({ mut _sess, _inbox => {} })?
+        assert run.outcome is .Failed && run.trace[1] == "The first half"
+        let (req, _) = build_request(run.sess.active_branch().view_of(), 100_000)
+        let last = req.messages[req.messages.len() - 1]
+        assert last.role == .Assistant && last.text() == "The first half"
+    }
+}

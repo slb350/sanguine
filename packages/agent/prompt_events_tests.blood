@@ -65,7 +65,7 @@ test "each prompt is announced when the model gets it, a steer before the follow
                 _ => {}
             }
         }
-        assert trace == ["> go", "edit", "> now", "a1", "> late", "a2", "> later", "a3", "> last", "a4"]
+        assert trace == ["> go", "> now", "edit", "a1", "> late", "a2", "> later", "a3", "> last", "a4"]
 
         let sent: Vec<str> = []
         for e in sess.active_branch() {

@@ -121,7 +121,7 @@ test "bad decision_model still allows Tier 0, set_model/switch_branch clear brak
         // Carbon M13: compact_session_now drains AppendState extension signals
         sess.decision_model_error = .None
         std.sync.Shared.with_mutex(hst) { mut s => s.arm_emit = true }
-        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+        assert sanguine.agent.compact_session_now(mut sess, "", inbox, ev_sink, cs.token()) == .Completed
         assert sess.extension_states_on_branch() == [("mem", "{\"compacted\":true}")]
     }
 }
@@ -305,13 +305,15 @@ test "recall_session is offered only after a compaction" {
         MockTools,
         sanguine.llm.LlmTransport.Stub(stub),
     } {
+        let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
+        defer std.sync.Channel.release(move inbox)
         let ev_ch = std.sync.Channel.unbounded<sanguine.core.AgentEvent>()
         defer std.sync.Channel.release(move ev_ch)
         let ev_sink = ev_ch.sink()
         defer std.sync.Sink.release(move ev_sink)
         let cs = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move cs)
-        assert sanguine.agent.compact_session_now(mut sess, "", ev_sink, cs.token()) == .Completed
+        assert sanguine.agent.compact_session_now(mut sess, "", inbox, ev_sink, cs.token()) == .Completed
     }
     let (after_req, _) = sanguine.agent.build_request(sess.active_branch().view_of(), 64_000u64)
     assert after_req.tools.any({ t => t.name == "recall_session" })
