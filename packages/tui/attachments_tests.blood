@@ -100,7 +100,14 @@ test "images go with a prompt queued mid-turn and come back with it on Esc" {
     assert st.pending_images.is_empty()
     let _ = inbox_a.send(.UserFollowUp { text: "after turn shot", typed: true, images: [img_follow.clone()] })
 
-    st.stop_everything(inbox_a, jobs_a)
+    let cmds_a = std.sync.Channel.unbounded<Ask>()
+    defer std.sync.Channel.release(move cmds_a)
+    stop_everything(cmds_a, inbox_a, jobs_a)
+    // The worker gives back what was asked for before the last `Esc`.
+    while cmds_a.try_recv() is .Ok(ask) {
+        assert ask.asked_at < esc_presses(jobs_a)
+        if ask.cmd is .RunTurn { text, images } { st.apply_agent_event(.PromptUnsent { text: text.clone(), images: images.clone() }) }
+    }
     assert st.input.text() == "pivot with shot"
     assert st.pending_images == [img_steer.clone()]
     assert st.transcript.any({ it => it.role == "system" && it.body.contains("not sent: after turn shot") && it.body.contains("20x20") })
@@ -151,7 +158,7 @@ test "images go with a prompt queued mid-turn and come back with it on Esc" {
         let lm = std.sync.Shared.new_atomic<u8>(0u8)
         defer std.sync.Shared.release_atomic(move lm)
 
-        assert sanguine.agent.run_turn_live_blocks(mut sess, [.Text { text: "start" }], inbox, ev_sink, cs.token(), lm) == .Completed
+        assert sanguine.agent.run_turn_live(mut sess, "start", inbox, ev_sink, cs.token(), lm) == .Completed
         let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.clone() }
         assert reqs.len() == 3u64
         // Request 2 carries steer text + base64 png1 ("iVBORw0KGgo=")

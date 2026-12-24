@@ -165,7 +165,7 @@ priv fn drive(
                     .TypeAhead { text } => {
                         let _ = inbox.send(.UserFollowUp { text: text.clone(), typed: true })
                     }
-                    .Esc => ui.stop_everything(inbox, jobs)
+                    .Esc => stop_everything(cmds, inbox, jobs)
                     .UntilAsked { times } => {
                         while (std.sync.Shared.with_mutex(stub) { s => s.seen_requests.len() }) < times {
                             if quit.token().wait_timeout(5_000_000) { break }

@@ -21,8 +21,6 @@ pub enum UiMsg {
     /// The worker has started something that `Esc` can stop, other than a turn.
     WorkerBusy
     WorkerIdle
-    /// `text` could not be sent; give it back to the user (with any attached images).
-    ReturnPrompt { text: str, images: Vec<sanguine.core.ContentBlock> = [] }
     ImageAttached { block: sanguine.core.ContentBlock }
     PasteDone { block: Option<sanguine.core.ContentBlock>, notice: str, level: sanguine.core.NoticeLevel = .Info }
     ExtWidgetEvent { ext: str, id: str, kind: str, value: str }
@@ -303,6 +301,10 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
                 s.push_transcript_line("user", format_prompt_transcript(text, images.view_of()))
             }
         }
+        .NewReply => {
+            s.end_live_reply()
+            s.live_thinking.clear()
+        }
         .TextDelta { text } => {
             s.live_thinking.clear()
             s.live.push(text)
@@ -374,7 +376,12 @@ pub fn AppState.apply_agent_event(mut s: AppState, move ev: sanguine.core.AgentE
             }
         }
         .PromptUnsent { text, images } => {
-            s.forget_queued(text)
+            if s.sent == .Some(text.clone()) {
+                s.sent = .None
+                s.drop_unread_prompt()
+            } else {
+                s.forget_queued(text)
+            }
             s.take_back_with_images(text, images.view_of())
         }
         .StatusNotice { text, level } => s.notify(text, level)

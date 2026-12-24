@@ -131,7 +131,8 @@ pub fn run_auto_compaction_with_notice(
         .NoOp => {}
     }
 
-    if pct < cfg.tier1_pct {
+    // With nothing answered yet there is nothing to leave out, and the request may still fit.
+    if pct < cfg.tier1_pct || cut_candidates_for_trigger(branch.view_of(), "auto").is_empty() {
         return .NotNeeded
     }
     if decision_error is .Some(err_msg) {
@@ -139,36 +140,7 @@ pub fn run_auto_compaction_with_notice(
     }
 
     on_notice("compacting context (${pct}% of ${n_ctx} tokens)...", .Info)
-    match run_tier1_extract_with_notice(
-        session_id,
-        "auto",
-        branch.view_of(),
-        req,
-        session,
-        decision,
-        cur_tokens,
-        "",
-        cancel,
-        on_notice,
-    ) {
-        .NothingToCut => .Failed { message: "no clean compaction cut point available on branch" }
-        .Vetoed { reason } => .Vetoed { reason }
-        .Cancelled => .Cancelled
-        .Failed { message } => .Failed { message }
-        .Extracted { cut_after_entry_id, state } => {
-            let summary = compact_summary_line(state.extraction)
-            let tb = state.tokens_before
-            let ta = state.tokens_after
-            let state_json = std.json.encode(state)
-            .Tier2Applied {
-                compacted_up_to_id: cut_after_entry_id,
-                summary,
-                state_json,
-                tokens_before: tb,
-                tokens_after: ta,
-            }
-        }
-    }
+    run_manual_compaction_with_notice(session_id, "auto", branch.view_of(), req, session, decision, cur_tokens, "", cancel, on_notice)
 }
 
 /// Runs the automatic Tier 0 -> Tier 1 -> Tier 2 pipeline with silent notices.

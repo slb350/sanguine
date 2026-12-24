@@ -234,15 +234,18 @@ priv fn finish_step(move d: StepDraft, provider: str) -> StepResult {
     .Finished { blocks: move blocks, tool_requests: move tool_requests, stop_reason }
 }
 
+/// Sends the model the session as it is after the last hook that runs before a request, with the steers that came in up to then.
 priv fn run_model_step(
-    sess: AgentSession,
-    req: sanguine.llm.ChatRequest,
+    mut sess: AgentSession,
+    inbox: std.sync.Channel<sanguine.core.InboxEvent>,
+    mut pending: std.VecDeque<QueuedPrompt>,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
 ) -> StepResult needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
     sanguine.core.HookBus,
+    std.sys.Fs,
     std.sys.Random,
     std.sys.Clock,
     std.tasks.Tasks,
@@ -259,6 +262,12 @@ priv fn run_model_step(
     if pre is .Deny { reason } {
         return .Failed { message: "pre_request denied: $reason" }
     }
+
+    drain_hook_signals(mut sess, inbox, out_events, cancel)
+    take_steers(mut sess, inbox, mut pending, out_events)
+    let (req, budget) = build_request(sess.active_branch().view_of(), sess.model_spec.n_ctx)
+    sess.last_budget = budget
+    emit_budget(out_events, budget)
 
     // The images are in the encoded request now. Let go of them before the reply streams in.
     let sreq = {

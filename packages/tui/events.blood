@@ -85,16 +85,6 @@ pub fn handle_msg(mut s: AppState, move msg: UiMsg) -> tui.Action {
             s.turn_ended = true
             .Redraw
         }
-        .ReturnPrompt { text, images } => {
-            if s.sent == .Some(text.clone()) {
-                s.sent = .None
-                s.drop_unread_prompt()
-            } else {
-                s.forget_queued(text)
-            }
-            s.take_back_with_images(text, images.view_of())
-            .Redraw
-        }
         .ImageAttached { block } => {
             if s.pastes_in_flight > 0u64 {
                 s.pastes_in_flight -= 1u64

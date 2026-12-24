@@ -76,8 +76,7 @@ pub fn build_branch_transcript(sess: sanguine.agent.AgentSession) -> Vec<Transcr
     out
 }
 
-/// Returns the first user message's `(text, images)` strictly after `before_id` on `branch` (the
-/// turn's original prompt — stopping even on image-only prompts so a mid-turn steer is never grabbed).
+/// What the user wrote after `before_id` and before the model's next reply, as `(text, images)`. That is all that a turn began with. Later steers and prompts from extensions stay out.
 priv fn find_turn_prompt_after(
     branch: [sanguine.core.SessionEntry],
     before_id: str,
@@ -94,19 +93,21 @@ priv fn find_turn_prompt_after(
         }
         found
     }
+    let texts: Vec<str> = []
+    let imgs: Vec<sanguine.core.ContentBlock> = []
     for i in start_idx..branch.len() {
-        if branch[i].kind is .Message { msg } && msg.role == .User {
-            let txt = msg.text()
-            let imgs: Vec<sanguine.core.ContentBlock> = []
-            for b in msg.blocks {
-                if b is .Image { .. } { imgs.push(b.clone()) }
-            }
-            if !txt.is_empty() || !imgs.is_empty() {
-                return .Some((txt, move imgs))
+        let .Message { msg } = branch[i].kind else { continue }
+        if msg.role == .Assistant { break }
+        if msg.role != .User || msg.automatic { continue }
+        for b in msg.blocks {
+            match b {
+                .Text { text } => texts.push(text.clone())
+                .Image { .. } => imgs.push(b.clone())
+                _ => {}
             }
         }
     }
-    .None
+    if texts.is_empty() && imgs.is_empty() { .None } else { .Some((std.text.join(texts, "\n\n"), move imgs)) }
 }
 
 priv fn scope_label(scope: sanguine.core.RewindScope) -> str {

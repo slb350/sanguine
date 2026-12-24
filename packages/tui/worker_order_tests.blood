@@ -1,0 +1,124 @@
+namespace sanguine.tui
+
+/// A provider that takes `ms` to refuse the request.
+priv fn refuses(ms: u64) -> sanguine.llm.StubResponse {
+    sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 401u16, body: "no", error_code: .None }), delay_ms: ms }
+}
+
+/// Which of `prompts` each request had, in the order the model read them.
+priv fn read_in(l: RunLog, prompts: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for body in l.bodies {
+        let found: Vec<(u64, str)> = []
+        for p in prompts {
+            if (try body.find(p)) is .Ok(at) { found.push((at, p.clone())) }
+        }
+        found.sort_by_key({ f => f.0 })
+        out.push(std.text.join([f.1.clone() for f in found], "+"))
+    }
+    out
+}
+
+/// The prompts that came back, in order.
+priv fn unsent(l: RunLog) -> Vec<str> {
+    let out: Vec<str> = []
+    for (_, m) in l.msgs {
+        if m is .AgentEv { ev } && ev is .PromptUnsent { text, .. } { out.push(text.clone()) }
+    }
+    out
+}
+
+/// Long enough for what a test does next, on a busy machine too.
+priv const WHILE_TYPING_MS: u64 = 2_000
+
+test "steers that waited when a turn failed go into the next one together, ahead of the follow-ups" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-steers-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let replies: Vec<sanguine.llm.StubResponse> = [refuses(WHILE_TYPING_MS)]
+        replies.append_move(answers(3))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "GO" } }, .UntilAsked { times: 1 },
+            .TypeAhead { text: "LATER" }, .Type { text: "ALSO" }, .Type { text: "BUTNOT" }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert read_in(log, ["LATER", "BUTNOT", "ALSO", "GO"]) == ["GO", "GO+ALSO+BUTNOT", "GO+ALSO+BUTNOT+LATER"]
+    }
+}
+
+test "after a failed turn a new follow-up waits for those that were there before it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-later-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let replies: Vec<sanguine.llm.StubResponse> = [refuses(WHILE_TYPING_MS), slow_reply(WHILE_TYPING_MS)]
+        replies.append_move(answers(2))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "GO" } }, .UntilAsked { times: 1 },
+            .TypeAhead { text: "FIRST" }, .TypeAhead { text: "SECOND" }, .UntilAsked { times: 2 },
+            .TypeAhead { text: "THIRD" }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert read_in(log, ["THIRD", "SECOND", "FIRST"]) == ["", "FIRST", "FIRST+SECOND", "FIRST+SECOND+THIRD"]
+    }
+}
+
+test "steers typed during /compact go into one turn, and one typed during that turn comes after them" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-compact-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let replies = answers(1)
+        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(state)], delay_ms: WHILE_TYPING_MS })
+        replies.push(slow_reply(WHILE_TYPING_MS))
+        replies.append_move(answers(2))
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "GO" } }, .UntilIdle,
+            .Do { cmd: .Compact { instructions: "" } }, .UntilAsked { times: 2 }, .Type { text: "ALSO" }, .Type { text: "BUTNOT" },
+            .UntilAsked { times: 3 }, .Type { text: "LAST" }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert read_in(log, ["LAST", "BUTNOT", "ALSO"]) == ["", "", "ALSO+BUTNOT", "ALSO+BUTNOT+LAST"]
+    }
+}
+
+test "Esc gives back all that waits in the order it was typed, wherever it waits" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-back-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        // The turn for FIRST knows of SECOND, and THIRD is still in the inbox.
+        let log = drive(tmp.path(), [refuses(WHILE_TYPING_MS), slow_reply(20_000)], [
+            .Do { cmd: .RunTurn { text: "GO" } }, .UntilAsked { times: 1 },
+            .TypeAhead { text: "FIRST" }, .TypeAhead { text: "SECOND" }, .UntilAsked { times: 2 },
+            .Type { text: "THIRD" }, .Esc, .UntilIdle, .Pause { ms: 300 },
+        ], plain_extras(tmp.path()))?
+        assert log.bodies.len() == 2 && unsent(log) == ["SECOND", "THIRD"] && log.input == "SECOND"
+    }
+}
+
+test "Esc before a prompt could start gives it back, and then what was typed behind it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-early-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        write_demo(tmp.path())?
+        let log = drive(tmp.path(), [], [
+            .Do { cmd: .ExtCommand { cmd: "/hang", args: "" } }, .UntilToast { text: "reached" },
+            .Do { cmd: .RunTurn { text: "FIRST" } }, .Type { text: "SECOND" }, .Esc, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert log.bodies.is_empty() && unsent(log) == ["FIRST", "SECOND"] && log.input == "FIRST"
+    }
+}
+
+test "a prompt sent just before the screen knew that the worker is busy comes before what was typed after it" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, terminal.TermWakeCtlSys, terminal.TermWakeSys, sanguine.curl.CurlSys } {
+        let tmp = std.r#test.TempDir.with_prefix("sanguine-worker-race-")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let state = "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"cut_after_entry_id\\\":\\\"\\\",\\\"goal\\\":\\\"g\\\"}\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+        let replies = answers(1)
+        replies.push(sanguine.llm.StubResponse { chunks: [std.bytes.of_str(state)], delay_ms: WHILE_TYPING_MS })
+        replies.append_move(answers(2))
+        // FIRST went out as a prompt of its own, and SECOND as one for the turn that runs.
+        let log = drive(tmp.path(), move replies, [
+            .Do { cmd: .RunTurn { text: "GO" } }, .UntilIdle,
+            .Do { cmd: .Compact { instructions: "" } }, .UntilAsked { times: 2 },
+            .Do { cmd: .RunTurn { text: "FIRST" } }, .Type { text: "SECOND" }, .UntilIdle,
+        ], plain_extras(tmp.path()))?
+        assert read_in(log, ["SECOND", "FIRST"]) == ["", "", "FIRST+SECOND"]
+    }
+}

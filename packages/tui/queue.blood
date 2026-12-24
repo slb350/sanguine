@@ -317,26 +317,25 @@ priv fn note_typing(mut s: AppState) {
     if s.question_since_ms is .Some(_) { s.question_since_ms = .Some(s.now_ms) }
 }
 
-/// Stops everything asked for so far and gives the user back what they had queued, except for what
-/// the engine already holds: that comes back as `PromptUnsent`. Prompts from extensions are dropped.
-pub fn AppState.stop_everything(
-    mut s: AppState,
+/// Stops everything asked for so far. What the user wrote and the model didn't get comes back as `PromptUnsent`, in order. The worker sends it for the prompts in the inbox too, because it may hold older ones. Prompts from extensions are dropped.
+priv fn stop_everything(
+    cmds: std.sync.Channel<Ask>,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     jobs: std.sync.Shared<std.sync.Mutex<JobState>>,
 ) {
-    let unsent: Vec<(str, Vec<sanguine.core.ContentBlock>)> = []
+    let asked_at = esc_presses(jobs)
+    let called_off: Vec<Ask> = []
     while inbox.try_recv() is .Ok(ev) {
         match move ev {
             .UserSteer { text, typed: true, images } | .UserFollowUp { text, typed: true, images } => {
-                unsent.push((text, move images))
+                called_off.push(Ask { cmd: .RunTurn { text, images: move images }, asked_at })
             }
             _ => {}
         }
     }
     // After the inbox, so that nothing in it passes for something newer.
     press_esc(jobs)
-    s.queued.clear()
-    for pair in move unsent { s.take_back_with_images(pair.0, pair.1.view_of()) }
+    for a in move called_off { let _ = cmds.send(move a) }
 }
 
 /// The notice while the worker winds down what `Esc` cancelled.

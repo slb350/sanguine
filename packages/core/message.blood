@@ -69,6 +69,8 @@ pub enum ContentBlock {
 pub struct Message {
     pub role: Role
     pub blocks: Vec<ContentBlock>
+    /// Whether a user message is from an extension or another session, and not from the user.
+    pub automatic: bool = false
 }
 
 pub fn Message.user_text(text: str) -> Message {

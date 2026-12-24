@@ -412,12 +412,17 @@ priv fn worker_loop(
     sanguine.core.ClipboardImage,
 } {
     let held: std.VecDeque<HeldPrompt> = std.VecDeque.new()
+    // From the inbox. A prompt that is still among the commands is older than these.
+    let late: std.VecDeque<HeldPrompt> = std.VecDeque.new()
     let quiet = true
     let busy = false
     while !std.tasks.scope_cancelled() {
-        if busy && held.is_empty() && cmds.len() == 0 {
-            busy = false
-            w.tell(.WorkerIdle)
+        if cmds.len() == 0 {
+            while late.pop_front() is .Some(p) { held.push_back(move p) }
+            if busy && held.is_empty() {
+                busy = false
+                w.tell(.WorkerIdle)
+            }
         }
         // What extensions queue in response to something is as old as that is.
         let asked_at = esc_presses(w.jobs)
@@ -437,10 +442,8 @@ priv fn worker_loop(
                 }
                 match ask.cmd {
                     .RunTurn { text, images } => held.push_back(HeldPrompt {
-                        text: text.clone(),
-                        typed: true,
+                        prompt: sanguine.agent.QueuedPrompt { text: text.clone(), typed: true, images: images.clone() },
                         asked_at: ask.asked_at,
-                        images: images.clone(),
                     })
                     .Compact { instructions } => {
                         w.run_compact(instructions, ask.asked_at, inbox)
@@ -450,31 +453,33 @@ priv fn worker_loop(
                 }
             }
         }
-        w.collect_prompts(asked_at, inbox, mut held)
+        w.collect_prompts(asked_at, inbox, mut late)
         // Commands first, so that a new model or mode applies to the prompts still waiting.
-        if held.is_empty() || cmds.len() > 0 { continue }
+        if held.is_empty() || !late.is_empty() || cmds.len() > 0 { continue }
         busy = true
         w.tell(.WorkerBusy)
-        if w.next_prompt(mut held) is .Some(next) && !std.tasks.scope_cancelled() {
-            w.run_prompt(next, inbox)
-            w.collect_prompts(next.asked_at, inbox, mut held)
-        }
+        asked_at = esc_presses(w.jobs)
+        let waiting = w.take_held(mut held, asked_at)
+        if waiting.is_empty() || std.tasks.scope_cancelled() { continue }
+        w.run_prompts(mut waiting, asked_at, inbox)
+        while waiting.pop_front() is .Some(p) { held.push_back(HeldPrompt { prompt: move p, asked_at }) }
+        w.collect_prompts(asked_at, inbox, mut late)
     }
 }
 
 /// Gives a prompt that won't be sent back to the user, unless an extension wrote it.
-pub fn WorkerCtx.return_prompt(w: WorkerCtx, p: HeldPrompt) needs { terminal.TermWakeSys } {
-    if p.typed { w.tell(.ReturnPrompt { text: p.text.clone(), images: p.images.clone() }) }
+pub fn WorkerCtx.return_prompt(w: WorkerCtx, p: sanguine.agent.QueuedPrompt) needs { terminal.TermWakeSys } {
+    if p.typed { w.tell(.AgentEv { ev: .PromptUnsent { text: p.text.clone(), images: p.images.clone() } }) }
 }
 
-/// Takes the first prompt that `Esc` hasn't been pressed since and returns those before it.
-priv fn WorkerCtx.next_prompt(w: WorkerCtx, mut held: std.VecDeque<HeldPrompt>) -> Option<HeldPrompt> needs { terminal.TermWakeSys } {
-    while held.pop_front() is .Some(p) {
-        if p.asked_at == esc_presses(w.jobs) { return .Some(move p) }
-        w.notice("cancelled before it was sent")
-        w.return_prompt(p)
+/// Takes the prompts that `Esc` hasn't been pressed since and returns the others. `now` is `esc_presses`.
+priv fn WorkerCtx.take_held(w: WorkerCtx, mut held: std.VecDeque<HeldPrompt>, now: u64) -> std.VecDeque<sanguine.agent.QueuedPrompt> needs { terminal.TermWakeSys } {
+    let waiting: std.VecDeque<sanguine.agent.QueuedPrompt> = std.VecDeque.new()
+    while held.pop_front() is .Some(h) {
+        let HeldPrompt { prompt, asked_at } = move h
+        if asked_at == now { waiting.push_back(move prompt) } else { w.return_prompt(prompt) }
     }
-    .None
+    waiting
 }
 
 /// Adds the prompts that extensions queued and those left in the inbox, where a message typed just
@@ -486,18 +491,13 @@ priv fn WorkerCtx.collect_prompts(
     mut held: std.VecDeque<HeldPrompt>,
 ) needs { std.sys.Fs, std.sys.Clock } {
     for text in w.take_ext_prompts() {
-        held.push_back(HeldPrompt { text: text.clone(), typed: false, asked_at })
+        held.push_back(HeldPrompt { prompt: sanguine.agent.QueuedPrompt { text: text.clone(), typed: false }, asked_at })
     }
     // `Esc` empties the inbox itself, so what the user wrote there came later. What extensions put
     // there belongs to the turn it came out of.
     let now = esc_presses(w.jobs)
     for p in sanguine.agent.take_inbox(inbox) {
-        held.push_back(HeldPrompt {
-            text: p.text.clone(),
-            typed: p.typed,
-            asked_at: if p.typed { now } else { asked_at },
-            images: p.images.clone(),
-        })
+        held.push_back(HeldPrompt { asked_at: if p.typed { now } else { asked_at }, prompt: p.clone() })
     }
 }
 
@@ -539,6 +539,8 @@ pub fn run_worker(
             let work = std.tasks.scope_token()
             let watch = fork {
                 quit.wait()
+                // First, because the job that runs has to know by the time its waits are cut short.
+                press_esc(w.jobs)
                 work.cancel()
             }
             worker_loop(w, cmds, inbox)

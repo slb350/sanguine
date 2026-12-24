@@ -1,6 +1,6 @@
 namespace sanguine.agent.tests
 
-test "run_turn_live_blocks persists multimodal user message and hydrates image into provider request" {
+test "run_prompts keeps the image of a prompt in the session and sends it to every kind of provider" {
     let reg = sanguine.llm.ModelRegistry.with_builtins()
     let (anth_spec, anth_lvl) = reg.resolve("anthropic/claude-opus-5-6:high")?
     let (oai_spec, oai_lvl) = reg.resolve("zai/glm-5.4:high")?
@@ -36,8 +36,9 @@ test "run_turn_live_blocks persists multimodal user message and hydrates image i
 
         for pair in [(anth_spec, anth_lvl), (oai_spec, oai_lvl), (resp_spec, resp_lvl)] {
             let sess = sanguine.agent.AgentSession.new("s_mm", "/w", "/sessions/s_mm.jsonl", pair.0.clone(), pair.1, .Auto, "k")
-            let blocks: Vec<sanguine.core.ContentBlock> = [.Text { text: "see pic" }, img.clone()]
-            assert sanguine.agent.run_turn_live_blocks(mut sess, move blocks, inbox, ev_sink, cs.token(), lm) == .Completed
+            let waiting: std.VecDeque<sanguine.agent.QueuedPrompt> = std.VecDeque.new()
+            waiting.push_back(sanguine.agent.QueuedPrompt { text: "see pic", typed: true, images: [img.clone()] })
+            assert sanguine.agent.run_prompts(mut sess, mut waiting, inbox, ev_sink, cs.token(), lm) == .Completed
             assert sess.active_branch().any({ e => e.kind is .Message { msg } && msg.role == .User && msg.blocks.len() == 2u64 })
         }
         let reqs = std.sync.Shared.with_mutex(stub) { s => s.seen_requests.clone() }

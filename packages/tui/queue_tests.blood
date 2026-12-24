@@ -46,7 +46,7 @@ test "a prompt sent while idle shows at once and only once, and one from an exte
 test "a prompt that comes back is no longer in the transcript, unless the terminal has it already" {
     let st = layout_state(true)
     let _ = submit_input(mut st, "go", false)
-    let _ = handle_msg(mut st, .ReturnPrompt { text: "go" })
+    st.apply_agent_event(.PromptUnsent { text: "go" })
     assert st.input.text() == "go"
     st.input.clear()
     let _ = submit_input(mut st, "go", false)
@@ -55,12 +55,12 @@ test "a prompt that comes back is no longer in the transcript, unless the termin
     st.push_transcript_line("system", "note")
     let _ = submit_input(mut st, "again", false)
     st.push_transcript_line("error", "login failed")
-    let _ = handle_msg(mut st, .ReturnPrompt { text: "again" })
+    st.apply_agent_event(.PromptUnsent { text: "again" })
     assert plain_rows(st.display_lines) == ["go", "", "note", "", "✗ login failed"] && st.input.text() == "again"
     st.input.clear()
     let _ = submit_input(mut st, "written", false)
     let _ = take_unflushed_inline_turns(mut st)
-    let _ = handle_msg(mut st, .ReturnPrompt { text: "written" })
+    st.apply_agent_event(.PromptUnsent { text: "written" })
     assert plain_rows(st.display_lines).contains("written")
     st.input.clear()
     // One that came back while it waited no longer waits.
@@ -68,8 +68,19 @@ test "a prompt that comes back is no longer in the transcript, unless the termin
     let _ = submit_input(mut st, "x", false)
     let _ = submit_input(mut st, "y", true)
     st.apply_agent_event(.PromptUnsent { text: "x" })
-    let _ = handle_msg(mut st, .ReturnPrompt { text: "y" })
+    st.apply_agent_event(.PromptUnsent { text: "y" })
     assert st.queued.is_empty() && plain_rows(notice_lines(st, false)).is_empty()
+}
+
+test "a reply that starts again after a context overflow has a place of its own, even when the first one broke off in a code block" {
+    let st = busy_state()
+    st.apply_agent_event(.TextDelta { text: "```\ndef load(p):" })
+    st.apply_agent_event(.ThinkingDelta { text: "hm" })
+    st.apply_agent_event(.NewReply)
+    assert st.live_thinking.is_empty()
+    st.apply_agent_event(.TextDelta { text: "The parser is **fixed**." })
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
+    assert [it.body.clone() for it in st.transcript] == ["go", "```\ndef load(p):", "The parser is **fixed**."]
 }
 
 test "a failed turn leaves the prompts behind it waiting" {
@@ -110,16 +121,15 @@ test "many waiting prompts are counted, and an image shows with its prompt" {
     assert plain_rows(notice_lines(one, false)) == ["steer  see [image #1 png 4x3]"]
 }
 
-test "what was not sent goes below the reply that was cancelled" {
+test "what was not sent goes below the reply that is under way" {
     let st = busy_state()
     st.apply_agent_event(.TextDelta { text: "half an answer" })
-    let _ = submit_input(mut st, "queued", true)
+    // It waits for its image, and `Esc` gives it back at once.
+    st.held_submit = .Some(("queued", true))
     let _ = st.input.paste("a draft")
-    // What `Esc` does, before the turn has ended.
-    st.queued.clear()
-    st.take_back_with_images("queued", [])
+    assert handle_escape(mut st) == .Empty
     st.apply_agent_event(.TextDelta { text: " and a bit" })
-    st.apply_agent_event(.TurnDone { reason: .Cancelled })
+    st.apply_agent_event(.TurnDone { reason: .EndTurn })
     assert plain_rows(st.display_lines) == ["go", "", "half an answer and a bit", "", "not sent: queued"]
     // With no reply under way there is nothing to wait for.
     st.take_back_with_images("another", [])

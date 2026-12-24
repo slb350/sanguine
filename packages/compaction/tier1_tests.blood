@@ -34,6 +34,19 @@ test "allocate_user_prompt_budget keeps all earlier prompts when one prompt is a
     assert total_bytes <= 4_096u64
 }
 
+test "a long prompt keeps its end too, where the question often stands" {
+    let log = "why does this fail?\n${std.text.repeat("é", 20_000)}\nAnswer in French."
+    // Two of these budgets would cut an é in half.
+    for budget in [200u64, 202, 4_096, 4_098] {
+        let kept = sanguine.compaction.allocate_user_prompt_budget(["first", log.clone(), "last"], budget)
+        assert kept[0] == "first" && kept[2] == "last" && kept[1].len() + 9 <= budget
+        assert kept[1].starts_with("why does this fail?") && kept[1].contains("...[truncated]") && kept[1].ends_with("Answer in French.")
+        // The next compaction makes it shorter, and one marker is left.
+        let again = sanguine.compaction.allocate_user_prompt_budget([kept[1].clone()], budget / 2)
+        assert std.text.split(again[0], "...[truncated]").len() == 2 && again[0].ends_with("Answer in French.")
+    }
+}
+
 test "collect_survival_bundle carries forward user prompts attachments and loaded skills across two consecutive compactions" {
     let tree = sanguine.core.SessionTree.new()
     let img1 = sanguine.core.ContentBlock.Image { media_type: .Png, artifact_id: "uimg1.png", width: 800u32, height: 600u32 }
@@ -84,6 +97,33 @@ test "snap_valid_cut_point never splits a ToolUse from its matching ToolResult" 
     let only_call = broken.append(.None, 1u64, assistant_msg([.ToolUse { id: "x1", name: "read", args_json: "{}" }]))
     let broken_branch = broken.branch_path(only_call)?
     assert sanguine.compaction.snap_valid_cut_point(broken_branch.view_of(), only_call, 128_000u64) is .None
+}
+
+test "an automatic compaction leaves alone what the model has not answered" {
+    let tree = sanguine.core.SessionTree.new()
+    let first = tree.append(.None, 1u64, user_msg("the first prompt"))
+    let a1 = tree.append(.Some(first.clone()), 2u64, assistant_msg([.Text { text: "answered" }]))
+    let prompt = tree.append(.Some(a1.clone()), 3u64, user_msg("the next prompt"))
+    let steer = tree.append(.Some(prompt.clone()), 4u64, user_msg("a steer that came with it"))
+    let state = tree.append(.Some(prompt.clone()), 4u64, .ExtensionState { ext: "mem", state_json: "{}" })
+    let call = tree.append(.Some(steer.clone()), 5u64, assistant_msg([.ToolUse { id: "c1", name: "read", args_json: "{}" }]))
+    let result = tree.append(.Some(call), 6u64, tool_msg("c1", [.Text { text: "fn load() {}" }]))
+    let late = tree.append(.Some(result.clone()), 7u64, user_msg("a steer behind the result"))
+    let cases: Vec<(str, Vec<str>)> = [
+        (first.clone(), []),
+        (steer.clone(), [first.clone(), a1.clone()]),
+        (state, [first.clone(), a1.clone()]),
+        (late.clone(), [first.clone(), a1.clone(), prompt.clone(), steer.clone()]),
+    ]
+    for (leaf, wanted) in cases {
+        let branch = tree.branch_path(leaf)?
+        for trigger in ["auto", "overflow"] {
+            assert [c.entry_id.clone() for c in sanguine.compaction.cut_candidates_for_trigger(branch.view_of(), trigger)] == wanted
+        }
+    }
+    // The user may ask for all of it.
+    let all = [c.entry_id.clone() for c in sanguine.compaction.cut_candidates_for_trigger(tree.branch_path(late)?.view_of(), "manual")]
+    assert all.contains(result) && all.contains(late)
 }
 
 test "the extraction request lists the cut points the model may choose" {

@@ -109,6 +109,8 @@ pub enum AgentEvent {
     TurnStart { model: str, mode: ExecutionMode }
     /// A prompt goes to the model now, after everything reported so far.
     PromptTaken { text: str, images: Vec<ContentBlock> = [] }
+    /// What follows is another reply. The one before it broke off.
+    NewReply
     TextDelta { text: str }
     ThinkingDelta { text: str }
     ToolCallStart { id: str, name: str, args_json: str }
@@ -119,7 +121,7 @@ pub enum AgentEvent {
     BudgetUpdate { budget: ContextBudgetSnapshot, replace_total: bool = false }
     TreeUpdate { rows: Vec<TreeRowSnapshot> }
     TurnDone { reason: StopReason }
-    /// A prompt the user queued that a cancelled turn didn't get to.
+    /// A prompt that the user wrote and the model won't get.
     PromptUnsent { text: str, images: Vec<ContentBlock> = [] }
     StatusNotice { text: str, level: NoticeLevel = .Info }
     Error { message: str }

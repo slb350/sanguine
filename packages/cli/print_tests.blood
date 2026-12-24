@@ -75,6 +75,21 @@ test "-p prints what the model wrote without control characters, one blank line 
     }
 }
 
+test "-p sets the reply after a context overflow apart from what came before it" {
+    let over = sanguine.llm.StubResponse { chunks: [std.bytes.of_str("data: {\"choices\":[{\"delta\":{\"content\":\"I will start\"}}]}\n\ndata: {\"error\":{\"message\":\"too long\",\"code\":\"context_length_exceeded\"}}\n\n")] }
+    let small = step(["{\"cut_after_entry_id\":\"\",\"goal\":\"g\",\"narrative_summary\":\"s\"}"], "stop")
+    // The first step gives the compaction something to leave out.
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([step([], "tool_calls", "read"), move over, move small, step(["Done."], "stop")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks, std.sys.Stdio.Capture, sanguine.core.ArtifactStore.Fs("/sessions"),
+        sanguine.core.HookBus.Noop, sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, NoTools, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let (code, text, _) = printed()
+        assert code == 0 && text == "I will start\n\nDone."
+    }
+}
+
 test "-p writes warnings to stderr and leaves them out of the reply" {
     let busy = sanguine.llm.StubResponse { error: .Some(sanguine.llm.TransportError.HttpStatus { status: 503u16, body: "busy", error_code: .None }) }
     let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([move busy, step(["fine"], "stop")]))

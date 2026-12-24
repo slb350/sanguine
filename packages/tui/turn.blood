@@ -2,11 +2,8 @@ namespace sanguine.tui
 
 /// A prompt that waits for its turn, with `esc_presses` from when it was asked for.
 priv struct HeldPrompt {
-    priv text: str
-    /// Whether the user wrote it, and not an extension.
-    priv typed: bool
+    priv prompt: sanguine.agent.QueuedPrompt
     priv asked_at: u64
-    priv images: Vec<sanguine.core.ContentBlock> = []
 }
 
 /// Passes extension widgets and toasts to the UI as they arrive, on their own task: the worker and
@@ -108,10 +105,9 @@ priv fn WorkerCtx.refresh_decision_oauth(w: WorkerCtx) -> Option<str> needs {
     }
 }
 
-priv fn run_turn_locked(
+priv fn run_prompts_locked(
     w: WorkerCtx,
-    text: str,
-    images: [sanguine.core.ContentBlock],
+    mut waiting: std.VecDeque<sanguine.agent.QueuedPrompt>,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
     ev_sink: std.sync.Sink<sanguine.core.AgentEvent>,
     tok: std.tasks.CancelToken,
@@ -127,15 +123,8 @@ priv fn run_turn_locked(
     sanguine.core.ApprovalGate,
     sanguine.core.CheckpointStore,
 } {
-    let blocks: Vec<sanguine.core.ContentBlock> = []
-    if !text.is_empty() {
-        blocks.push(.Text { text: text.clone() })
-    }
-    for img in images {
-        blocks.push(img.clone())
-    }
     std.sync.Shared.with_mutex(w.sess) { mut s =>
-        let _ = sanguine.agent.run_turn_live_blocks(mut s, move blocks, inbox, ev_sink, tok, w.live_mode)
+        let _ = sanguine.agent.run_prompts(mut s, mut waiting, inbox, ev_sink, tok, w.live_mode)
     }
 }
 
@@ -204,9 +193,11 @@ pub fn WorkerCtx.run_compact(
     }
 }
 
-pub fn WorkerCtx.run_prompt(
+/// Runs what waits, a turn each, until a turn fails: the prompts it didn't get to stay in `waiting`. All of them come back to the user if the login can't be refreshed.
+pub fn WorkerCtx.run_prompts(
     w: WorkerCtx,
-    prompt: HeldPrompt,
+    mut waiting: std.VecDeque<sanguine.agent.QueuedPrompt>,
+    asked_at: u64,
     inbox: std.sync.Channel<sanguine.core.InboxEvent>,
 ) needs {
     terminal.TermWakeSys,
@@ -224,7 +215,7 @@ pub fn WorkerCtx.run_prompt(
 } {
     if w.refresh_oauth() is .Some(message) {
         w.tell(.AgentEv { ev: .Error { message } })
-        w.return_prompt(prompt)
+        while waiting.pop_front() is .Some(p) { w.return_prompt(p) }
         return
     }
     let _ = w.refresh_decision_oauth()
@@ -234,7 +225,7 @@ pub fn WorkerCtx.run_prompt(
     defer std.sync.Sink.release(move ev_sink)
     scope {
         let shown = fork { forward_events(ev_ch, w.ui, w.waker) }
-        run_job(w.jobs, prompt.asked_at) { tok => run_turn_locked(w, prompt.text, prompt.images.view_of(), inbox, ev_sink, tok) }
+        run_job(w.jobs, asked_at) { tok => run_prompts_locked(w, mut waiting, inbox, ev_sink, tok) }
         std.sync.Sink.close(ev_sink)
         let _ = std.tasks.Task.join(move shown)
     }

@@ -227,7 +227,7 @@ pub fn run_interactive(
                                 .Redraw
                             }
                             .CancelTurn => {
-                                st.stop_everything(inbox, jobs)
+                                stop_everything(cmd_ch, inbox, jobs)
                                 .Redraw
                             }
                             .Approval { id, decision } => {

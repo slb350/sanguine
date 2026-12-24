@@ -27,6 +27,16 @@ priv layer TypeAt(point: sanguine.core.HookPoint, inbox: std.sync.Sink<sanguine.
     fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
 }
 
+/// `Esc` while `point` runs.
+priv layer EscAt(point: sanguine.core.HookPoint): sanguine.core.HookBus needs { std.tasks.Tasks } {
+    fn wants(_point: sanguine.core.HookPoint) -> bool { false }
+    fn fire(at: sanguine.core.HookPoint, _payload: str, cancel: Option<std.tasks.CancelToken>) -> sanguine.core.HookDecision {
+        if at == point && cancel is .Some(tok) { tok.cancel() }
+        .Continue
+    }
+    fn drain_signals() -> Vec<sanguine.core.ExtensionSignal> { [] }
+}
+
 priv fn calls_edit() -> sanguine.llm.StubResponse {
     chunk("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"edit\",\"arguments\":\"{}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n")
 }
@@ -37,6 +47,7 @@ priv fn trace_of(events: std.sync.Channel<sanguine.core.AgentEvent>) -> Vec<str>
     while events.try_recv() is .Ok(ev) {
         match move ev {
             .PromptTaken { text, .. } => out.push("> ${text}")
+            .PromptUnsent { text, .. } => out.push("unsent ${text}")
             .TextDelta { text } => out.push(text)
             .ToolCallStart { id, .. } => out.push("start ${id}")
             .ToolOutputDelta { chunk: text, .. } => out.push(text)
@@ -50,6 +61,7 @@ priv fn trace_of(events: std.sync.Channel<sanguine.core.AgentEvent>) -> Vec<str>
                 out.push("${name}: ${text}")
             }
             .Error { message } => out.push("error: ${message}")
+            .TurnDone { reason: .Cancelled } => out.push("cancelled")
             _ => {}
         }
     }
@@ -59,16 +71,13 @@ priv fn trace_of(events: std.sync.Channel<sanguine.core.AgentEvent>) -> Vec<str>
 priv struct TurnRun {
     pub outcome: TurnOutcome
     pub trace: Vec<str>
-    /// The prompts left in the inbox, in the order they would run.
+    /// The prompts that are left, in the order they would run.
     pub left: Vec<str>
     pub sess: AgentSession
 }
 
-/// Runs a turn for "go" with the services of the test around it.
-priv fn run_go(before: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEvent>| -> ()) -> TurnRun needs {
-    sanguine.llm.LlmTransport, sanguine.core.ArtifactStore, sanguine.core.ToolRunner, sanguine.core.HookBus,
-    sanguine.core.ApprovalGate, sanguine.core.CheckpointStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
-} fails { sanguine.llm.ModelError } {
+/// Has `work` use a new session, with the services of the test around it.
+priv fn run_with(work: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEvent>, std.sync.Sink<sanguine.core.AgentEvent>, std.tasks.CancelToken| -> TurnOutcome) -> TurnRun fails { sanguine.llm.ModelError } {
     let (spec, lvl) = sanguine.llm.ModelRegistry.with_builtins().resolve("zai/glm-5.4:high")?
     let sess = AgentSession.new("s1", "/w", "/sessions/s1.jsonl", move spec, lvl, .Auto, "")
     let inbox = std.sync.Channel.unbounded<sanguine.core.InboxEvent>()
@@ -79,10 +88,40 @@ priv fn run_go(before: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEv
     defer std.sync.Sink.release(move sink)
     let cs = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move cs)
-    before(mut sess, inbox)
-    let outcome = run_turn(mut sess, "go", inbox, sink, cs.token())
+    let outcome = work(mut sess, inbox, sink, cs.token())
     let left = [p.text.clone() for p in take_inbox(inbox)]
     TurnRun { outcome, trace: trace_of(events), left: move left, sess: move sess }
+}
+
+/// Runs a turn for `prompt`, after `before` had the session and the inbox.
+priv fn run_go(before: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEvent>| -> (), prompt: str = "go") -> TurnRun needs {
+    sanguine.llm.LlmTransport, sanguine.core.ArtifactStore, sanguine.core.ToolRunner, sanguine.core.HookBus,
+    sanguine.core.ApprovalGate, sanguine.core.CheckpointStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    run_with({ mut sess, inbox, sink, tok =>
+        before(mut sess, inbox)
+        run_turn(mut sess, prompt, inbox, sink, tok)
+    })?
+}
+
+/// Runs prompts that wait, given as `(text, typed, joins)`, after `before` had the session and the inbox.
+priv fn run_waiting(prompts: [(str, bool, bool)], before: |mut AgentSession, std.sync.Channel<sanguine.core.InboxEvent>| -> ()) -> TurnRun needs {
+    sanguine.llm.LlmTransport, sanguine.core.ArtifactStore, sanguine.core.ToolRunner, sanguine.core.HookBus,
+    sanguine.core.ApprovalGate, sanguine.core.CheckpointStore, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks,
+} fails { sanguine.llm.ModelError } {
+    let mode = std.sync.Shared.new_atomic<u8>(sanguine.core.ExecutionMode.Auto.to_u8())
+    defer std.sync.Shared.release_atomic(move mode)
+    let waiting: std.VecDeque<QueuedPrompt> = std.VecDeque.new()
+    for (text, typed, joins) in prompts { waiting.push_back(QueuedPrompt { text: text.clone(), typed, joins }) }
+    let run = run_with({ mut sess, inbox, sink, tok =>
+        before(mut sess, inbox)
+        run_prompts(mut sess, mut waiting, inbox, sink, tok, mode)
+    })?
+    let left: Vec<str> = []
+    while waiting.pop_front() is .Some(p) { left.push(p.text.clone()) }
+    left.append_move(std.mem.take(mut run.left))
+    run.left = move left
+    run
 }
 
 test "after a failed turn the prompts behind it still run in the order they were typed" {
@@ -198,5 +237,83 @@ test "a reply that broke off stays in the session, and the next request has it" 
         let (req, _) = build_request(run.sess.active_branch().view_of(), 100_000)
         let last = req.messages[req.messages.len() - 1]
         assert last.role == .Assistant && last.text() == "The first half"
+    }
+}
+
+test "every steer that waits goes into the turn that starts next, also one typed after a follow-up" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1"), says("a2"), says("a3")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let run = run_waiting([("first", true, false), ("second", true, false), ("x", true, true), ("but not y", true, true)], { mut _sess, _inbox => {} })?
+        assert run.outcome == .Completed && run.trace == ["> first", "> x", "> but not y", "a1", "> second", "a2"]
+    }
+}
+
+test "Esc in the turn_start hook keeps the prompt out of the session and gives back what the user typed, in order" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), EscAt(.TurnStart),
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let prompts = [("first", true, false), ("from an extension", false, false), ("second", true, false), ("a steer", true, true)]
+        let run = run_waiting(prompts, { mut _sess, inbox => let _ = inbox.send(.UserSteer { text: "typed since", typed: true }) })?
+        assert run.outcome == .Cancelled && run.trace == ["unsent first", "unsent second", "unsent a steer", "cancelled"] && run.left == ["typed since"]
+        assert !run.sess.active_branch().any({ e => e.kind is .Message { .. } }) && std.sync.Shared.with_mutex(stub) { s => s.seen_requests.is_empty() }
+    }
+}
+
+test "however a turn ends, each prompt the user typed is read, given back or left once, and in order" {
+    let all: Vec<sanguine.llm.StubResponse> = [calls_edit(), says("a1"), says("a2"), says("a3")]
+    let cases: Vec<(sanguine.core.HookPoint, u64, Vec<sanguine.llm.StubResponse>)> = [
+        // Nothing here fires `SessionEnd`: these end with an error, at the limit of steps, and when everything is done.
+        (.SessionEnd, 9, [http_error(401)]), (.SessionEnd, 1, all.clone()), (.SessionEnd, 9, all.clone()),
+    ]
+    for point in [sanguine.core.HookPoint.TurnStart, .ContextBuild, .PreRequest, .PostRequest, .ToolCall, .ToolResult, .TurnEnd] { cases.push((point, 9, all.clone())) }
+    for (point, steps, replies) in cases {
+        let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new(replies.clone()))
+        defer std.sync.Shared.release_mutex(move stub)
+        provide {
+            std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+            sanguine.core.ArtifactStore.Fs("/sessions"), EscAt(point),
+            sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+        } {
+            let run = run_waiting([("f1", true, false), ("f2", true, false), ("s1", true, true)], { mut sess, inbox =>
+                sess.max_steps_per_turn = steps
+                let _ = inbox.send(.UserFollowUp { text: "f3", typed: true })
+                let _ = inbox.send(.UserSteer { text: "s2", typed: true })
+            })?
+            let seen: Vec<str> = []
+            for l in run.trace {
+                if l.starts_with("> ") { seen.push(l[2..l.len()].clone()) }
+                if l.starts_with("unsent ") { seen.push(l[7..l.len()].clone()) }
+            }
+            seen.append_move(run.left.clone())
+            assert [p.clone() for p in seen if p.starts_with("f")] == ["f1", "f2", "f3"]
+            assert [p.clone() for p in seen if p.starts_with("s")] == ["s1", "s2"]
+        }
+    }
+}
+
+test "the session file tells what the user wrote from what an extension wrote" {
+    let stub = std.sync.Shared.new_mutex(sanguine.llm.StubState.new([says("a1")]))
+    defer std.sync.Shared.release_mutex(move stub)
+    provide {
+        std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks,
+        sanguine.core.ArtifactStore.Fs("/sessions"), sanguine.core.HookBus.Noop,
+        sanguine.core.ApprovalGate.AutoAllow, sanguine.core.CheckpointStore.Noop, DiffTool, sanguine.llm.LlmTransport.Stub(stub),
+    } {
+        let _ = run_waiting([("typed", true, false), ("a rule", false, true), ("typed too", true, true)], { mut _sess, _inbox => {} })?
+        let tree = sanguine.core.SessionTree.from_jsonl(std.sys.Fs.read_text("/sessions/s1.jsonl")?)?.tree
+        let read: Vec<(str, bool)> = []
+        for e in tree.entries {
+            if e.kind is .Message { msg } { read.push((msg.text(), msg.automatic)) }
+        }
+        assert read == [("typed", false), ("a rule", true), ("typed too", false), ("a1", false)]
     }
 }

@@ -65,22 +65,18 @@ pub fn cut_candidates(branch: [sanguine.core.SessionEntry]) -> Vec<CutCandidate>
     out
 }
 
-/// Like `cut_candidates`, but for automatic and overflow triggers excludes a trailing unanswered
-/// `.User` prompt or just-executed `.Tool` result when an earlier clean cut exists, so the active
-/// step is never compacted away before the model answers it.
+/// Like `cut_candidates`, but automatic and overflow compactions leave alone everything after the model's last message, which it has not answered yet.
 pub fn cut_candidates_for_trigger(
     branch: [sanguine.core.SessionEntry],
     trigger: str,
 ) -> Vec<CutCandidate> {
     let out = cut_candidates(branch)
-    if trigger == "manual" || out.len() <= 1u64 || branch.is_empty() {
-        return out
-    }
-    let last_entry = branch[branch.len() - 1u64]
-    if last_entry.kind is .Message { msg } && (msg.role == .User || msg.role == .Tool) {
-        if out[out.len() - 1u64].entry_id == last_entry.id {
-            if (try out.pop()) is .Err(_) {}
-        }
+    if trigger == "manual" { return out }
+    let i = branch.len()
+    while i > 0 && !out.is_empty() {
+        i -= 1
+        if branch[i].kind is .Message { msg } && msg.role == .Assistant { break }
+        if out[out.len() - 1].entry_id == branch[i].id { let _ = out.try_pop() }
     }
     out
 }

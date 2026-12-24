@@ -137,7 +137,7 @@ pub fn run_print_session_existing(
         }
         while (try ev_ch.recv()) is .Ok(ev) {
             match move ev {
-                .PromptTaken { .. } | .ToolCallStart { .. } => next_reply(mut page)
+                .PromptTaken { .. } | .NewReply | .ToolCallStart { .. } => next_reply(mut page)
                 .ToolCallEnd { is_error, .. } => if !is_error { did_work = true }
                 .TextDelta { text } => add_text(mut page, text)
                 .Error { message } => add_note(mut page, "[error] ${message}")

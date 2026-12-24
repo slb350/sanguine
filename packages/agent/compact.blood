@@ -107,13 +107,6 @@ priv fn record_tier0_applied(
     (move br, move req, bud)
 }
 
-@derive(Copy)
-priv enum AutoCompactStatus {
-    Unchanged,
-    Compacted,
-    Cancelled,
-}
-
 /// Evaluates auto-compaction thresholds before a model step, respecting the in-tool-loop rule
 /// (nothing below `tier1_pct`) and the growth brake (`compact_again_at`).
 priv fn maybe_auto_compact(
@@ -122,7 +115,7 @@ priv fn maybe_auto_compact(
     cur_tokens: u64,
     out_events: std.sync.Sink<sanguine.core.AgentEvent>,
     cancel: std.tasks.CancelToken,
-) -> AutoCompactStatus needs {
+) needs {
     sanguine.llm.LlmTransport,
     sanguine.core.ArtifactStore,
     sanguine.core.ToolRunner,
@@ -134,18 +127,17 @@ priv fn maybe_auto_compact(
 } {
     let n_ctx = sess.model_spec.n_ctx
     if n_ctx == 0u64 {
-        return .Unchanged
+        return
     }
     if sess.compact_again_at > 0u64 && cur_tokens < sess.compact_again_at {
-        return .Unchanged
+        return
     }
     let entry_pct = if in_tool_loop { sess.compaction.tier1_pct } else { sess.compaction.tier0_pct }
     if (cur_tokens * 100u64) / n_ctx < entry_pct {
-        return .Unchanged
+        return
     }
 
     let tier1_threshold = (n_ctx * sess.compaction.tier1_pct) / 100u64
-    let tier0_ran = false
     let latest_tokens = cur_tokens
     let session_id = sess.id.clone()
     let compaction_cfg = sess.compaction
@@ -169,7 +161,6 @@ priv fn maybe_auto_compact(
         move initial_req,
         initial_bud.total_tokens,
         { masks, edited_from_id, tokens_freed =>
-            tier0_ran = true
             let (br, req, bud) = record_tier0_applied(
                 mut sess,
                 move masks.clone(),
@@ -187,9 +178,7 @@ priv fn maybe_auto_compact(
     )
 
     match move outcome {
-        .NotNeeded => if tier0_ran { .Compacted } else { .Unchanged }
-        .Cancelled => .Cancelled
-        .Tier0Applied { .. } => .Compacted
+        .NotNeeded | .Cancelled | .Tier0Applied { .. } => {}
         .Tier2Applied { compacted_up_to_id, summary, state_json, tokens_before, .. } => {
             let new_budget = apply_tier2_checkpoint(
                 mut sess,
@@ -209,17 +198,14 @@ priv fn maybe_auto_compact(
             } else {
                 sess.compact_again_at = 0u64
             }
-            .Compacted
         }
         .Vetoed { reason } => {
             sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
             emit(out_events, .StatusNotice { text: "auto-compaction vetoed by hook: ${reason}", level: .Warning })
-            if tier0_ran { .Compacted } else { .Unchanged }
         }
         .Failed { message } => {
             sess.compact_again_at = brake_target_tokens(latest_tokens, n_ctx)
             emit(out_events, .StatusNotice { text: "auto-compaction failed (${redact_compact_error(message, api_key, dm_key)}); continuing", level: .Error })
-            if tier0_ran { .Compacted } else { .Unchanged }
         }
     }
 }
