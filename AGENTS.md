@@ -1,5 +1,7 @@
 # Sanguine — Agent & Developer Guide
 
+Development has moved to [sanguine-blood/sanguine](https://github.com/sanguine-blood/sanguine). Keep the [README](README.md) in `slb350/sanguine` as a short migration notice.
+
 Sanguine is a Blood `0.0.19` multi-package workspace.
 
 ## Commands
